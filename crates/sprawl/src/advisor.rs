@@ -2585,8 +2585,9 @@ impl State {
         let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
         let volume = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text.get(1..2) == Some(":"));
         let mut findings = r.findings.clone();
-        // the review's own figure for each: its size; whether an option's sum is only an upper
-        // bound is asked of that option's own picks together (`plan_exact`)
+        // the review's own figure for each, to choose the picks; an option's bytes, and whether
+        // they are only an upper bound, come from one call on its own picks together
+        // (`plan_figure`)
         for f in &mut findings {
             let (bytes, _) = self.review_size(f);
             if f.gain.is_none() { f.bytes = bytes; }
@@ -2602,8 +2603,8 @@ impl State {
             && crate::cleanup::untickable(f, true).is_none() && crate::cleanup::held_in_app(f).is_none()).collect();
         let drives = volume.map(|v| sprawl_advisor::goal::destinations(v, &sprawl_advisor::hidden::fixed_drives())).unwrap_or_default();
         let bin_on = self.recycle_on();
-        let up_to = |picked: &[usize]| !self.advisor.cleanup.plan_exact(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), bin_on);
-        sprawl_advisor::goal::options(&findings, &counted, &up_to, &games, &drives, volume, need)
+        let figure = |picked: &[usize]| self.advisor.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), bin_on);
+        sprawl_advisor::goal::options(&findings, &counted, &figure, &games, &drives, volume, need)
     }
 
     fn goal_options_xaml(&self, r: &Report) -> String {

@@ -86,7 +86,7 @@ type Consented = (HashSet<String>, HashSet<String>, Option<String>, bool);
 struct BinPlan {
     plan: Vec<PathBuf>,
     bin_on: bool,
-    drives: std::collections::HashMap<String, Vec<String>>,
+    drives: std::collections::HashMap<String, Vec<Finding>>,
 }
 
 pub struct SelectionContext {
@@ -914,6 +914,9 @@ pub struct Selection {
     roots: Arc<Vec<PathBuf>>,
     bin_on: bool,
     rooms: Arc<std::collections::HashMap<String, u64>>,
+    /// The Keep list as the worker would load it ([`Cleanup::set_keeps`]), None when it
+    /// couldn't be read: every count is made with it, never with one its caller brings.
+    keep: Option<Arc<Vec<PathBuf>>>,
 }
 
 /// What a count of one finding was made in, by [`Selection::stamp`]: equal to the stamp the
@@ -956,9 +959,10 @@ impl Selection {
     /// The count of `f` to make in this selection, on any thread; None when Sprawl doesn't
     /// run it.
     pub fn job(&self, f: &Finding) -> Option<CountJob> {
+        let keep = self.keep.clone()?;
         let stamp = self.stamp(f);
         let action = stamp.action.clone()?;
-        Some(CountJob { path: f.path.clone(), action, stamp, roots: self.roots.clone() })
+        Some(CountJob { path: f.path.clone(), action, stamp, roots: self.roots.clone(), keep })
     }
 }
 
@@ -991,6 +995,8 @@ pub struct CountJob {
     action: Action,
     stamp: Stamp,
     roots: Arc<Vec<PathBuf>>,
+    /// The Keep list of the selection it was made in: what the count leaves.
+    keep: Arc<Vec<PathBuf>>,
 }
 
 /// Tests: the Recycle Bin's room for paths under each folder (none: no limit), so no test
@@ -1016,7 +1022,9 @@ impl CountJob {
     /// plan and sent where the run sends it ([`clean::preview_to`], `keep` its biggest files),
     /// and the count to keep; None where Sprawl can't count it (a program's own command).
     pub fn preview(&self, spare: &clean::Spare, keep: usize) -> Option<(clean::Preview, Counted)> {
-        let spare = clean::Spare { plan_roots: Some(self.roots.clone()), ..spare.clone() };
+        // the selection's Keep list, whatever `spare` holds: a count made with another list
+        // must not be kept as one of this selection's
+        let spare = clean::Spare { plan_roots: Some(self.roots.clone()), keep: self.keep.to_vec(), ..spare.clone() };
         let p = clean::preview_to(&self.path, &self.action, &spare, keep, self.stamp.to_bin)?;
         let c = Counted { bytes: p.bytes, stamp: self.stamp.clone(), drive: drive_of(&self.path) };
         Some((p, c))
@@ -1291,7 +1299,13 @@ impl Cleanup {
     /// figure is counted in one, whoever asks for it (the review, Preview, the AI's question),
     /// and the run is planned from one ([`Cleanup::plan_run`]).
     pub fn selection(&self, bin_on: bool) -> Selection {
-        Selection { gen: self.gen, roots: Arc::new(self.plan_keys()), bin_on, rooms: self.bin_rooms.clone() }
+        self.selection_of(self.plan_keys(), bin_on)
+    }
+
+    /// The selection whose plan is `roots` (path keys), with everything else as it is now.
+    fn selection_of(&self, roots: Vec<PathBuf>, bin_on: bool) -> Selection {
+        let keep = (!self.keeps_unknown).then(|| Arc::new(self.keeps.clone()));
+        Selection { gen: self.gen, roots: Arc::new(roots), bin_on, rooms: self.bin_rooms.clone(), keep }
     }
 
     /// The report's generation: it moves with a new report, a finding's action or setting
@@ -1340,15 +1354,18 @@ impl Cleanup {
             return true;
         }
         let room = self.bin_rooms.get(&c.drive).copied();
+        let sel = self.selection(bin_on);
         let mut sum = 0u64;
         let mine = bp.drives.get(&c.drive).map_or(&[][..], Vec::as_slice);
+        // each counted in the selection as it is now, by its whole stamp (its action and the
+        // plan's items beside it too): a count from another selection doesn't add up here
         for item in mine {
-            match self.measured.get(item) {
-                Some(m) if m.stamp.to_bin && m.stamp.gen == self.gen && m.stamp.room == room && m.drive == c.drive => sum = sum.saturating_add(m.bytes),
+            match self.measured.get(&key(&item.path)) {
+                Some(m) if m.stamp.to_bin && m.is_of(&sel, item) && m.stamp.room == room && m.drive == c.drive => sum = sum.saturating_add(m.bytes),
                 _ => return true,
             }
         }
-        if !mine.iter().any(|m| m == k) {
+        if !mine.iter().any(|m| key(&m.path) == k) {
             sum = sum.saturating_add(c.bytes);
         }
         room.is_none_or(|r| sum > r)
@@ -1361,9 +1378,9 @@ impl Cleanup {
     /// with another room isn't taken as current.
     pub fn read_plan_rooms(&mut self, plan: &[Finding], bin_on: bool) {
         self.read_bin_rooms(plan, bin_on);
-        let mut drives: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut drives: std::collections::HashMap<String, Vec<Finding>> = std::collections::HashMap::new();
         for f in plan.iter().filter(|f| goes_to_bin(f, bin_on)) {
-            drives.entry(drive_of(&f.path)).or_default().push(key(&f.path));
+            drives.entry(drive_of(&f.path)).or_default().push(f.clone());
         }
         let mut keys = self.plan_keys();
         keys.sort();
@@ -1496,28 +1513,34 @@ impl Cleanup {
     /// count; and what goes to the Recycle Bin on each drive fitting the room last read. False:
     /// the plan's sum is only "up to".
     pub fn plan_exact(&self, plan: &[&Finding], bin_on: bool) -> bool {
-        if self.keeps_unknown {
-            return false;
-        }
-        let roots: Vec<PathBuf> = plan.iter().map(|f| PathBuf::from(key(&f.path))).collect();
-        let sel = Selection { gen: self.gen, roots: Arc::new(roots), bin_on, rooms: self.bin_rooms.clone() };
+        !self.plan_figure(plan, bin_on).1
+    }
+
+    /// What `plan`, findings proposed together (a goal's option), frees, and whether that is
+    /// only "up to", from one look at that plan's own selection ([`Cleanup::plan_exact`]): each
+    /// finding's count made in it, else its gain or the scan's size, "up to" where a count may
+    /// differ. A goal takes its option's bytes and its exactness from this one call.
+    pub fn plan_figure(&self, plan: &[&Finding], bin_on: bool) -> (u64, bool) {
+        let sel = self.selection_of(plan.iter().map(|f| PathBuf::from(key(&f.path))).collect(), bin_on);
         let mut to_bin: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        let (mut bytes, mut up_to) = (0u64, self.keeps_unknown);
         for f in plan {
-            match self.measured.get(&key(&f.path)).filter(|c| c.is_of(&sel, f)) {
-                Some(c) if c.stamp.to_bin => {
-                    let Some(room) = c.stamp.room else { return false };
-                    let sum = to_bin.entry(c.drive.as_str()).or_default();
-                    *sum = sum.saturating_add(c.bytes);
-                    if *sum > room {
-                        return false;
+            match self.measured.get(&key(&f.path)).filter(|c| !self.keeps_unknown && c.is_of(&sel, f)) {
+                Some(c) => {
+                    bytes = bytes.saturating_add(c.bytes);
+                    if c.stamp.to_bin {
+                        let sum = to_bin.entry(c.drive.as_str()).or_default();
+                        *sum = sum.saturating_add(c.bytes);
+                        up_to |= c.stamp.room.is_none_or(|room| *sum > room);
                     }
                 }
-                Some(_) => {}
-                None if f.gain.is_some() || self.needs_count(f, bin_on) || goes_to_bin(f, bin_on) => return false,
-                None => {}
+                None => {
+                    bytes = bytes.saturating_add(f.gain.unwrap_or(f.bytes));
+                    up_to |= f.gain.is_some() || self.needs_count(f, bin_on) || goes_to_bin(f, bin_on);
+                }
             }
         }
-        true
+        (bytes, up_to)
     }
 
     /// The review's two lists: what would run (`picked`), and what the run will hold back,
@@ -4402,6 +4425,60 @@ mod run_tests {
         assert!(!c.review_size(&g2, false).1);
         c.keeps_unreadable();
         assert!(c.review_size(&g2, false).1, "the worker's list unknown: \"up to\"");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 9 #5, #6 and #7. A to-bin count from another selection (a stale
+    /// zero) doesn't add up for the plan's room; a goal's option takes its bytes and exactness
+    /// from one call on its own selection; and a count job counts with the selection's Keep
+    /// list, whatever its caller brings.
+    #[test]
+    fn counts_hold_only_in_their_own_selection_and_keep_list() {
+        let dir = fixture("r9-counts");
+        let five = |n: &str, risk: Risk| {
+            let p = dir.join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("data.bin"), b"12345").unwrap();
+            let mut f = finding(&p, risk, Remedy::Delete, Action::Remove);
+            f.bytes = 999;
+            (p, f)
+        };
+        // #5: f2 counted as nothing with a sibling ticked that isn't any more
+        let (b1, f1) = five("one", Risk::Orange);
+        let (b2, f2) = five("two", Risk::Orange);
+        let (bx, _) = five("x", Risk::Green);
+        TEST_ROOMS.lock().unwrap().push((dir.clone(), 7));
+        let mut c = Cleanup::default();
+        for b in [&b1, &b2, &bx] {
+            c.toggle(key(b));
+        }
+        c.read_plan_rooms(&[f1.clone(), f2.clone()], true);
+        let kept = clean::Spare { keep: vec![b2.join("data.bin")], ..Default::default() };
+        let (_, mut zero) = c.selection(true).job(&f2).unwrap().preview(&kept, 0).unwrap();
+        assert_eq!(zero.bytes, 5, "the job counts with the selection's Keep list, not the caller's");
+        zero.bytes = 0;
+        c.note_counted(key(&b2), zero);
+        c.toggle(key(&bx));
+        c.read_plan_rooms(&[f1.clone(), f2.clone()], true);
+        count_all(&mut c, std::slice::from_ref(&f1), true, Vec::new());
+        assert!(c.review_size(&f1, true).1, "f2's zero was counted beside x: it doesn't add up now");
+        TEST_ROOMS.lock().unwrap().retain(|r| r.0 != dir);
+        // #6: three siblings counted together; an option of two takes its bytes and its
+        // exactness from its own selection
+        let (g1, g2, g3) = (five("s1", Risk::Green).1, five("s2", Risk::Green).1, five("s3", Risk::Green).1);
+        let mut c = Cleanup::default();
+        for g in [&g1, &g2, &g3] {
+            c.toggle(key(&g.path));
+        }
+        count_all(&mut c, &[g1.clone(), g2.clone(), g3.clone()], false, Vec::new());
+        assert_eq!(c.plan_figure(&[&g1, &g2, &g3], false), (15, false), "the selection counted: its counts, exact");
+        assert_eq!(c.plan_figure(&[&g1, &g2], false), (1998, true), "two of them: the scan's sizes, \"up to\"");
+        // #7: the selection's Keep list is what a job counts with; unknown, no job
+        c.set_keeps(&[g1.path.join("data.bin")]);
+        let (_, n) = c.selection(false).job(&g1).unwrap().preview(&clean::Spare::default(), 0).unwrap();
+        assert_eq!(n.bytes, 0, "kept by the selection's list, though the caller's has nothing");
+        c.keeps_unreadable();
+        assert!(c.selection(false).job(&g1).is_none(), "the worker's list unknown: nothing is counted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
