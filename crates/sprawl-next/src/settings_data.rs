@@ -522,7 +522,8 @@ impl Draft {
             },
             (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
             (Store::File(path), None) => {
-                staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+                // a refusal by the save's own checks is a sentence of its own, said as it is
+                staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
                 staged
             }
         };
@@ -1039,7 +1040,8 @@ pub(crate) mod tests {
         one.save().unwrap();
         let written = std::fs::read(&file).unwrap();
         let why = two.save().unwrap_err();
-        assert!(why.starts_with("Couldn't save the settings") && why.contains("at most 100"), "{why}");
+        // the check's own sentence, as it is (not after "Couldn't save the settings:")
+        assert!(why.starts_with("The folders to skip, with what another Sprawl window added meanwhile, can't be used") && why.contains("at most 100"), "{why}");
         assert_eq!(std::fs::read(&file).unwrap(), written, "the file is unchanged");
         assert!(two.dirty() && two.get("scanExclude").ends_with("D:\\Two"), "the draft is kept");
         let _ = std::fs::remove_dir_all(root);

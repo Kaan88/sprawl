@@ -141,6 +141,8 @@ struct Geometry {
     back: Rect,
     find: Rect,
     rail: Vec<(Rect, Hit)>,
+    /// How many section rows were drawn with a chevron (they promise sub-entries).
+    chevrons: usize,
     reset: Rect,
     cancel: Rect,
     save: Rect,
@@ -684,7 +686,9 @@ impl SettingsPage {
         let w = rail.w - 28.0;
         // a short window gets a closer rail, so that the nine sections and the open one's groups
         // all show: rows of 28 and 24 px with no gap, the version line left out if it will not fit
-        let groups = self.group_names();
+        // the groups are listed only when the window shows one at a time: the same decision
+        // this frame's layout made, so that the rail and the body never disagree
+        let groups = if self.one_group().is_some() { self.group_names() } else { Vec::new() };
         let tall = 8.0 + 34.0 + 10.0 + field::HEIGHT + 12.0 + 9.0 * (ROW_H + GAP) + groups.len() as f32 * (SUB_H + GAP) + 52.0;
         let compact = tall > rail.h;
         let (row_h, sub_h, gap) = if compact { (28.0, 24.0, 0.0) } else { (ROW_H, SUB_H, GAP) };
@@ -722,7 +726,10 @@ impl SettingsPage {
             }
             let face = if open && alone.is_some() { Face::Semibold } else { Face::Ui };
             p.text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
-            if !open {
+            // the chevron promises sub-entries: only where opening the section would list some
+            let listed = if *sec == Sec::Theme { settings_theme::GROUP_NAMES.len() } else { settings_data::groups(*sec).len() };
+            if !open && alone.is_some() && listed > 1 {
+                self.geo.chevrons += 1;
                 p.icon(glyph::RIGHT, 10.0, row.right() - 14.0, row.cy(), pal.faint);
             }
             self.geo.rail.push((row, Hit::Section(i)));
@@ -2664,5 +2671,140 @@ mod tests {
                 assert!(r.page.content_bottom() <= body.bottom() + 0.5);
             }
         }
+    }
+
+    /// One draw, not the rig's two: the rail must be right in the first frame after a change.
+    fn draw_once(r: &mut Rig) {
+        let (w, h) = r.size;
+        let area = r.area();
+        let mut bmp = mdshared_text::Bitmap::new((w * r.scale) as u32, (h * r.scale) as u32);
+        let mut p = Painter::new(&mut bmp, &mut r.gfx, r.scale);
+        r.page.draw(&mut p, area, false);
+    }
+
+    fn subs(r: &SettingsPage) -> usize {
+        r.geo.rail.iter().filter(|(_, h)| matches!(h, Hit::Sub(_))).count()
+    }
+
+    #[test]
+    fn the_rail_lists_sections_only_when_every_group_is_on_the_page() {
+        for sec in [Sec::History, Sec::Cleaning, Sec::General] {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            open(&mut r, sec);
+            assert!(r.page.shows_all());
+            assert_eq!(subs(&r.page), 0, "{sec:?}: no sub-entries when all is on one page");
+            assert_eq!(r.page.rail_rects().len(), 9);
+            assert_eq!(r.page.group_rect(1), Rect::default());
+        }
+        let mut t = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut t, Sec::Theme);
+        assert_eq!(subs(&t.page), 0, "the wide Theme page lists no groups either");
+    }
+
+    #[test]
+    fn the_rail_lists_the_groups_when_the_window_shows_one_at_a_time() {
+        for sec in [Sec::History, Sec::Cleaning, Sec::Theme] {
+            let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+            open(&mut r, sec);
+            assert!(!r.page.shows_all(), "{sec:?}");
+            let n = r.page.group_names().len();
+            assert!(n > 1);
+            assert_eq!(subs(&r.page), n, "{sec:?}: one sub-entry per group");
+            assert_eq!(r.page.rail_rects().len(), 9 + n);
+        }
+    }
+
+    #[test]
+    fn a_resize_across_the_threshold_changes_the_rail_in_the_same_frame() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::History);
+        let n = r.page.group_names().len();
+        r.size = crate::page::MIN_SIZE;
+        draw_once(&mut r);
+        assert!(!r.page.shows_all());
+        assert_eq!(subs(&r.page), n, "narrow: the first frame already lists the groups");
+        r.size = (1360.0, 860.0);
+        draw_once(&mut r);
+        assert!(r.page.shows_all());
+        assert_eq!(subs(&r.page), 0, "wide: the first frame already has none");
+        // a section switch in the narrow window: the new section's groups at once
+        r.size = crate::page::MIN_SIZE;
+        draw_once(&mut r);
+        r.page.open(Sec::ALL.iter().position(|s| *s == Sec::Cleaning).unwrap());
+        draw_once(&mut r);
+        assert_eq!(subs(&r.page), r.page.group_names().len());
+    }
+
+    #[test]
+    fn the_rail_has_only_what_is_shown_and_the_group_survives_a_wide_spell() {
+        let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+        open(&mut r, Sec::Cleaning);
+        let keep = r.page.group_rect(1);
+        r.click(keep);
+        assert_eq!(r.page.group(), 1);
+        r.size = (1360.0, 860.0);
+        r.draw();
+        assert!(r.page.shows_all());
+        // every rail row is a section; a click on one of them goes to it, none lands on a group
+        assert!(r.page.geo.rail.iter().all(|(_, h)| matches!(h, Hit::Section(_))));
+        assert_eq!(r.page.group(), 1, "the remembered group stays");
+        r.size = crate::page::MIN_SIZE;
+        draw_once(&mut r);
+        assert_eq!(r.page.group(), 1);
+        assert!(r.page.one.contains_key(&(r.page.section(), 1)), "and is the one shown again");
+        assert_eq!(r.page.rail_rects().len(), 9 + r.page.group_names().len());
+        // the rows of the rail stay below one another with nothing hidden under another
+        let rects = r.page.rail_rects();
+        assert!(rects.windows(2).all(|w| w[1].y >= w[0].bottom() - 0.5), "rail rows do not overlap");
+    }
+
+    #[test]
+    fn a_find_hit_reaches_its_setting_with_the_rail_with_or_without_groups() {
+        for (size, all) in [((1360.0, 860.0), true), (crate::page::MIN_SIZE, false)] {
+            let mut r = Rig::new(size, 1.0, true);
+            open(&mut r, Sec::General);
+            r.page.find_text("recycle bin");
+            assert_eq!(r.page.hits()[0].2, "recycleOwn");
+            r.page.key(&KeyName::Down, Mods::default(), None);
+            r.page.key(&KeyName::Up, Mods::default(), None);
+            r.page.key(&KeyName::Enter, Mods::default(), None);
+            r.draw();
+            assert_eq!(Sec::ALL[r.page.section()], Sec::Cleaning);
+            assert_eq!(r.page.shows_all(), all);
+            assert_eq!(subs(&r.page) > 0, !all);
+            let b = r.page.find_shown(|b| Some((b.form.focus_id(), b.id_of("recycleOwn")))).unwrap();
+            assert!(b.1.is_some() && b.0 == b.1, "the keyboard is on the setting ({size:?})");
+            if !all {
+                let g = r.page.group();
+                assert!(r.page.group_rect(g).h > 0.0, "the group the hit went to is in the rail");
+            }
+        }
+    }
+
+    #[test]
+    fn section_chevrons_show_only_where_opening_would_list_groups() {
+        let wide = (1360.0, 860.0);
+        for sec in [Sec::History, Sec::Search, Sec::Theme, Sec::Data] {
+            let mut r = Rig::new(wide, 1.0, true);
+            open(&mut r, sec);
+            assert_eq!(r.page.geo.chevrons, 0, "{sec:?}: no chevron in the wide rail");
+        }
+        for sec in [Sec::History, Sec::Search, Sec::Theme] {
+            let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+            open(&mut r, sec);
+            // every other section but Data (one group) and AI-style single-group ones has one
+            let multi = Sec::ALL.iter().enumerate().filter(|(i, s)| *i != r.page.section() && (**s == Sec::Theme || settings_data::groups(**s).len() > 1)).count();
+            assert_eq!(r.page.geo.chevrons, multi, "{sec:?}: narrow chevrons");
+            assert!(multi > 0);
+        }
+        // the same frame as the sub-entries: a resize flips them with the list
+        let mut r = Rig::new(wide, 1.0, true);
+        open(&mut r, Sec::History);
+        r.size = crate::page::MIN_SIZE;
+        draw_once(&mut r);
+        assert!(r.page.geo.chevrons > 0);
+        r.size = wide;
+        draw_once(&mut r);
+        assert_eq!(r.page.geo.chevrons, 0);
     }
 }

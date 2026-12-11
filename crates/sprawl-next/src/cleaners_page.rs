@@ -1179,7 +1179,8 @@ impl CleanersPage {
         let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         clean_flow::sync(&mut self.cleanup, Some(&a));
         let world = self.world();
-        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &*world) {
+        let count = self.counts_live();
+        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &*world, count) {
             clean_flow::Opened::Review => {
                 let root = o.tree.root_path.clone();
                 let shown = clean_flow::privacy_shown(&self.cleanup, &a, &self.memory, &*world);
@@ -1235,9 +1236,11 @@ impl CleanersPage {
         let world = self.world();
         let p = clean_flow::poll(&mut self.cleanup, &mut self.memory, &mut self.flow.keeps, &*world);
         if p.recount {
-            // made here when the ticks are bound to this tab's read; else the Advisor's report
-            // is theirs, and it makes the count on its own poll
-            let made = match self.own.as_ref() {
+            // made here when the ticks are bound to this tab's read and this run counts (a
+            // picture's or a sealed one reads nothing of the disk for its figures); else it is
+            // left owed to the Advisor, which makes it for its report or, counting nothing
+            // either, lets it go
+            let made = match self.own.as_ref().filter(|_| self.counts_live()) {
                 Some(o) => {
                     let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
                     clean_flow::recount(&mut self.cleanup, &a, &self.memory, &*world)
