@@ -909,6 +909,18 @@ impl AdvisorPage {
         true
     }
 
+    /// The "Free at least" box takes the keyboard, and Remembered's preference box loses it.
+    fn focus_goal(&mut self) {
+        self.goal_focused = true;
+        self.pref_focused = false;
+    }
+
+    /// Remembered's preference box takes the keyboard, and the goal box loses it.
+    fn focus_pref(&mut self) {
+        self.pref_focused = true;
+        self.goal_focused = false;
+    }
+
     /// A Cleaners run or its result is on show: the ticks are the Cleaners read's (its privacy
     /// parts held back stay ticked for Check again), so the Advisor's report doesn't bind them.
     fn cleaners_run(cl: &CleanersPage) -> bool {
@@ -1467,7 +1479,7 @@ impl AdvisorPage {
             Hit::KeptShow => self.show_kept = !self.show_kept,
             Hit::MemShow => self.show_memory = !self.show_memory,
             Hit::QuietShow => self.show_quiet = !self.show_quiet,
-            Hit::Pref => self.pref_focused = true,
+            Hit::Pref => self.focus_pref(),
             Hit::PrefAdd => self.add_pref(),
             Hit::ForgetPref(i, text) => self.forget_pref(i, &text),
             Hit::ForgetLabel(i, pattern) => self.forget_label(i, &pattern),
@@ -1520,7 +1532,7 @@ impl AdvisorPage {
             Hit::GrowthHistory => self.want_map = Some(crate::tabs::MapAsk::PlayHistory),
             Hit::GrowthTide => self.want_map = Some(crate::tabs::MapAsk::Tideline),
             Hit::GrowthPaint => self.want_map = Some(crate::tabs::MapAsk::PaintGrowth),
-            Hit::Goal => self.goal_focused = true,
+            Hit::Goal => self.focus_goal(),
             Hit::Review => {
                 if !self.owed_before_cleaning() {
                     self.review();
@@ -2189,8 +2201,11 @@ impl AdvisorPage {
                 (false, None, false)
             }
             Event::Key(k) if self.pref_focused => {
+                // a held Enter adds once (its repeats are the box's, and do nothing)
                 if k.name == Some(KeyName::Enter) {
-                    self.act(&Hit::PrefAdd);
+                    if !k.repeat {
+                        self.act(&Hit::PrefAdd);
+                    }
                     return (true, None, true);
                 }
                 (false, None, false)
@@ -2679,7 +2694,7 @@ impl Body for AdvisorPage {
             match self.goal.on_event(cx, &mut self.goal_input, goal, self.goal_focused, event) {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
-                    self.goal_focused = true;
+                    self.focus_goal();
                     self.touch();
                     cx.request_redraw_all();
                     return Took::Used;
@@ -2704,8 +2719,7 @@ impl Body for AdvisorPage {
             match self.pref.on_event(cx, &mut self.pref_input, pref, self.pref_focused, event) {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
-                    self.pref_focused = true;
-                    self.goal_focused = false;
+                    self.focus_pref();
                     self.touch();
                     cx.request_redraw_all();
                     return Took::Used;

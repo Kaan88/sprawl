@@ -2915,6 +2915,39 @@ fn preferences_and_labels_are_remembered_and_forgotten_by_what_they_say() {
     assert!(pg.cl.borrow().memory.labels.is_empty() && pg.cl.borrow().memory.check_owed());
 }
 
+/// One box has the keyboard at a time: a press on the goal box takes it from the preference
+/// box, and the other way round.
+#[test]
+fn the_goal_box_and_the_preference_box_take_the_keyboard_from_each_other() {
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![cache()], sink);
+    pg.act(&Hit::Pref);
+    assert!(pg.pref_focused && !pg.goal_focused);
+    pg.act(&Hit::Goal);
+    assert!(pg.goal_focused && !pg.pref_focused, "the goal box has it alone");
+    pg.act(&Hit::Pref);
+    assert!(pg.pref_focused && !pg.goal_focused);
+}
+
+/// A held Enter in the preference box remembers it once: its repeats add nothing.
+#[test]
+fn a_held_enter_in_the_preference_box_adds_once() {
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![cache()], sink);
+    pg.act(&Hit::Pref);
+    let enter = |repeat: bool| Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Enter), mods: Default::default(), text: None, repeat });
+    pg.pref.field_mut().set_text("I still play my Steam games");
+    assert!(pg.handle(&enter(true)).2, "a repeat is the box's");
+    assert!(pg.cl.borrow().memory.prefs.is_empty(), "a repeat adds nothing");
+    pg.handle(&enter(false));
+    assert_eq!(pg.cl.borrow().memory.prefs.len(), 1);
+    // the box was emptied; typed again and held, the repeats add nothing more
+    pg.pref.field_mut().set_text("I still play my Steam games");
+    pg.handle(&enter(true));
+    pg.handle(&enter(true));
+    assert_eq!(pg.cl.borrow().memory.prefs.len(), 1);
+}
+
 /// What learning keeps out of automatic choices is listed under Not recommended again, and a
 /// hand can tick it as its group's rows; Tick the safe ones never does.
 #[test]
