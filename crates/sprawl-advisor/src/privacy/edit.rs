@@ -29,14 +29,16 @@
 //!    Chromium's `lockfile`): if it started meanwhile, the edit is rolled back. No VACUUM (the
 //!    browser does its own), so the file may not get smaller.
 //!
-//! A log or journal the browser left behind (a `-wal` or `-journal` with anything in it, or a
-//! `-shm` at all: [`unclean`]) holds the edit at the scan, in Preview, at the run's first look
-//! and again right before the read-write open, so SQLite never plays one back for Sprawl.
+//! A log or journal the browser left behind with anything in it (or a side file that isn't a
+//! plain file or can't be read: [`unclean`]) holds the edit at the scan, in Preview, at the
+//! run's first look and again right before the read-write open, so SQLite never plays one back
+//! for Sprawl. What a clean close leaves (empty `-wal`/`-journal`, Firefox's `-shm` index) is
+//! named in Preview and the confirmation, and copied with the database.
 //!
-//! The side files Sprawl held are released before SQLite opens them by path: the browser's own
-//! (empty) `-journal`/`-wal` are then SQLite's, not Sprawl's to hold (residual risk: one written
-//! in the instant between the last look and the open, which the browser-closed checks above are
-//! what keep from mattering).
+//! The side files Sprawl held are released before SQLite opens them by path: they are then
+//! SQLite's, not Sprawl's to hold (residual risk: one written in the instant between the last
+//! look and `BEGIN IMMEDIATE`, which the browser-closed checks above are what keep from
+//! mattering).
 //!
 //! Reading for the review ([`rows`]) opens the database read-only and immutable: even a
 //! read-only SQLite open of a WAL database makes a `-shm` and a `-wal` beside it, and Sprawl
