@@ -382,6 +382,11 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
             let th = k.fitted(Face::Ui, 12.0, x, y + 6.0, (right - nw - 10.0 - x).max(0.0), 18.0, &r.title, t.t1);
             y += (th + 16.0).max(34.0);
         }
+        // what each Put back said, under the rows: it only ever adds below them, so no Put back
+        // button moves (above them it would push every row down)
+        for said in &d.registry_said {
+            y += k.para(Face::Ui, 12.0, x, y + 2.0, w, said, t.t2) + 6.0;
+        }
         y += 4.0;
     }
     if !d.output.is_empty() {

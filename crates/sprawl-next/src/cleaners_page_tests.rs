@@ -1670,15 +1670,36 @@ fn preview_counts_on_a_fixture_and_deletes_nothing() {
     let _ = std::fs::remove_dir_all(&fx);
 }
 
-/// Round 8 #1 on this tab: with no message before, the Put back's message moves the first
-/// part's button under the pointer; the double-click's second press is swallowed at the press.
+/// Round 9 #1 on this tab: for each outcome, every Put back button left keeps its exact
+/// rectangle (what Put back says goes under the rows), with no message showing before.
 #[test]
-fn put_back_on_this_tab_swallows_the_rest_of_its_sequence_though_the_rows_move() {
+fn nothing_moves_under_a_put_back_on_this_tab_for_any_outcome() {
+    for (what, restore) in crate::advisor_page::tests::outcomes() {
+        let mut pg = writing_page();
+        let (done, ids) = crate::advisor_page::tests::three_parts();
+        pg.cleanup.set_done(Some(done));
+        pg.flow.restore_with = Some(restore);
+        assert!(pg.flow.said.is_none());
+        let rects = |geo: &Geo| geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect::<Vec<_>>();
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let before = rects(&geo);
+        let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press(&mut pg, r);
+        release(&mut pg, r);
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let kept: Vec<_> = before.iter().filter(|(id, _)| what != "wrote" || *id != ids[1]).copied().collect();
+        assert_eq!(rects(&geo), kept, "{what}: every Put back left is where it was");
+    }
+}
+
+/// Round 9 #3 on this tab: the second guard. A part that left some values keeps its button
+/// under the pointer; the double-click's second press is swallowed at the press.
+#[test]
+fn put_back_on_this_tab_swallows_the_rest_of_its_sequence() {
     let mut pg = writing_page();
     let (done, ids) = crate::advisor_page::tests::three_parts();
     pg.cleanup.set_done(Some(done));
-    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
-    assert!(pg.flow.said.is_none());
+    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_partial);
     let before = crate::advisor_page::tests::restored();
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
     let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
@@ -1686,12 +1707,10 @@ fn put_back_on_this_tab_swallows_the_rest_of_its_sequence_though_the_rows_move()
     release(&mut pg, r);
     assert_eq!(crate::advisor_page::tests::restored(), before + 1);
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
-    assert_eq!(geo.hits.iter().rev().find(|(x, _)| x.contains(r.cx(), r.cy())).map(|(_, h)| h.clone()), Some(Hit::Flow(FlowHit::RegBack(ids[0]))), "the message moved the first part's button under the pointer");
+    assert_eq!(hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))), Some(r), "its button stays under the pointer");
     pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
     release(&mut pg, r);
     assert_eq!(crate::advisor_page::tests::restored(), before + 1, "the second press puts nothing back");
-    let d = pg.cleanup.done().unwrap();
-    assert!(!d.put_back(&d.registry[0]) && d.put_back(&d.registry[1]));
 }
 
 #[test]
@@ -1700,7 +1719,6 @@ fn put_back_on_this_tab_acts_once_for_a_double_click() {
     let (done, ids) = crate::advisor_page::tests::three_parts();
     pg.cleanup.set_done(Some(done));
     pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
-    pg.flow.said = Some(crate::advisor_page::tests::PUT_BACK_SAID.into());
     let before = crate::advisor_page::tests::restored();
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
     let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();

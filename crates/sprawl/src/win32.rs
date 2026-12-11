@@ -244,6 +244,13 @@ mod first_size_tests {
 extern "system" {
     fn GetKeyState(vk: i32) -> i16;
     fn GetDoubleClickTime() -> u32;
+    fn GetMessageTime() -> i32;
+}
+
+/// The time of the input message being handled now (`GetMessageTime`, ms on the system's
+/// tick clock): a press's own time, not when the UI thread got to it.
+pub fn message_time() -> u32 {
+    unsafe { GetMessageTime() as u32 }
 }
 
 /// The user's double-click time (Mouse settings).

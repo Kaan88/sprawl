@@ -522,6 +522,9 @@ pub struct Done {
     /// The registry parts put back from this result (by backup and part): each keeps its row,
     /// its button replaced by a plain line, so nothing moves under the pointer.
     pub registry_put_back: Vec<(PathBuf, String)>,
+    /// What each Put back of this result said, in order: shown under the registry rows, where
+    /// it only ever adds below them, so no Put back button moves.
+    pub registry_said: Vec<String>,
     pub privacy_open: Vec<String>,
     /// The folders holding the copies of databases edited in this run.
     pub edit_backups: Vec<PathBuf>,

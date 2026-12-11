@@ -129,31 +129,78 @@ fn put_back_parts(pg: &AdvisorPage, ids: &[u64]) -> Vec<bool> {
     ids.iter().map(|id| d.registry.iter().find(|r| clean_flow::reg_id(r) == *id).is_some_and(|r| d.put_back(r))).collect()
 }
 
-/// Round 8 #1: what a Put back says is drawn above the rows and moves them, so the first
-/// part's button comes under the pointer after a Put back on the second (no message showing
-/// before). The rest of that pointer sequence is swallowed at the press, at scales 1 and 1.5:
-/// the double-click's second press, and a press started inside the double-click time (and
-/// released after it), put nothing back; a fresh press after that time does.
+/// Every Put back button on the page, by its part, with its place.
+fn put_back_rects(pg: &AdvisorPage) -> Vec<(u64, Rect)> {
+    pg.geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect()
+}
+
+/// Put back's restore in a test that couldn't read the backup.
+fn restored_err(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+    RESTORED.with(|r| r.set(r.get() + 1));
+    Err("the backup is gone".into())
+}
+
+/// The four outcomes of a Put back: wrote all, wrote some and left some, wrote nothing,
+/// failed.
+pub(crate) fn outcomes() -> [(&'static str, clean_flow::Restore); 4] {
+    [("wrote", restored_ok), ("partial", restored_partial), ("nothing", restored_none), ("failed", restored_err)]
+}
+
+/// Round 9 #1: nothing moves under a Put back. For each outcome, at scales 1 and 1.5, with no
+/// message showing before: every Put back button left keeps its exact rectangle (what Put back
+/// says goes under the rows, never above them), and a part done shows no button.
 #[test]
-fn a_put_back_swallows_the_rest_of_its_pointer_sequence_though_the_rows_move() {
+fn nothing_moves_under_a_put_back_for_any_outcome() {
+    for scale in [1.0, 1.5] {
+        for (what, restore) in outcomes() {
+            let mut pg = page(vec![]);
+            let (done, ids) = three_parts();
+            pg.cl.borrow_mut().cleanup.set_done(Some(done));
+            pg.cl.borrow_mut().flow.restore_with = Some(restore);
+            assert!(pg.cl.borrow().flow.said.is_none());
+            drawn_at(&mut pg, 1360.0, 860.0, scale);
+            let before = put_back_rects(&pg);
+            assert_eq!(before.len(), 3);
+            let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+            press_at(&mut pg, r, 1);
+            release_at(&mut pg, r);
+            assert!(!pg.cl.borrow().cleanup.done().unwrap().registry_said.is_empty(), "{what}: said");
+            drawn_at(&mut pg, 1360.0, 860.0, scale);
+            let after = put_back_rects(&pg);
+            let kept: Vec<(u64, Rect)> = before.iter().filter(|(id, _)| what != "wrote" || *id != ids[1]).copied().collect();
+            assert_eq!(after, kept, "x{scale} {what}: every Put back left is where it was");
+            if what == "wrote" {
+                assert!(!matches!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(_)))), "x{scale}: no Put back under the pointer");
+            }
+        }
+    }
+}
+
+/// Round 8 #1, kept as a second guard (round 9 #3): a press on a Put back button within the
+/// double-click time of a Put back that acted does nothing, at scales 1 and 1.5. A part that
+/// left some values keeps its button under the pointer: the double-click's second press, a
+/// press started inside the time (released after it), and a press counted as a second click
+/// put nothing back; a fresh press after the time does. (The toolkit's events carry no input
+/// time: the time is when the press is handled, and its click count.)
+#[test]
+fn a_put_back_swallows_the_rest_of_its_pointer_sequence() {
     for scale in [1.0, 1.5] {
         let mut pg = page(vec![]);
         let (done, ids) = three_parts();
         pg.cl.borrow_mut().cleanup.set_done(Some(done));
-        pg.cl.borrow_mut().flow.restore_with = Some(restored_ok);
+        pg.cl.borrow_mut().flow.restore_with = Some(restored_partial);
         RESTORED.with(|r| r.set(0));
-        assert!(pg.cl.borrow().flow.said.is_none(), "no message before the first press");
         drawn_at(&mut pg, 1360.0, 860.0, scale);
         let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
         press_at(&mut pg, r, 1);
         release_at(&mut pg, r);
-        assert_eq!((restored(), put_back_parts(&pg, &ids)), (1, vec![false, true, false]), "x{scale}");
+        assert_eq!(restored(), 1, "x{scale}");
         drawn_at(&mut pg, 1360.0, 860.0, scale);
-        assert_eq!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[0]))), "x{scale}: the message moved the first part's button under the pointer");
+        assert_eq!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[1]))), "x{scale}: the part that left some keeps its button");
         // the double-click's second press
         press_at(&mut pg, r, 2);
         release_at(&mut pg, r);
-        assert_eq!((restored(), put_back_parts(&pg, &ids)), (1, vec![false, true, false]), "x{scale}: the second press puts nothing back");
+        assert_eq!(restored(), 1, "x{scale}: the second press puts nothing back");
         // a press started inside the double-click time, released after it
         press_at(&mut pg, r, 1);
         put_back_window_over(&pg);
@@ -166,7 +213,7 @@ fn a_put_back_swallows_the_rest_of_its_pointer_sequence_though_the_rows_move() {
         // a fresh press after that time acts
         press_at(&mut pg, r, 1);
         release_at(&mut pg, r);
-        assert_eq!((restored(), put_back_parts(&pg, &ids)), (2, vec![true, true, false]), "x{scale}");
+        assert_eq!(restored(), 2, "x{scale}");
     }
 }
 
@@ -1046,13 +1093,13 @@ pub(crate) fn restored_ok(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclea
 }
 
 /// Put back's restore in a test that wrote nothing (everything held or written over since).
-fn restored_none(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+pub(crate) fn restored_none(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
     RESTORED.with(|r| r.set(r.get() + 1));
     Ok(sprawl_advisor::regclean::Restored { list_held: 3, lists_changed: vec![r"Software\X\RunMRU".into()], ..Default::default() })
 }
 
 /// Put back's restore in a test that wrote one value and left one written over since.
-fn restored_partial(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+pub(crate) fn restored_partial(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
     RESTORED.with(|r| r.set(r.get() + 1));
     Ok(sprawl_advisor::regclean::Restored { written: 1, conflicts: vec![r"TypedPaths\url2".into()], ..Default::default() })
 }
@@ -1070,7 +1117,8 @@ fn a_put_back_that_left_some_values_keeps_its_button() {
     assert_eq!((restored(), put_back_parts(&pg, &ids)), (1, vec![false, false, false]), "not done");
     let cl = pg.cl.borrow();
     assert!(cl.flow.remake_advisor && cl.flow.remake_cleaners);
-    assert!(cl.flow.said.as_deref().is_some_and(|s| s.contains("left as it is") && s.contains("its Put back is still offered")), "{:?}", cl.flow.said);
+    let said = cl.cleanup.done().unwrap().registry_said.last().cloned();
+    assert!(said.as_deref().is_some_and(|s| s.contains("left as it is") && s.contains("its Put back is still offered")), "{said:?}");
     drop(cl);
     drawn(&mut pg, 1360.0, 860.0, true);
     assert!(hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[0]))).is_some(), "its button stays");
@@ -1079,10 +1127,6 @@ fn a_put_back_that_left_some_values_keeps_its_button() {
 pub(crate) fn restored() -> usize {
     RESTORED.with(Cell::get)
 }
-
-/// What Put back of a part of [`three_parts`] says (said before the press too, so the rows
-/// under the message move only by the part that went).
-pub(crate) const PUT_BACK_SAID: &str = "Put back 1 value in Part 0. Values written since stay.";
 
 /// Three registry parts on a result, each with its Put back (restored by [`restored_ok`]).
 pub(crate) fn three_parts() -> (sprawl_shell::cleanup_logic::Done, Vec<u64>) {
@@ -1100,8 +1144,6 @@ fn put_back_keeps_its_row_so_nothing_moves_under_the_pointer() {
     let (done, ids) = three_parts();
     pg.cl.borrow_mut().cleanup.set_done(Some(done));
     pg.cl.borrow_mut().flow.restore_with = Some(restored_ok);
-    // what a Put back says, already said: the message over the parts keeps its height
-    pg.cl.borrow_mut().flow.said = Some(PUT_BACK_SAID.into());
     RESTORED.with(|r| r.set(0));
     drawn(&mut pg, 1360.0, 860.0, true);
     let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();
@@ -1142,7 +1184,8 @@ fn a_put_back_that_wrote_nothing_keeps_its_row() {
     let cl = pg.cl.borrow();
     assert_eq!(cl.cleanup.done().unwrap().registry.len(), 3, "the part keeps its row");
     assert!(!cl.flow.rows_moved && !cl.flow.remake_advisor && !cl.flow.remake_cleaners);
-    assert!(cl.flow.said.as_deref().is_some_and(|s| s.starts_with("Put back 0 values in Part 0.") && s.contains("nothing was put back in it")), "{:?}", cl.flow.said);
+    let said = cl.cleanup.done().unwrap().registry_said.last().cloned();
+    assert!(said.as_deref().is_some_and(|s| s.starts_with("Put back 0 values in Part 0.") && s.contains("nothing was put back in it")), "{said:?}");
 }
 
 #[test]

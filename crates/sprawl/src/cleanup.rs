@@ -391,56 +391,17 @@ impl State {
             // what happened to them, in plain words
             let gone = done_words(d);
             let gone = gone.as_str();
-            let reg = registry_rows(d);
+            // the parts that can change after a Put back (the free space, read at each render)
+            // are above the registry rows: the foot is pinned to the bottom, so a change above
+            // them moves nothing under the pointer; below them is only what this result holds
             x += &format!(
-                r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{bg}" BorderBrush="{border}" BorderThickness="1"><StackPanel Spacing="6"><Grid><StackPanel Orientation="Horizontal" Spacing="10"><FontIcon Glyph="{glyph}" FontSize="{{$fs16}}" Foreground="{colour}"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold"/></StackPanel><Button x:Name="AdvCleanedOk" HorizontalAlignment="Right" Content="OK"/></Grid>{reg}<TextBlock Text="{gone} The tree, the map and the findings are updated.{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/><StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanMore" Content="Find more with AI"/>{log}</StackPanel>"##,
+                r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{bg}" BorderBrush="{border}" BorderThickness="1"><StackPanel Spacing="6"><Grid><StackPanel Orientation="Horizontal" Spacing="10"><FontIcon Glyph="{glyph}" FontSize="{{$fs16}}" Foreground="{colour}"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold"/></StackPanel><Button x:Name="AdvCleanedOk" HorizontalAlignment="Right" Content="OK"/></Grid><TextBlock Text="{gone} The tree, the map and the findings are updated.{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##,
                 ui::esc(&head),
                 self.tree.as_ref().and_then(|t| crate::win32::disk_space(&t.path_of(sprawl_core::ROOT))).map_or(String::new(), |(_, free)| ui::esc(&format!(" The disk now has {} free.", self.size(free)))),
                 num = crate::look::NUM,
-                // the record of what went: its file, or why there is none and the text to copy
-                log = match &d.log {
-                    Some(Ok(_)) => r##"<Button x:Name="AdvCleanLog" Content="See what was removed"/>"##,
-                    Some(Err(_)) => r##"<Button x:Name="AdvCleanCopy" Content="Copy summary" ToolTipService.ToolTip="What this clean-up removed, as its record would have said"/>"##,
-                    None => "",
-                }
             );
-            if let Some(Err(e)) = &d.log {
-                x += &format!(
-                    r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$warn}}" TextWrapping="Wrap"/>"##,
-                    ui::esc(&format!("The clean-up finished, but its record couldn't be saved ({e}). Copy summary keeps what it removed."))
-                );
-            }
-            // a privacy set held because its browser was open leads somewhere
-            if !d.privacy_open.is_empty() {
-                x += &format!(
-                    r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$warn}}" TextWrapping="Wrap" VerticalAlignment="Center"/><Button x:Name="AdvPvAgain" Content="Check again"/></StackPanel>"##,
-                    ui::esc(&close_then(&d.privacy_open))
-                );
-            }
-            if !d.problems.is_empty() {
-                x += r##"<TextBlock Text="Some things couldn't go (in use, no access, or no room in the Recycle Bin): they stay as they were." FontSize="{$fs12}" Foreground="{$warn}" TextWrapping="Wrap"/>"##;
-                for p in d.problems.iter().take(8) {
-                    x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap" Margin="10,0,0,0"/>"##, ui::esc(p));
-                }
-            }
-            if let Some(left) = d.left_alone() {
-                x += &format!(r##"<TextBlock Text="Left alone: {}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&left));
-            }
-            if let Some(keep) = &d.first_kept_path {
-                x += &format!(r##"<TextBlock Text="{}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&sprawl_advisor::memory::keep_reason(keep)));
-            }
-            if !d.output.is_empty() {
-                x += &format!(
-                    r##"<Border Padding="10,8" CornerRadius="{{$rc5}}" Background="{{$shade}}"><TextBlock FontFamily="Consolas" FontSize="{{$fs12}}" TextWrapping="Wrap" IsTextSelectionEnabled="True" Text="{}"/></Border>"##,
-                    d.output.iter().map(|l| ui::esc(l)).collect::<Vec<_>>().join("&#10;")
-                );
-            }
-            if !d.prevention.is_empty() {
-                x += r##"<TextBlock Text="Keep it from coming back" FontSize="{$fs13}" FontWeight="SemiBold" Margin="0,6,0,0"/>"##;
-                for tip in d.prevention.iter().take(5) {
-                    x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>"##, ui::esc(tip));
-                }
-            }
+            x += &registry_rows(d);
+            x += &result_tail(d);
             x += "</StackPanel></Border>";
         }
         x
@@ -741,7 +702,7 @@ impl State {
         if c.running().is_none() {
             if c.is_reviewing() {
                 x += &self.cleanup_review_xaml();
-            } else if self.advice().is_some_and(|r| !r.privacy.is_empty() || r.findings.iter().zip(&r.counted).any(|(f, k)| !matches!(untickable(f, *k), Some("")))
+            } else if bar_under_result(c.done().is_some()) && self.advice().is_some_and(|r| !r.privacy.is_empty() || r.findings.iter().zip(&r.counted).any(|(f, k)| !matches!(untickable(f, *k), Some("")))
                 || !self.advisor.cleaners_tab_on() && (!r.games.is_empty() || self.advisor.goal_options || r.findings.iter().any(|f| f.remedy == Remedy::Move))) {
                 x += &self.cleanup_bar_xaml(crate::advisor::GOAL_EXAMPLE);
             }
@@ -831,6 +792,67 @@ pub(crate) fn open_log(p: &Path) -> std::io::Result<()> {
 }
 
 
+
+/// Whether the selection tray may show under the foot's clean-up status: not while a result is
+/// on show (it would come and go with the findings a Put back reads again, and the foot is
+/// pinned to the bottom, so the result above it would move under the pointer). It comes back
+/// when the result is dismissed.
+pub(crate) fn bar_under_result(result_on_show: bool) -> bool {
+    !result_on_show
+}
+
+/// What the result card shows under its registry rows: only what the result itself holds (its
+/// record, what couldn't go, its notes), never anything a Put back or a render changes, so the
+/// rows above it stay where they are (the foot is pinned to the bottom).
+pub(crate) fn result_tail(d: &sprawl_shell::cleanup_logic::Done) -> String {
+    let mut x = format!(
+        r##"<StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanMore" Content="Find more with AI"/>{}</StackPanel>"##,
+        // the record of what went: its file, or why there is none and the text to copy
+        match &d.log {
+            Some(Ok(_)) => r##"<Button x:Name="AdvCleanLog" Content="See what was removed"/>"##,
+            Some(Err(_)) => r##"<Button x:Name="AdvCleanCopy" Content="Copy summary" ToolTipService.ToolTip="What this clean-up removed, as its record would have said"/>"##,
+            None => "",
+        }
+    );
+    if let Some(Err(e)) = &d.log {
+        x += &format!(
+            r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$warn}}" TextWrapping="Wrap"/>"##,
+            ui::esc(&format!("The clean-up finished, but its record couldn't be saved ({e}). Copy summary keeps what it removed."))
+        );
+    }
+    // a privacy set held because its browser was open leads somewhere
+    if !d.privacy_open.is_empty() {
+        x += &format!(
+            r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$warn}}" TextWrapping="Wrap" VerticalAlignment="Center"/><Button x:Name="AdvPvAgain" Content="Check again"/></StackPanel>"##,
+            ui::esc(&close_then(&d.privacy_open))
+        );
+    }
+    if !d.problems.is_empty() {
+        x += r##"<TextBlock Text="Some things couldn't go (in use, no access, or no room in the Recycle Bin): they stay as they were." FontSize="{$fs12}" Foreground="{$warn}" TextWrapping="Wrap"/>"##;
+        for p in d.problems.iter().take(8) {
+            x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap" Margin="10,0,0,0"/>"##, ui::esc(p));
+        }
+    }
+    if let Some(left) = d.left_alone() {
+        x += &format!(r##"<TextBlock Text="Left alone: {}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&left));
+    }
+    if let Some(keep) = &d.first_kept_path {
+        x += &format!(r##"<TextBlock Text="{}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&sprawl_advisor::memory::keep_reason(keep)));
+    }
+    if !d.output.is_empty() {
+        x += &format!(
+            r##"<Border Padding="10,8" CornerRadius="{{$rc5}}" Background="{{$shade}}"><TextBlock FontFamily="Consolas" FontSize="{{$fs12}}" TextWrapping="Wrap" IsTextSelectionEnabled="True" Text="{}"/></Border>"##,
+            d.output.iter().map(|l| ui::esc(l)).collect::<Vec<_>>().join("&#10;")
+        );
+    }
+    if !d.prevention.is_empty() {
+        x += r##"<TextBlock Text="Keep it from coming back" FontSize="{$fs13}" FontWeight="SemiBold" Margin="0,6,0,0"/>"##;
+        for tip in d.prevention.iter().take(5) {
+            x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>"##, ui::esc(tip));
+        }
+    }
+    x
+}
 /// The result's registry parts, each with its Put back. A part put back keeps its row where it
 /// is, its button replaced by a plain "Put back" line the button's size (an unnamed sizer that
 /// takes no press, wired to nothing), so no other part's button moves under the pointer.
@@ -845,7 +867,9 @@ pub(crate) fn registry_rows(d: &sprawl_shell::cleanup_logic::Done) -> String {
             // a keyboard stop that does nothing on Enter: the focus goes here after the Put back
             format!(r##"<ContentControl x:Name="AdvRegDone{i}" IsTabStop="True" UseSystemFocusVisuals="True" AutomationProperties.Name="Put back: done"><Grid><Button Content="Put back" Opacity="0" IsHitTestVisible="False" IsTabStop="False" AutomationProperties.AccessibilityView="Raw"/><TextBlock Text="Put back" FontSize="{{$fs12}}" Foreground="{{$text2}}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid></ContentControl>"##)
         } else {
-            format!(r##"<Button x:Name="AdvRegBack{i}" Content="Put back"/>"##)
+            // Click at the press: the decision is made where the press is, before anything can
+            // move (WinUI raises Click on release otherwise)
+            format!(r##"<Button x:Name="AdvRegBack{i}" Content="Put back" ClickMode="Press"/>"##)
         };
         reg += &format!(
             r##"<Grid ColumnSpacing="10"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" ToolTipService.ToolTip="{0}" FontSize="{{$fs12}}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" {num} FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center"/>{action}</StackPanel></Grid>"##,

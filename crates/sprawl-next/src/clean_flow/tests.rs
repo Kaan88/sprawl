@@ -479,15 +479,19 @@ fn put_back_waits_for_other_work_and_says_why_it_failed() {
     b.busy = false;
     act_on(&mut b, &mut flow, FlowHit::RegBack(id), &Fake { read_only: true, ..Fake::default() });
     assert_eq!(flow.said, None);
-    // the backup can't be read: said, and the part stays on the result
+    assert!(b.c.done().unwrap().registry_said.is_empty());
+    // the backup can't be read: said under the registry rows (never above them), and the part
+    // stays on the result
     let out = act_on(&mut b, &mut flow, FlowHit::RegBack(id), &Fake::default());
     assert!(!out.again);
-    assert!(flow.said.as_deref().is_some_and(|s| s.starts_with("The backup couldn't be put back: ")), "{:?}", flow.said);
+    let said = b.c.done().unwrap().registry_said.clone();
+    assert!(said.len() == 1 && said[0].starts_with("The backup couldn't be put back: "), "{said:?}");
+    assert_eq!(flow.said, None, "nothing said above the rows");
     assert_eq!(b.c.done().unwrap().registry.len(), 1);
     // a part that isn't there: nothing
-    flow.said = None;
+    flow.put_back_at = None;
     assert_eq!(act_on(&mut b, &mut flow, FlowHit::RegBack(id ^ 1), &Fake::default()), Acted::default());
-    assert_eq!(flow.said, None);
+    assert_eq!(b.c.done().unwrap().registry_said.len(), 1);
 }
 
 #[test]
@@ -503,12 +507,11 @@ fn put_back_is_bound_to_its_backup_and_part_not_its_place() {
     // the second part's button, pressed after the first part went from the list: still the second
     b.c.done_mut().unwrap().registry.remove(0);
     act_on(&mut b, &mut flow, FlowHit::RegBack(id), &Fake::default());
-    let said = flow.said.clone().unwrap_or_default();
+    let said = b.c.done().unwrap().registry_said.last().cloned().unwrap_or_default();
     assert!(said.contains("second.reg") || said.starts_with("The backup couldn't be put back"), "{said}");
     // the first part's button, its part gone: nothing is put back, nothing is said
-    flow.said = None;
     assert_eq!(act_on(&mut b, &mut flow, FlowHit::RegBack(reg_id(&first)), &Fake::default()), Acted::default());
-    assert_eq!(flow.said, None, "no other part is put back in its place");
+    assert_eq!(b.c.done().unwrap().registry_said.len(), 1, "no other part is put back in its place");
 }
 
 thread_local! {

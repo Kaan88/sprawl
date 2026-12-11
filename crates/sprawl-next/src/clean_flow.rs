@@ -818,11 +818,12 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             // on nothing (its row shows no button)
             let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id && !d.put_back(r))).cloned() else { return out };
             let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
-            // whatever it says goes above the rows and moves them: the rest of this pointer
-            // sequence puts nothing back
+            // a second guard: the rest of this pointer sequence puts nothing back
             flow.put_back_at = Some(Instant::now());
             // bound to the record this row shows: a record that grew since writes nothing
-            flow.said = Some(match restore(&rec.backup, Some(&rec.part), &rec.record) {
+            // said under the registry rows, never above them (round 9: nothing moves under a
+            // Put back)
+            let said = match restore(&rec.backup, Some(&rec.part), &rec.record) {
                 // nothing written: the part keeps its row and its Put back, and nothing was
                 // changed for the reports to read again
                 Ok(r) if r.wrote_nothing() => r.words(&rec.title),
@@ -843,7 +844,10 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                     r.words(&rec.title)
                 }
                 Err(e) => format!("The backup couldn't be put back: {e}"),
-            });
+            };
+            if let Some(d) = c.done_mut() {
+                d.registry_said.push(said);
+            }
         }
         FlowHit::PrivacyAgain => {
             // 1.0.16's AdvPvAgain: the result closed, the browsers read now, the review again
