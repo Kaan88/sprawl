@@ -25,6 +25,7 @@
 //!                                              a chip's menu, the saved searches' menu, the
 //!                                              "Search in" menu, and the history they show)
 //!             [--about | --shortcuts | --coverage] [--settings <section> [--group <n>] [--find <text>]]
+//!             [--put-back ask|refused|result|long]  (Settings > Cleaning's registry Put back)
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!             [--advisor <step>...]            (with --tab 2: see AdvisorPage::picture_steps)
 //!                                              draws the window into a picture, with no window
@@ -5612,6 +5613,10 @@ pub(crate) struct Args {
     look: Option<String>,
     /// Pictures only: the Settings option whose dropdown is open (`--open <key>`).
     open: Option<String>,
+    /// Pictures only: Settings' registry Put back of the first backup listed (`--put-back
+    /// ask|refused|result|long`): its question open, the bar's refusal while a clean-up runs,
+    /// or what it says after (`long`: one that left values as they were).
+    put_back: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
     /// Pictures only: the Advisor's report made on a tab that shows the map (`--advised`), so
@@ -5717,6 +5722,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--cleaners") => a.cleaners.push(text()),
             Some("--look") => a.look = Some(text()),
             Some("--open") => a.open = Some(text()),
+            Some("--put-back") => a.put_back = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
@@ -6095,7 +6101,37 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
         }
         settings_host::paint(page, &mut sp, &mut p, &view);
     }
+    if let Some(step) = &a.put_back {
+        settings_put_back_step(&mut sp, step)?;
+        settings_host::paint(page, &mut sp, &mut p, &view);
+    }
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// A picture's Settings Put back of the first backup listed (`--put-back <step>`): its question
+/// open (`ask`), refused while a clean-up runs (`refused`), or answered with what a Put back says
+/// after (`result`; `long`, one that left values as they were). Nothing is put back: the
+/// answers are made of the shared words.
+fn settings_put_back_step(sp: &mut settings_page::SettingsPage, step: &str) -> Result<(), String> {
+    use sprawl_advisor::regclean::Restored;
+    use sprawl_shell::reg_backups::{refusal, Answer, Busy};
+    let title = sp.draft.env.backups.as_ref().and_then(|l| l.first()).map(|b| b.title.clone()).ok_or("no backups listed")?;
+    let restored = match step {
+        "ask" => {
+            sp.ask_put_back(0, None);
+            return Ok(());
+        }
+        "refused" => {
+            sp.ask_put_back(0, refusal(Busy { cleanup: true, ..Busy::default() }));
+            return Ok(());
+        }
+        "result" => Restored { written: 2, ..Restored::default() },
+        "long" => Restored { written: 3, conflicts: (1..=9).map(|i| format!("TypedPaths\\url{i}")).collect(), not_removed: 2, ..Restored::default() },
+        other => return Err(format!("no Put back step {other}")),
+    };
+    let said = restored.words(&title);
+    sp.put_back_answered(Answer { said, restored: Some(restored) }, None);
+    Ok(())
 }
 
 fn seal_diagnostic_profile() {
@@ -11277,6 +11313,96 @@ mod tests {
         fn sheet_open(&self) -> bool {
             self.sheet
         }
+    }
+
+    thread_local! {
+        /// What Settings' Put back handed the restore: the file, the part, the record.
+        static PUT_BACK_SEEN: RefCell<Vec<(PathBuf, Option<String>, sprawl_advisor::regclean::BackupRecord)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn put_back_seeing(path: &Path, part: Option<&str>, shown: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+        PUT_BACK_SEEN.with(|s| s.borrow_mut().push((path.to_path_buf(), part.map(str::to_string), shown.clone())));
+        Ok(sprawl_advisor::regclean::Restored { written: 2, ..Default::default() })
+    }
+
+    /// The window with Settings open on Cleaning over six stand-in registry backups, and the
+    /// Advisor and Cleaners tabs over one shared Cleaners page of a run that writes (`writes`),
+    /// whose Put back restores through a stand-in that writes nothing.
+    fn put_back_window(writes: bool) -> (Next, Rc<RefCell<cleaners_page::CleanersPage>>) {
+        let mut n = next();
+        let policy = if writes { cleaners_page::Policy { persist: true, profile: false } } else { cleaners_page::Policy::SEALED };
+        let shared = Rc::new(RefCell::new(cleaners_page::CleanersPage::with_policy(policy)));
+        shared.borrow_mut().flow.restore_with = Some(put_back_seeing);
+        n.page.slots[2] = tabs::Slot::built(crate::advisor_page::AdvisorPage::new(shared.clone()));
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
+        let env = || {
+            let mut e = settings_data::Env::demo();
+            e.backups = Some(settings_data::demo_backups(6));
+            e
+        };
+        assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Cleaning, true, |_| env()));
+        PUT_BACK_SEEN.with(|s| s.borrow_mut().clear());
+        (n, shared)
+    }
+
+    fn route(n: &mut Next, out: settings_page::Outcome) {
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Redraw));
+    }
+
+    fn put_back_note(n: &Next) -> Option<String> {
+        n.settings_open.as_ref().and_then(|sp| sp.note().map(|(t, _)| t.to_string()))
+    }
+
+    /// 1.0.16 refuses Put back in a run that writes nothing (its screenshot mode), and so does a
+    /// picture's or a timed run here: no question, no restore.
+    #[test]
+    fn settings_put_back_writes_nothing_in_a_run_that_writes_nothing() {
+        let (mut n, _) = put_back_window(false);
+        route(&mut n, settings_page::Outcome::AskPutBack(0));
+        assert_eq!(put_back_note(&n).as_deref(), Some(sprawl_shell::reg_backups::WRITES_NOTHING));
+        assert!(n.settings_open.as_ref().unwrap().asking().is_none());
+        let offer = sprawl_shell::reg_backups::offer(Some(&settings_data::demo_backups(1)), 0, None).unwrap();
+        route(&mut n, settings_page::Outcome::PutBack(offer));
+        assert_eq!(put_back_note(&n).as_deref(), Some(sprawl_shell::reg_backups::WRITES_NOTHING));
+        assert!(PUT_BACK_SEEN.with(|s| s.borrow().is_empty()), "nothing restored");
+    }
+
+    /// The press is refused while a scan or another file operation runs (1.0.16's
+    /// `registry_put_back_refusal`), and the answer is asked again: something that started while
+    /// the question was open refuses it too, and nothing is restored.
+    #[test]
+    fn settings_put_back_is_refused_while_anything_runs() {
+        let (mut n, shared) = put_back_window(true);
+        n.page.header.job = Some(Job { subject: PathBuf::from(r"C:\Fixture"), progress: Progress::new(), started: Instant::now() });
+        route(&mut n, settings_page::Outcome::AskPutBack(0));
+        assert_eq!(put_back_note(&n).as_deref(), Some("A scan is running. Put back can wait until it ends."));
+        assert!(n.settings_open.as_ref().unwrap().asking().is_none());
+        n.page.header.job = None;
+        route(&mut n, settings_page::Outcome::AskPutBack(0));
+        assert!(n.settings_open.as_ref().unwrap().asking().is_some(), "nothing runs: the question");
+        // an uncompress started while it was open
+        shared.borrow_mut().flow.file_op = true;
+        let offer = sprawl_shell::reg_backups::offer(Some(&settings_data::demo_backups(1)), 0, None).unwrap();
+        route(&mut n, settings_page::Outcome::PutBack(offer));
+        assert_eq!(put_back_note(&n).as_deref(), Some("Another file operation is running. Put back can wait until it ends."));
+        assert!(PUT_BACK_SEEN.with(|s| s.borrow().is_empty()), "nothing restored");
+        assert!(!shared.borrow().flow.remake_advisor && !shared.borrow().flow.remake_cleaners);
+    }
+
+    /// The answer Put back goes through the Cleaners tab's shared restore (the result's Put
+    /// back's own), with the file the question named in Sprawl's backup folder, its part and the
+    /// record it counted; what it did is said, and both tabs read the registry again.
+    #[test]
+    fn settings_put_back_restores_the_backup_asked_about_through_the_shared_restore() {
+        let (mut n, shared) = put_back_window(true);
+        let first = settings_data::demo_backups(1).remove(0);
+        let offer = sprawl_shell::reg_backups::offer(Some(std::slice::from_ref(&first)), 0, None).unwrap();
+        route(&mut n, settings_page::Outcome::PutBack(offer));
+        let seen = PUT_BACK_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let dir = sprawl_advisor::regclean::backup_dir().unwrap();
+        assert_eq!(seen, vec![(dir.join(first.path.file_name().unwrap()), Some(first.part.clone()), first.record.clone())]);
+        assert_eq!(put_back_note(&n).as_deref(), Some("Put back 2 values in Typed paths in the address bar. Values written since stay."));
+        assert!(shared.borrow().flow.remake_advisor && shared.borrow().flow.remake_cleaners);
     }
 
     #[test]

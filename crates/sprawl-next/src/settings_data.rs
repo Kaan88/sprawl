@@ -48,8 +48,9 @@ pub struct Env {
     pub drives: Vec<(String, String)>,
     /// The Advisor's keep list.
     pub kept: Option<Vec<String>>,
-    /// The registry backups, one line each.
-    pub backups: Option<Vec<String>>,
+    /// The registry backups Sprawl wrote, as Settings lists them (newest first), read when the
+    /// page opened and again after a Put back.
+    pub backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
     /// How many recent searches are kept.
     pub recent: Option<usize>,
     /// What the saved scans take, said in words.
@@ -72,13 +73,43 @@ pub struct Env {
     pub has_key: bool,
 }
 
+/// `n` registry backups for a picture or a test, newest first: fixture files in no real folder,
+/// of the registry parts Sprawl knows. The second is an older Sprawl's full snapshot, the third's
+/// record never completed (listed with no Put back), the rest each say how many values went.
+pub fn demo_backups(n: usize) -> Vec<sprawl_advisor::regclean::BackupInfo> {
+    use sprawl_advisor::regclean::{BackupInfo, BackupRecord};
+    const PARTS: [(&str, &str); 6] = [
+        ("registry.explorer/typedpaths", "Typed paths in the address bar"),
+        ("registry.explorer/runmru", "Run box history"),
+        ("registry.explorer/wordwheel", "Explorer search box history"),
+        ("registry.explorer/recentdocs", "Recent documents"),
+        ("registry.explorer/opensave", "Open and Save dialog recent files"),
+        ("registry.explorer/lastvisited", "Open and Save dialog recent folders"),
+    ];
+    // 3 Dec 2026, 09:00 UTC, and a day before each
+    let newest = 1_796_288_400u64;
+    (0..n)
+        .map(|i| {
+            let (part, title) = PARTS[i % PARTS.len()];
+            let when = newest - i as u64 * 86_400;
+            let record = match i {
+                1 => BackupRecord::Snapshot,
+                2 => BackupRecord::Pending,
+                _ => BackupRecord::Removed((0..(i + 2)).collect()),
+            };
+            let path = PathBuf::from(format!(r"C:\Fixture\registry-backups\sprawl-reg-{when}-{i:04x}.json"));
+            BackupInfo { path, part: part.into(), title: title.into(), when, values: 4 + i, record }
+        })
+        .collect()
+}
+
 impl Env {
     /// Stand-ins for a picture or a test: no real drive, path, name or file.
     pub fn demo() -> Env {
         Env {
             drives: vec![("D:\\".into(), "Data".into()), ("E:\\".into(), "Archive".into())],
             kept: Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into()]),
-            backups: Some(vec!["Explorer recent lists  \u{b7}  2 Dec 2026  \u{b7}  41 values".into()]),
+            backups: Some(demo_backups(1)),
             recent: Some(12),
             history: Some("38 snapshots, 412 MiB".into()),
             log: "214 KiB".into(),

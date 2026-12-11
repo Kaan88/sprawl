@@ -2206,6 +2206,11 @@ impl Body for AdvisorPage {
         AdvisorPage::file_op_running(self)
     }
 
+    fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
+        let cl = self.cl.borrow();
+        sprawl_shell::reg_backups::Busy { cleanup: cl.cleanup.running().is_some(), file_op: cl.flow.file_op || self.uncompress.is_some(), ..Default::default() }
+    }
+
     fn sheet_open(&self) -> bool {
         AdvisorPage::sheet_open(self)
     }
@@ -2312,6 +2317,19 @@ impl Body for CleanersTab {
     fn file_op_running(&self) -> bool {
         let cl = self.0.borrow();
         cl.cleanup.running().is_some() || cl.flow.file_op
+    }
+
+    fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
+        let cl = self.0.borrow();
+        sprawl_shell::reg_backups::Busy { cleanup: cl.cleanup.running().is_some(), file_op: cl.flow.file_op, ..Default::default() }
+    }
+
+    fn registry_writes(&self) -> Option<bool> {
+        Some(self.0.borrow().registry_writes())
+    }
+
+    fn registry_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
+        Some(self.0.borrow_mut().settings_put_back(offer, busy))
     }
 
     fn sheet_open(&self) -> bool {

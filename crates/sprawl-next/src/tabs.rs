@@ -355,6 +355,26 @@ pub trait Body {
         false
     }
 
+    /// What of the body's runs, for Settings' registry Put back (1.0.16's
+    /// `registry_put_back_refusal`): a clean-up, another file operation (an uncompress).
+    fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
+        sprawl_shell::reg_backups::Busy::default()
+    }
+
+    /// Whether this run may put registry values back, from the body that holds the clean-ups'
+    /// shared state (the Cleaners tab's): not in a picture's or a timed run. None: not this
+    /// body's to say.
+    fn registry_writes(&self) -> Option<bool> {
+        None
+    }
+
+    /// Settings' Put back of a registry backup, answered on its drawn question (`busy`: what
+    /// runs now, which refuses it): done by the body that holds the clean-ups' shared state,
+    /// with the result's Put back's own restore. None: not this body's.
+    fn registry_put_back(&mut self, _offer: &sprawl_shell::reg_backups::Offer, _busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
+        None
+    }
+
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).
     fn sheet_open(&self) -> bool {
@@ -545,6 +565,30 @@ impl Slot {
         match self {
             Slot::Built(b) => b.file_op_running(),
             _ => false,
+        }
+    }
+
+    /// The slot's [`Body::put_back_busy`].
+    pub fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
+        match self {
+            Slot::Built(b) => b.put_back_busy(),
+            _ => sprawl_shell::reg_backups::Busy::default(),
+        }
+    }
+
+    /// The slot's [`Body::registry_writes`].
+    pub fn registry_writes(&self) -> Option<bool> {
+        match self {
+            Slot::Built(b) => b.registry_writes(),
+            _ => None,
+        }
+    }
+
+    /// The slot's [`Body::registry_put_back`].
+    pub fn registry_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
+        match self {
+            Slot::Built(b) => b.registry_put_back(offer, busy),
+            _ => None,
         }
     }
 
