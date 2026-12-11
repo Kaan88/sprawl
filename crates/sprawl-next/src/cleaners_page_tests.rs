@@ -1692,6 +1692,37 @@ fn nothing_moves_under_a_put_back_on_this_tab_for_any_outcome() {
     }
 }
 
+/// Round 10 #2 on this tab: a note showing above the result's rows (why a press did nothing)
+/// stays through a Put back, for each outcome: the rows under it don't move up.
+#[test]
+fn a_note_above_the_result_on_this_tab_stays_through_a_put_back() {
+    let (mut moved, mut gone) = (Vec::new(), Vec::new());
+    for (what, restore) in crate::advisor_page::tests::outcomes() {
+        let mut pg = writing_page();
+        let (done, ids) = crate::advisor_page::tests::three_parts();
+        pg.cleanup.set_done(Some(done));
+        pg.flow.restore_with = Some(restore);
+        pg.note = Some(crate::advisor_page::WHY_RUNNING.into());
+        let rects = |geo: &Geo| geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect::<Vec<_>>();
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let before = rects(&geo);
+        assert_eq!(before.len(), 3);
+        let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press(&mut pg, r);
+        release(&mut pg, r);
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let kept: Vec<_> = before.iter().filter(|(id, _)| what != "wrote" || *id != ids[1]).copied().collect();
+        if rects(&geo) != kept {
+            moved.push(what);
+        }
+        if pg.note.is_none() {
+            gone.push(what);
+        }
+    }
+    assert!(moved.is_empty(), "the rows moved after {moved:?}");
+    assert!(gone.is_empty(), "the note went after {gone:?}");
+}
+
 /// [`findings`]' two kinds (Browsers, Chat) and Media and Games: four kinds.
 fn four_kinds() -> Vec<Finding> {
     let mut f = findings();

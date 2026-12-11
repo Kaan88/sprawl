@@ -1036,7 +1036,11 @@ impl AdvisorPage {
 
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
-        self.note = None;
+        // a note shows above the result's rows: Put back keeps it, so nothing moves under the
+        // pointer (round 10)
+        if !matches!(hit, Hit::Flow(FlowHit::RegBack(_))) {
+            self.note = None;
+        }
         if let Some(why) = self.frozen().filter(|_| Self::changes_ticks(hit)) {
             self.note = Some(why.into());
             self.touch();

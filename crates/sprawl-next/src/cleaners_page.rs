@@ -1797,9 +1797,13 @@ impl CleanersPage {
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.invalidate_hits();
-        self.note = None;
-        self.note_required = true;
-        self.note_first = false;
+        // a note shows above the result's rows: Put back keeps it, so nothing moves under the
+        // pointer (round 10)
+        if !matches!(hit, Hit::Flow(FlowHit::RegBack(_))) {
+            self.note = None;
+            self.note_required = true;
+            self.note_first = false;
+        }
         // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
         // choices or the read
         let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview);

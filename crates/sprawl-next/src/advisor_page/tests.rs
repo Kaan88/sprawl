@@ -176,6 +176,36 @@ fn nothing_moves_under_a_put_back_for_any_outcome() {
     }
 }
 
+/// Round 10 #2: a note showing above the result's rows (why a press did nothing) stays through a
+/// Put back, for each outcome: the rows under it don't move up under the pointer.
+#[test]
+fn a_note_above_the_result_stays_through_a_put_back() {
+    let (mut moved, mut gone) = (Vec::new(), Vec::new());
+    for (what, restore) in outcomes() {
+        let mut pg = page(vec![]);
+        let (done, ids) = three_parts();
+        pg.cl.borrow_mut().cleanup.set_done(Some(done));
+        pg.cl.borrow_mut().flow.restore_with = Some(restore);
+        pg.note = Some(WHY_RUNNING.into());
+        drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+        let before = put_back_rects(&pg);
+        assert_eq!(before.len(), 3);
+        let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press_at(&mut pg, r, 1);
+        release_at(&mut pg, r);
+        drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+        let kept: Vec<(u64, Rect)> = before.iter().filter(|(id, _)| what != "wrote" || *id != ids[1]).copied().collect();
+        if put_back_rects(&pg) != kept {
+            moved.push(what);
+        }
+        if pg.note.is_none() {
+            gone.push(what);
+        }
+    }
+    assert!(moved.is_empty(), "the rows moved after {moved:?}");
+    assert!(gone.is_empty(), "the note went after {gone:?}");
+}
+
 /// Round 8 #1, kept as a second guard (round 9 #3): a press on a Put back button within the
 /// double-click time of a Put back that acted does nothing, at scales 1 and 1.5. A part that
 /// left some values keeps its button under the pointer: the double-click's second press, a
