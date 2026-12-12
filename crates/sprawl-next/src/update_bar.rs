@@ -7,7 +7,8 @@
 //! the bar (an update already under way goes on); Skip this version hides it and the window
 //! remembers the version.
 
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::DrawTheme;
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::host::{Button, Event};
 use mdshared_ui::press::Armed;
@@ -221,12 +222,12 @@ impl UpdateBar {
         let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
         self.rect = card;
         p.shadow(card, 8.0, pal.dark);
-        p.frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });
+        p.theme_frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + PAD_X;
         let mut y = card.y + PAD_Y;
-        p.text(Face::Semibold, 14.0, x, y + 10.0, &self.title, pal.text, inner_w);
+        p.theme_text(Face::Semibold, 14.0, x, y + 10.0, &self.title, pal.text, inner_w);
         y += 20.0 + 6.0;
-        p.text(Face::Ui, 12.0, x, y + 8.0, &self.sub, pal.faint, inner_w);
+        p.theme_text(Face::Ui, 12.0, x, y + 8.0, &self.sub, pal.faint, inner_w);
         y += 16.0 + 6.0;
         self.notes_area = Rect::new(x, y, inner_w, visible);
         self.scroll.layout(notes_h, visible);
@@ -243,7 +244,7 @@ impl UpdateBar {
         }
         let mut bx = x;
         for (b, label, kind) in [(Btn::Now, "Update and restart", Kind::Primary), (Btn::Later, "Later", Kind::Secondary), (Btn::Skip, "Skip this version", Kind::Secondary)] {
-            let w = (p.measure(Face::Ui, 13.0, label) + 28.0).max(64.0);
+            let w = (p.theme_measure(Face::Ui, 13.0, label) + 28.0).max(64.0);
             let r = Rect::new(bx, y, w, BUTTON_H);
             self.buttons[b as usize] = r;
             let hovered = self.hover == Some(b);

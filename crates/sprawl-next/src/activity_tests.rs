@@ -36,7 +36,7 @@ fn draw(n: &mut Next) {
     let mut bmp = mdshared_text::Bitmap::new(W as u32, H as u32);
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     n.page.paint(&mut p, &VIEW, None);
-    n.page.paint_over(&mut p, &VIEW);
+    n.page.paint_over(&mut p, &VIEW, None);
 }
 
 /// A window with a scan reading, a filter being made and a read of drive E:, each listed.

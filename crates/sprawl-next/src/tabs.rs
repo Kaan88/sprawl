@@ -223,6 +223,8 @@ pub struct Done {
 
 /// A tab's page: Tree View, File View, and the later ones.
 pub trait Body {
+    fn set_table_row_height(&mut self, _height: f32) {}
+
     /// Draws the pane's room. The window has drawn the card round it and clips to it; a body
     /// paints inside and changes nothing else.
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame);

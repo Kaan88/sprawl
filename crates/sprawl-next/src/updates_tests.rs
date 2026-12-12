@@ -199,7 +199,7 @@ fn the_bar_stays_above_the_maps_room_and_inside_the_pane() {
         let mut bitmap = mdshared_text::Bitmap::new((W * scale) as u32, (H * scale) as u32);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
-        n.page.paint_over(&mut p, &view);
+        n.page.paint_over(&mut p, &view, None);
         let r = n.page.update_bar.as_ref().unwrap().rect();
         assert!(r.bottom() <= l.map_bar.y, "{r:?} over the map's bar at {:?}", l.map_bar);
         assert!(r.y >= l.pane.y, "{r:?} inside the pane {:?}", l.pane);

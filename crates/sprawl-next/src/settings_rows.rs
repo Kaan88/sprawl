@@ -6,6 +6,9 @@
 //! a change or a press of it means. Marks (a dropdown, a slider, a note, a disabled row, a button
 //! in the row) are put on the form by id after it is made, and again when it is remade.
 
+use crate::theme_style::DrawTheme;
+use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
+use mdshared_ui::theme::Palette;
 use mdshared_ui::settings::{Form, FieldSuffix, Row, RowControls, Style, Value};
 use sprawl_advisor::{config::Provider, llm::models};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec};
@@ -83,8 +86,7 @@ pub enum Slot {
     Backup(usize),
     /// A button.
     Act(Act),
-    /// An option of the Theme page, by its key: fixed when its look is not drawn yet
-    /// ([`crate::settings_theme::unavailable`]).
+    /// An option of the Theme page, by its key.
     Look(&'static str),
     /// A line of text or a heading's helper: nothing to change.
     Plain,
@@ -105,8 +107,17 @@ enum Mark {
     Describe(String),
     /// Disabled, with this line in the place of its help.
     Disabled(String),
-    /// A note that wraps into its card as one block (the toolkit's paragraph).
-    Paragraph,
+    /// A note that wraps into its card as one block.
+    Paragraph(String),
+}
+
+const PARAGRAPH_LINE: f32 = 18.0;
+
+#[derive(PartialEq)]
+struct Paragraph {
+    id: u32,
+    lines: Vec<String>,
+    reserved_rows: usize,
 }
 
 /// A section's form, and what its rows stand for.
@@ -126,6 +137,8 @@ pub struct Built {
     /// The page's count of draft changes when this form last took the draft's values.
     pub synced: u64,
     marks: Vec<(u32, Mark)>,
+    paragraphs: Vec<Paragraph>,
+    form_style: Style,
     group_help: Vec<(String, String)>,
 }
 
@@ -302,7 +315,7 @@ impl<'a> Rows<'a> {
     /// `\n` starts a line): the toolkit's paragraph, with no line above it or inside it.
     fn paragraph(&mut self, text: &str) -> u32 {
         let id = self.add(Slot::Plain, |id| Row::toggle(id, text, false));
-        self.mark(id, Mark::Paragraph);
+        self.mark(id, Mark::Paragraph(text.into()));
         id
     }
 
@@ -395,7 +408,7 @@ impl<'a> Rows<'a> {
         }
         if fields.codex_risk {
             let id = self.ai_row(base, Slot::Plain, |id| Row::toggle(id, sprawl_advisor::llm::codex::RISK, false));
-            self.mark(id, Mark::Paragraph);
+            self.mark(id, Mark::Paragraph(sprawl_advisor::llm::codex::RISK.into()));
         }
         if fields.model {
             let help = if fields.load_models { "Checks the server and loads its list of models." } else { "Sends a short test message using your sign-in." };
@@ -791,7 +804,7 @@ impl Rows<'_> {
 
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
 /// options as labelled dropdowns. Light or dark is the draft's `theme`; the others are the
-/// draft's picks, the ones whose look is not drawn yet shown fixed (see `settings_theme`).
+/// draft's picks.
 pub fn build_theme(d: &Draft, g: usize) -> Built {
     use sprawl_shell::theme_options::{opt, THEME_GROUPS};
     let mut r = Rows::new(d, 0);
@@ -837,16 +850,114 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
         style.dropdown_width = Some(212.0);
     }
     form = form.style(style);
-    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help };
+    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, paragraphs: Vec::new(), form_style: style, group_help };
     b.apply();
     b.unfocus();
     b
 }
 
 impl Built {
+    /// The pinned toolkit has single-line notes. Use inert rows to reserve room for the
+    /// wrapped paragraph while the form keeps the interactive rows and their IDs.
+    pub fn layout(&mut self, p: &mut Painter, pal: &Palette, r: Rect) {
+        let style = crate::theme_style::Style::current();
+        self.form.set_style(style.form(self.form_style, pal));
+        self.form.layout(p, r);
+        let paragraphs: Vec<_> = self.marks.iter().filter_map(|(id, mark)| {
+            let Mark::Paragraph(text) = mark else { return None };
+            let row = self.form.rows().iter().position(|row| row.id() == Some(*id))?;
+            let slot = self.form.rect_of_row(row);
+            let width = (slot.w - 28.0).max(1.0);
+            let size = style.note_size() * style.text_scale;
+            let lines = text.lines().flat_map(|line| {
+                let lines = p.paragraph_lines_wrapped(Face::Ui, size, width, line, pal.muted, Wrap::Anywhere);
+                lines.into_iter().map(|part| line[part.range].trim().to_string())
+            }).collect::<Vec<_>>();
+            let need = PARAGRAPH_LINE * style.text_scale * lines.len() as f32;
+            let reserved_rows = (need / slot.h.max(1.0)).ceil().max(1.0) as usize;
+            Some(Paragraph { id: *id, lines, reserved_rows })
+        }).collect();
+        if paragraphs != self.paragraphs {
+            let mut extra = u32::MAX;
+            let mut synthetic = Vec::new();
+            let mut rows = Vec::new();
+            for row in self.form.rows() {
+                if row.id().is_some_and(|id| id > self.slots.len() as u32) { continue; }
+                if let Some(block) = paragraphs.iter().find(|block| Some(block.id) == row.id()) {
+                    rows.push(Row::toggle(block.id, "", false));
+                    for _ in 1..block.reserved_rows {
+                        rows.push(Row::toggle(extra, "", false));
+                        synthetic.push(extra);
+                        extra -= 1;
+                    }
+                } else {
+                    rows.push(row.clone());
+                }
+            }
+            self.form.set_rows(rows);
+            for id in synthetic { self.form.show_as_note(id); }
+            self.paragraphs = paragraphs;
+            self.form.layout(p, r);
+        }
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool) {
+        self.draw_animated(p, pal, r, caret_on, None);
+    }
+
+    pub fn draw_animated(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool, mut anim: Option<(&mut mdshared_ui::anim::Animator, mdshared_ui::anim::Id)>) {
+        self.layout(p, pal, r);
+        self.form.draw(p, pal, r, caret_on);
+        let style = crate::theme_style::Style::current();
+        if self.form.popup_open() { return; }
+        let card = self.form_style.card_fill.unwrap_or(if pal.dark { pal.bar } else { pal.field });
+        let clip = p.clip(r);
+        for block in &self.paragraphs {
+            let Some(at) = self.form.rows().iter().position(|row| row.id() == Some(block.id)) else { continue };
+            let first = self.form.rect_of_row(at);
+            let last = self.form.rect_of_row(at + block.reserved_rows - 1);
+            if last.bottom() <= r.y || first.y >= r.bottom() { continue; }
+            p.fill(Rect::new(first.x, first.y, first.w, last.bottom() - first.y), card);
+            let line_h = PARAGRAPH_LINE * style.text_scale;
+            let cy = (first.y + last.bottom() - (block.lines.len() as f32 - 1.0) * line_h) / 2.0;
+            for (i, line) in block.lines.iter().enumerate() {
+                p.theme_note(pal, first.x + 14.0, cy + i as f32 * line_h, line, pal.muted, first.w - 28.0);
+            }
+        }
+        if style.filled_switches() {
+            // The form keeps the switch's hit rectangle, focus and input.
+            self.draw_filled_switches(p, pal, r, card, anim.as_mut());
+        }
+        p.restore(clip);
+    }
+
+    fn draw_filled_switches(&self, p: &mut Painter, pal: &Palette, r: Rect, card: mdshared_ui::gfx::Rgb, mut anim: Option<&mut (&mut mdshared_ui::anim::Animator, mdshared_ui::anim::Id)>) {
+        let style = crate::theme_style::Style::current();
+        for (i, row) in self.form.rows().iter().enumerate() {
+            let Row::Toggle { id, value, .. } = row else { continue };
+            if self.slot(*id).is_none_or(|slot| matches!(slot, Slot::Plain)) || self.form.disabled_reason(*id).is_some() { continue; }
+            let control = self.form.control_rect(i);
+            if control.w <= 0.0 || control.bottom() <= r.y || control.y >= r.bottom() { continue; }
+            p.fill(control, card);
+            let anim = anim.as_mut().map(|(a, base)| (&mut **a, base.with(*id)));
+            style.draw_switch(p, pal, control, *value, mdshared_ui::toggle::Look::default(), anim);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paragraph_content(&self, id: u32) -> Option<(&str, &[String])> {
+        let text = self.marks.iter().find_map(|(key, mark)| match mark {
+            Mark::Paragraph(text) if *key == id => Some(text.as_str()),
+            _ => None,
+        })?;
+        let lines = self.paragraphs.iter().find(|block| block.id == id).map_or(&[][..], |block| block.lines.as_slice());
+        Some((text, lines))
+    }
+
     pub(crate) fn keep_form(&mut self, draft: &Draft, mut before: Form) {
         before.set_rows(self.form.rows().to_vec());
         self.form = before;
+        self.paragraphs.clear();
         self.apply();
         self.refresh(draft, true);
     }
@@ -912,8 +1023,8 @@ impl Built {
                 Mark::Disabled(why) => {
                     f.set_disabled(*id, Some(why.clone()));
                 }
-                Mark::Paragraph => {
-                    f.show_as_paragraph(*id);
+                Mark::Paragraph(_) => {
+                    f.show_as_note(*id);
                 }
             }
         }
@@ -935,7 +1046,6 @@ impl Built {
                 if let (true, Some(o)) = (values, sprawl_shell::theme_options::opt(key)) {
                     self.form.set_value(id, Value::Choice(d.look(o)));
                 }
-                self.form.set_disabled(id, crate::settings_theme::unavailable(key).map(String::from));
                 continue;
             }
             let Slot::Pref(key) = slot else {

@@ -5,9 +5,10 @@
 //! warns, and No; or OK alone). Where each button was drawn is kept for the events
 //! ([`SheetUi`](crate::deleting::SheetUi)).
 
+use crate::theme_style::DrawTheme;
 use std::time::Instant;
 
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::gfx::{rgb, Face, Painter, Rect, Wrap};
 use mdshared_ui::scroll::{self, BarPointer};
 use mdshared_ui::theme::Palette;
@@ -55,11 +56,11 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         let r = card_rect(p, window.w, window.h, note);
         ui.card = r;
         p.shadow(r, 8.0, pal.dark);
-        p.frame(r, 8.0, pal.popup, ink.alert);
+        p.theme_frame(r, 8.0, pal.popup, ink.alert);
         let x = r.x + 14.0;
         let inner = r.w - 28.0;
         let mut y = r.y + 10.0;
-        p.text(Face::Semibold, 14.0, x, y + 10.0, &title, pal.text, inner);
+        p.theme_text(Face::Semibold, 14.0, x, y + 10.0, &title, pal.text, inner);
         y += 20.0 + 8.0;
         let track = Rect::new(x, y, 372.0_f32.min(inner), 6.0);
         p.rbox(track, 3.0, pal.press);
@@ -67,9 +68,9 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
             p.rbox(Rect::new(track.x, track.y, (track.w * share as f32).max(6.0), 6.0), 3.0, ink.alert);
         }
         y += 6.0 + 8.0;
-        let stop_w = p.measure(Face::Ui, button::TEXT, "Stop") + 2.0 * button::PAD;
+        let stop_w = p.theme_measure(Face::Ui, button::TEXT, "Stop") + 2.0 * button::PAD;
         ui.stop = Rect::new(r.right() - 14.0 - stop_w, y, stop_w, 30.0);
-        p.text(Face::Ui, 12.0, x, y + 15.0, &sub, pal.muted, (inner - stop_w - 12.0).max(1.0));
+        p.theme_text(Face::Ui, 12.0, x, y + 15.0, &sub, pal.muted, (inner - stop_w - 12.0).max(1.0));
         button::draw(p, pal, ui.stop, "Stop", Kind::Secondary, button::Look { hovered: ui.hover, pressed: ui.hover && ui.armed, high_contrast, ..button::Look::default() });
         y += 30.0 + 8.0;
         p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner, note, pal.muted, Wrap::Words);
@@ -113,7 +114,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
     p.shadow(card, 10.0, pal.dark);
     let edge = if high_contrast { pal.line } else if danger { ink.fail } else { ink.link };
-    p.frame(card, 10.0, pal.popup, edge);
+    p.theme_frame(card, 10.0, pal.popup, edge);
     let x = card.x + 22.0;
     let mut y = card.y + 18.0;
     p.paragraph_wrapped(Face::Semibold, 17.0, x, y, inner, title, pal.text, Wrap::Anywhere);
@@ -137,7 +138,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     let by = area.bottom() + 14.0;
     let mut right = card.right() - 22.0;
     let no_label = if yes.is_some() { "No" } else { "OK" };
-    let no_w = (p.measure(Face::Ui, button::TEXT, no_label) + 2.0 * button::PAD).max(74.0);
+    let no_w = (p.theme_measure(Face::Ui, button::TEXT, no_label) + 2.0 * button::PAD).max(74.0);
     ui.no = Rect::new(right - no_w, by, no_w, button::HEIGHT);
     right = ui.no.x - 8.0;
     let look = |b: Btn, kb: bool| button::Look {
@@ -149,7 +150,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     };
     match yes {
         Some(label) => {
-            let w = (p.measure(Face::Ui, button::TEXT, label) + 2.0 * button::PAD).max(74.0);
+            let w = (p.theme_measure(Face::Ui, button::TEXT, label) + 2.0 * button::PAD).max(74.0);
             ui.yes = Rect::new(right - w, by, w, button::HEIGHT);
             button::draw(p, pal, ui.yes, label, if danger { Kind::Destructive } else { Kind::Primary }, look(Btn::Yes, ui.on_yes));
             button::draw(p, pal, ui.no, "No", Kind::Secondary, look(Btn::No, !ui.on_yes));

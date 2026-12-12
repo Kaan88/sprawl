@@ -13,6 +13,7 @@
 //! 1.0.16 renamed only Search's results (F2, back in 2.1), never a File View row.
 //! TODO(port): Ctrl+C of the picked files.
 
+use crate::theme_style::DrawTheme;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -282,7 +283,7 @@ impl FileView {
                         let (code, stock) = icon::FILE;
                         skin.icon(p, code, stock, 13.0, Rect::new(cell.x + 10.0, r.y, 16.0, r.h), scan.colour_of(&node.extension()));
                         let tx = cell.x + 10.0 + 16.0 + 8.0;
-                        p.text(Face::Ui, 12.0, tx, cell.cy(), &node.name, if skin.high_contrast { text } else { skin.ink.text0 }, (cell.right() - tx - table::CELL_PAD).max(0.0));
+                        p.theme_text(Face::Ui, 12.0, tx, cell.cy(), &node.name, if skin.high_contrast { text } else { skin.ink.text0 }, (cell.right() - tx - table::CELL_PAD).max(0.0));
                         p.restore(old);
                     }
                     if let Some(c) = c_size {

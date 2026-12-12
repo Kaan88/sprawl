@@ -1406,7 +1406,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=e0843a4aed982759abc449fa43667a2d3d50470b#e0843a4aed982759abc449fa43667a2d3d50470b"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1ed523c7a6a4d688e78efe1e2656810641af91bb#1ed523c7a6a4d688e78efe1e2656810641af91bb"
 dependencies = [
  "libc",
  "notify",
@@ -1416,7 +1416,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=e0843a4aed982759abc449fa43667a2d3d50470b#e0843a4aed982759abc449fa43667a2d3d50470b"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1ed523c7a6a4d688e78efe1e2656810641af91bb#1ed523c7a6a4d688e78efe1e2656810641af91bb"
 dependencies = [
  "parley",
  "png",
@@ -1430,7 +1430,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=e0843a4aed982759abc449fa43667a2d3d50470b#e0843a4aed982759abc449fa43667a2d3d50470b"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1ed523c7a6a4d688e78efe1e2656810641af91bb#1ed523c7a6a4d688e78efe1e2656810641af91bb"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -1440,7 +1440,9 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "parley",
  "rfd",
  "rustix 1.1.6",
@@ -1656,6 +1658,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
 ]
 
 [[package]]
@@ -2738,6 +2741,7 @@ dependencies = [
 name = "sprawl-next"
 version = "2.0.0"
 dependencies = [
+ "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
  "rfd",
