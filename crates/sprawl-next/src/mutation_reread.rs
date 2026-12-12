@@ -315,7 +315,7 @@ impl Next {
         self.watch_mutation_rereads(cx);
     }
 
-    fn record_mutation(&mut self, now: Instant, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
+    pub(crate) fn record_mutation(&mut self, now: Instant, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
         let area = Area::Paths(areas.iter().map(|area| search_places::norm(area)).collect());
         self.record_mutation_area(now, targets, area, uncertain);
     }

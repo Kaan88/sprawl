@@ -5,9 +5,7 @@
 //! the box are Sprawl's own ([`sprawl_shell::search_query`]), and the box always holds the real
 //! query: a chip is lit from the words in it and never from a state of its own.
 //!
-//! Deliberately not here: Overwrite and Rename of results, the Delete of results from other
-//! drives or saved scans (later steps of the port), and the other drives' reads ("Search in"
-//! lists the places that are read). The Delete of the scan's results is `deleting.rs`'s.
+//! Search's deletion routes are in `deleting.rs` and `search_delete.rs`.
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
@@ -138,9 +136,6 @@ pub enum Anchor {
 
 /// What the greyed rows of a result's menu are waiting for (Overwrite).
 pub const NOT_HERE_ROWS: &str = sprawl_shell::later::SEARCH_ROWS;
-/// A Delete of Search's results from other drives or saved scans (1.0.16's `search_delete.rs`):
-/// its own route, with its own checks, returns in 2.1; nothing is deleted.
-pub const NOT_HERE_OTHER_DELETE: &str = sprawl_shell::later::OTHER_PLACE_DELETE;
 
 /// The controls' state.
 #[derive(Default)]

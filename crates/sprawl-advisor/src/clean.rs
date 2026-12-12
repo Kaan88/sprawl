@@ -933,12 +933,20 @@ pub enum Shown {
 /// [`run_with`] for a privacy part bound to what its review showed (`shown`, see [`Shown`]);
 /// None runs as [`run_with`] does.
 pub fn run_shown(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, shown: Option<&Shown>, progress: &mut dyn FnMut(u64)) -> Outcome {
-    run_bound(path, action, spare, bin, stop, &mut RunCtx::default(), shown, progress)
+    run_bound(path, action, spare, bin, stop, &mut RunCtx::default(), shown, None, progress)
 }
 
 /// [`run_with`] as one of several items of the same Delete, which share `ctx`.
 pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, progress: &mut dyn FnMut(u64)) -> Outcome {
-    run_bound(path, action, spare, bin, stop, ctx, None, progress)
+    run_bound(path, action, spare, bin, stop, ctx, None, None, progress)
+}
+
+/// A refusal checked against the exact opened root before a reviewed Delete may change it.
+pub type OpenedCheck = dyn Fn(&Path, &std::fs::File) -> Option<String> + Send + Sync;
+
+#[allow(clippy::too_many_arguments)]
+pub fn remove_ctx_checked(path: &Path, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, check: &OpenedCheck, progress: &mut dyn FnMut(u64)) -> Outcome {
+    run_bound(path, &Action::Remove, spare, bin, stop, ctx, None, Some(check), progress)
 }
 
 /// Why a part bound to its review is held before it is opened: bound to nothing, or to what
@@ -953,7 +961,7 @@ fn shown_refusal(action: &Action, shown: Option<&Shown>) -> Option<&'static str>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, progress: &mut dyn FnMut(u64)) -> Outcome {
+fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, root_check: Option<&OpenedCheck>, progress: &mut dyn FnMut(u64)) -> Outcome {
     let mut o = Outcome::default();
     if let Some(why) = shown_refusal(action, shown) {
         o.problem(path, why);
@@ -1070,7 +1078,7 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
                 o.problem(path, "left alone: not the copies Sprawl found")
             }
         }
-        _ => tree(path, action, spare, bin.as_deref_mut(), stop, ctx, &mut o, progress),
+        _ => tree(path, action, spare, bin.as_deref_mut(), stop, ctx, root_check, &mut o, progress),
     }
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
@@ -2145,7 +2153,7 @@ fn arrived(p: &Path, listed: Option<&Listed>, stop: &AtomicBool, o: &mut Outcome
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
+fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, root_check: Option<&OpenedCheck>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
         return;
@@ -2173,10 +2181,24 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     if let (Some(ft), Some(now)) = (ft, parent_now()) {
         ctx.met(parent, now, ft);
     }
-    let (h, info) = match win::open(path) {
+    let (h, mut info) = match win::open(path) {
         Ok(x) => x,
         Err(e) => return o.problem(path, e),
     };
+    if let Some(check) = root_check {
+        if let Some(why) = win::check_opened(&h, |file| check(path, file)) {
+            return o.problem(path, format!("not deleted, {why}"));
+        }
+        if stop.load(Ordering::Relaxed) {
+            o.stopped = true;
+            return;
+        }
+        // The review may have waited for the window. Read again for the engine's time checks.
+        info = match win::info(&h) {
+            Ok(info) => info,
+            Err(e) => return o.problem(path, e),
+        };
+    }
     let (mut root_new, mut root_took) = (false, false);
     if spare.replaced(path, &info) {
         if !spare.take_root_replaced.is_some_and(|(id, volume)| id == info.id && volume == info.volume) {
@@ -3375,6 +3397,13 @@ pub(crate) mod win {
     }
 
     pub(crate) struct Handle(H);
+
+    pub(super) fn check_opened<T>(handle: &Handle, check: impl FnOnce(&std::fs::File) -> T) -> T {
+        use std::os::windows::io::FromRawHandle;
+        // The ManuallyDrop view only borrows the handle for this call. Handle still closes it.
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle.0.cast()) });
+        check(&file)
+    }
 
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -6289,7 +6318,7 @@ pub(crate) mod tests {
         let partly = Spare { seen: Some(no_id), ..spare.clone() };
         assert_eq!(preview(&base, &m, &partly, 0).unwrap().bytes, 200, "a.log stays; sub's c.log (its folder unchanged) goes");
         let mut o = Outcome::default();
-        tree(&base, &m, &partly, None, &AtomicBool::new(false), &mut RunCtx::default(), &mut o, &mut |_| {});
+        tree(&base, &m, &partly, None, &AtomicBool::new(false), &mut RunCtx::default(), None, &mut o, &mut |_| {});
         assert!(base.join("a.log").exists() && !base.join("sub").join("c.log").exists(), "{:?}", o.problems);
         assert_eq!(o.freed, 200);
         old(&base.join("sub").join("c.log"), 200);

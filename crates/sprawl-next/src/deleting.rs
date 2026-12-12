@@ -34,6 +34,7 @@ use mdshared_ui::keys::KeyName;
 use sprawl_advisor::clean::Surprises;
 use sprawl_core::{Tree, ROOT};
 use sprawl_shell::manual_delete::{self as md, AfterCheck, DeleteBasis, DeleteVerb, Effects, Picked, Question, Take};
+use crate::{find, search_delete};
 
 /// The window as a Delete sees it, made by the window each time it asks (a test makes its own).
 pub struct Scene {
@@ -79,7 +80,7 @@ struct Check {
 /// From a Delete's worker.
 enum RunMsg {
     Progress(u64),
-    Done(md::Finished),
+    Done(md::Finished, Vec<find::Gone>),
 }
 
 /// A Delete running on its own thread.
@@ -92,6 +93,7 @@ pub struct Run {
     pub done: u64,
     /// The scan it ran on: its rescans go into that scan only.
     scan_id: u64,
+    pub(crate) other: Option<search_delete::Freshness>,
 }
 
 /// A button of a drawn sheet.
@@ -220,12 +222,13 @@ pub enum Modal {
     /// A Delete's question. `found`: what its check found (None: the Advisor's, asked at once);
     /// `checked`: when that check began.
     Confirm { ask: Box<Ask>, found: Option<Box<Surprises>>, checked: Instant, text: String, danger: bool, ui: SheetUi },
+    Other { review: Box<search_delete::Review>, ui: SheetUi },
 }
 
 impl Modal {
     pub fn ui(&mut self) -> &mut SheetUi {
         match self {
-            Modal::Notice { ui, .. } | Modal::Confirm { ui, .. } => ui,
+            Modal::Notice { ui, .. } | Modal::Confirm { ui, .. } | Modal::Other { ui, .. } => ui,
         }
     }
 }
@@ -237,13 +240,22 @@ pub struct Polled {
     /// What each path the Delete went through is now, for the scan numbered `rescans_scan`.
     pub rescans: Vec<(PathBuf, Option<Tree>)>,
     pub rescans_scan: u64,
+    pub other: Option<OtherChanges>,
     /// A Delete asked to stop for a close has stopped: the window closes now.
     pub close: bool,
+}
+
+pub(crate) struct OtherChanges {
+    pub(crate) scan: u64,
+    pub(crate) areas: Vec<PathBuf>,
+    pub(crate) gone: Vec<find::Gone>,
 }
 
 /// The manual Delete's state in the window.
 pub struct Deleting {
     check: Option<Check>,
+    pub(crate) prep: Option<search_delete::Prep>,
+    pub(crate) search_checks: Arc<dyn search_delete::Checks>,
     pub modals: VecDeque<Modal>,
     pub run: Option<Run>,
     /// Asked to stop for a close: the window closes when it has.
@@ -266,20 +278,20 @@ impl Default for Deleting {
 impl Deleting {
     /// The Delete with its effects `fx` (the app's [`md::Live`], a test's own) and the window's wake.
     pub fn with(fx: Arc<dyn Effects>, wake: Arc<dyn Fn() + Send + Sync>) -> Deleting {
-        Deleting { check: None, modals: VecDeque::new(), run: None, close_after: false, foot: None, fx, wake, size: crate::listing::size }
+        Deleting { check: None, prep: None, search_checks: Arc::new(search_delete::Live), modals: VecDeque::new(), run: None, close_after: false, foot: None, fx, wake, size: crate::listing::size }
     }
 
     /// A Delete running, for a test: nothing runs, its worker is never there.
     #[cfg(test)]
     pub fn pretend_running(&mut self) {
         let (_, rx) = mpsc::channel();
-        self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0 });
+        self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0, other: None });
     }
 
     /// A check runs before a question.
     #[cfg(test)]
     pub fn checking(&self) -> bool {
-        self.check.is_some()
+        self.check.is_some() || self.prep.is_some()
     }
 
     /// Something of the Delete's is over the window and takes every event.
@@ -289,7 +301,7 @@ impl Deleting {
 
     /// The card at the bottom right: a check or a Delete running.
     pub fn card(&self) -> bool {
-        self.check.is_some() || self.run.is_some()
+        self.check.is_some() || self.prep.is_some() || self.run.is_some()
     }
 
     /// A message over the window (1.0.16's `tell`).
@@ -306,7 +318,7 @@ impl Deleting {
         if self.run.is_some() {
             return Some(md::BUSY.into());
         }
-        self.check.is_some().then(|| md::CHECKING.into())
+        (self.check.is_some() || self.prep.is_some()).then(|| md::CHECKING.into())
     }
 
     /// Why node `n` (at `path`) of the scan on screen may not be deleted now (1.0.16's
@@ -406,6 +418,11 @@ impl Deleting {
 
     /// Stop a running check, if any: nothing is asked or deleted (Esc, Stop, another tab).
     pub fn cancel_check(&mut self) -> bool {
+        if let Some(prep) = self.prep.take() {
+            prep.progress.cancel();
+            self.foot = Some(String::new());
+            return true;
+        }
         match self.check.take() {
             Some(c) => {
                 c.stop.store(true, Ordering::Relaxed);
@@ -436,6 +453,24 @@ impl Deleting {
             Some(found) => self.yes(scene, *ask, md::take_of(&found)),
             None => self.yes(scene, *ask, Take::default()),
         }
+    }
+
+    pub(crate) fn worker_wake(&self) -> Arc<dyn Fn() + Send + Sync> { self.wake.clone() }
+
+    pub(crate) fn review_other(&mut self, prep: search_delete::Prep, done: Result<search_delete::Prepared, String>) {
+        match done.and_then(|done| prep.review(done, self.size)) {
+            Ok(review) => self.modals.push_back(Modal::Other { review: Box::new(review), ui: SheetUi::new() }),
+            Err(why) => self.notice("Not deleted", &why),
+        }
+    }
+
+    pub(crate) fn start_other(&mut self, scene: &Scene, review: search_delete::Review, places: Vec<Arc<find::Place>>) {
+        let (count, total) = (review.paths().count(), review.total());
+        let areas = review.paths().map(PathBuf::from).collect();
+        let permanent = review.permanent;
+        let (fresh, requests) = mpsc::channel();
+        let other = search_delete::Freshness { selection: review.selection.clone(), rx: requests, areas };
+        self.spawn_run(scene, permanent, count, total, Some(other), move |work, progress| review.run(work, fresh, &places, progress));
     }
 
     /// "Yes": every node checked again (the same scan, each still where it was, each still
@@ -470,6 +505,12 @@ impl Deleting {
         // what the scan says they hold, for the card's bar
         let total: u64 = scene.whole.as_ref().map_or(0, |t| paths.iter().filter_map(|p| sprawl_advisor::find_path(t, p)).map(|n| t.nodes[n].size).sum());
         let basis = DeleteBasis { since, seen: scene.whole.clone().map(sprawl_advisor::clean::seen_in), total, precheck: None, more: false, warned, take };
+        self.spawn_run(scene, permanent, paths.len(), total, None, move |work, progress| {
+            (md::run(paths, permanent, basis, work.kept, work.skipped, work.stop, work.effects, progress), Vec::new())
+        });
+    }
+
+    fn spawn_run(&mut self, scene: &Scene, permanent: bool, count: usize, total: u64, other: Option<search_delete::Freshness>, run: impl FnOnce(search_delete::Work<'_>, &mut dyn FnMut(u64)) -> (md::Finished, Vec<find::Gone>) + Send + 'static) {
         // what was kept and skipped when the user said yes; each item adds what is kept and
         // skipped by then (a folder skipped in Settings meanwhile is never deleted)
         let confirmed = scene.kept.clone();
@@ -477,19 +518,20 @@ impl Deleting {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (flag, fx, wake) = (stop.clone(), self.fx.clone(), self.wake.clone());
-        let count = paths.len();
+        let checks = self.search_checks.clone();
         std::thread::spawn(move || {
             let progress = tx.clone();
             let wake_progress = wake.clone();
-            let f = md::run(paths, permanent, basis, confirmed, skipped_at_confirmation, &flag, fx.as_ref(), &mut |n| {
+            let work = search_delete::Work { effects: fx.as_ref(), kept: confirmed, skipped: skipped_at_confirmation, stop: &flag, wake: wake.clone(), checks };
+            let (f, gone) = run(work, &mut |n| {
                 let _ = progress.send(RunMsg::Progress(n));
                 wake_progress();
             });
-            let _ = tx.send(RunMsg::Done(f));
+            let _ = tx.send(RunMsg::Done(f, gone));
             wake();
         });
         let verb = if permanent { DeleteVerb::Forever } else { DeleteVerb::Recycle };
-        self.run = Some(Run { rx, stop, verb, count, total, done: 0, scan_id: scene.scan_id });
+        self.run = Some(Run { rx, stop, verb, count, total, done: 0, scan_id: scene.scan_id, other });
         self.foot = Some(md::foot_start(permanent).into());
     }
 
@@ -532,15 +574,15 @@ impl Deleting {
                     self.foot = Some(md::foot_progress(run.verb, &(self.size)(n)));
                     out.redraw = true;
                 }
-                Ok(RunMsg::Done(f)) => {
-                    done = Some(f);
+                Ok(RunMsg::Done(f, gone)) => {
+                    done = Some((f, gone));
                     break false;
                 }
                 Err(mpsc::TryRecvError::Empty) => break false,
                 Err(mpsc::TryRecvError::Disconnected) => break true,
             }
         };
-        if let Some(f) = done {
+        if let Some((f, gone)) = done {
             let run = self.run.take().unwrap();
             out.redraw = true;
             // a close waiting for the Delete is the window's now; what the Delete did is still
@@ -550,12 +592,19 @@ impl Deleting {
             self.foot = Some(md::foot_done(f.took_new));
             out.rescans = f.results;
             out.rescans_scan = run.scan_id;
+            let all_held = run.other.is_some() && f.touched.is_empty();
+            if run.other.is_some() {
+                out.other = Some(OtherChanges { scan: run.scan_id, areas: f.touched, gone });
+            }
             let late = if f.took_new > 0 { md::late_text(&f.late) } else { String::new() };
             if let Some((title, body)) = md::end_message(Vec::new(), f.notes, &late) {
-                self.notice(title, &body);
+                self.notice(if all_held { "Not deleted" } else { title }, &body);
             }
         } else if gone {
-            self.run = None;
+            let run = self.run.take().unwrap();
+            if let Some(other) = run.other {
+                out.other = Some(OtherChanges { scan: run.scan_id, areas: other.areas, gone: Vec::new() });
+            }
             out.redraw = true;
             out.close = std::mem::take(&mut self.close_after);
             self.foot = Some(md::STOPPED_UNEXPECTEDLY.into());
@@ -595,6 +644,9 @@ impl Deleting {
             let title = if r.stop.load(Ordering::Relaxed) { md::STOPPING.to_string() } else { md::card_title(r.verb, r.count) };
             let (sub, share) = md::card_sub(r.done, r.total, &self.size);
             return Some((title, sub, share));
+        }
+        if let Some(prep) = &self.prep {
+            return Some(prep.words());
         }
         self.check.as_ref().map(|_| (md::CHECK_TITLE.to_string(), md::CHECK_SUB.to_string(), 0.0))
     }
@@ -653,7 +705,7 @@ impl Deleting {
             "running" => {
                 let (_tx, rx) = mpsc::channel();
                 let total: u64 = nodes.iter().map(|&n| t.nodes[n].size).sum::<u64>().max(1);
-                self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done: total * 2 / 5, scan_id: scene.scan_id });
+                self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done: total * 2 / 5, scan_id: scene.scan_id, other: None });
             }
             "refused" => self.notice("Not deleted", &format!("{}\n\nis protected (it matches ?:\\Windows). Deleting it could break Windows, an app or your profile.", r"C:\Windows\System32")),
             "left" => {

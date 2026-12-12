@@ -370,6 +370,12 @@ pub struct Finished {
 /// bytes so far, at most every 200 ms.
 #[allow(clippy::too_many_arguments)]
 pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: Vec<PathBuf>, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, progress: &mut dyn FnMut(u64)) -> Finished {
+    run_with_opened_check(paths, permanent, basis, confirmed, skipped_at_confirmation, stop, fx, None, progress)
+}
+
+/// Run the manual Delete with an additional check on the handle the engine will act on.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_opened_check(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: Vec<PathBuf>, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, opened: Option<&sprawl_advisor::clean::OpenedCheck>, progress: &mut dyn FnMut(u64)) -> Finished {
     use sprawl_advisor::clean::{self, Action, Spare};
     let DeleteBasis { since, seen, total: _, precheck, more, warned, take } = basis;
     // what the question listed by name goes too
@@ -410,15 +416,24 @@ pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: 
             f.notes.push(format!("{}: not deleted, {why}", path.display()));
             continue;
         }
+        if stop.load(Ordering::Relaxed) {
+            f.notes.push(format!("{}: not deleted, the Delete was stopped", path.display()));
+            continue;
+        }
         let take_root_replaced = replaced_root(&take, &path);
         let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone(), plan_roots: None };
         let mut bin = (!permanent).then(|| fx.bin_for(&path));
-        let outcome = clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), stop, &mut ctx, &mut |n| {
+        let mut item_progress = |n| {
             if last.elapsed().as_millis() >= 200 {
                 last = std::time::Instant::now();
                 progress(before + n);
             }
-        });
+        };
+        let outcome = if let Some(check) = opened {
+            clean::remove_ctx_checked(&path, &spare, bin.as_mut(), stop, &mut ctx, check, &mut item_progress)
+        } else {
+            clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), stop, &mut ctx, &mut item_progress)
+        };
         before += outcome.freed + outcome.recycled;
         f.notes.extend(outcome.problems.iter().cloned());
         if let Some(keep) = &outcome.first_kept_path {
@@ -434,6 +449,9 @@ pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: 
         unasked_paths.extend(outcome.unasked_paths.iter().cloned());
         if let Some(why) = left_note(&outcome) {
             f.notes.push(format!("{}: {why}", path.display()));
+        }
+        if more && outcome.stopped {
+            f.notes.push(format!("{}: the Delete stopped while working on this item", path.display()));
         }
         if more {
             // not in the scan on screen: nothing to read back into it

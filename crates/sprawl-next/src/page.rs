@@ -1056,7 +1056,7 @@ impl Page {
             return Some("The results changed since that selection was made, so nothing was done.");
         }
         let listed: HashSet<_> = self.hits.rows.iter().copied().collect();
-        if selection.rows.iter().chain(&self.picks).any(|r| !listed.contains(r)) {
+        if selection.rows.iter().chain(&self.picks).any(|r| !listed.contains(r) || self.hits.item(*r).is_none_or(|(place, id)| id == 0 || id as usize >= place.ix.len())) {
             return Some(sprawl_shell::manual_delete::pick_words(false).1);
         }
         self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
