@@ -1456,6 +1456,19 @@ fn forget_shows_the_whole_path_first() {
 }
 
 #[test]
+fn remembered_offers_the_claude_code_setup_command() {
+    let mut pg = page(vec![]);
+    pg.act(&Hit::Rail(Entry::Remembered));
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg, &Hit::CopyMcpSetup).is_some());
+    pg.copy_mcp_setup(|command| {
+        assert_eq!(command, crate::mcp_setup::setup_command());
+        true
+    });
+    assert!(pg.note.as_deref().unwrap().starts_with("Copied."));
+}
+
+#[test]
 fn put_back_of_a_cleaners_run_pressed_on_the_advisor_waits_for_the_windows_scan() {
     let mut pg = page(vec![]);
     let (done, ids) = three_parts();

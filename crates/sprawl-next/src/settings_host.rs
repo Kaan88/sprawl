@@ -512,7 +512,7 @@ impl Next {
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
-            Outcome::CopyTheme(_) | Outcome::PasteTheme | Outcome::PickColour(_) => {
+            Outcome::CopyTheme(_) | Outcome::CopyMcpSetup | Outcome::PasteTheme | Outcome::PickColour(_) => {
                 if matches!(out, Outcome::PickColour(_)) {
                     // the dialog runs its own loop until it closes: no press of this window is held after it
                     self.let_go(cx);
@@ -560,6 +560,13 @@ impl Next {
             Outcome::CopyTheme(line) => {
                 let ok = (io.copy)(&line);
                 sp.say(if ok { sprawl_shell::theme_options::NOTE_COPIED } else { "Couldn't put the theme on the clipboard." }, !ok);
+                Outcome::Redraw
+            }
+            Outcome::CopyMcpSetup => {
+                match crate::mcp_setup::copy(io.copy) {
+                    Ok(()) => sp.say("Copied the Claude Code setup command.", false),
+                    Err(why) => sp.say(why, true),
+                }
                 Outcome::Redraw
             }
             Outcome::PasteTheme => sp.paste_theme((io.paste)().as_deref()),

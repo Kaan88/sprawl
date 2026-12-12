@@ -546,7 +546,7 @@ pub fn is_admin(key: &str) -> bool {
 ///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "uninstaller")
         || is_alert(key)
         || key == "searchColumns"
 }
@@ -572,7 +572,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
         "ai" => sprawl_shell::later::AI,
-        "mcp" => sprawl_shell::later::MCP,
         _ => RETURNS_IN_2_1,
     }
 }

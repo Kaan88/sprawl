@@ -1,5 +1,5 @@
 //! The one wording for what 1.0.16 had and 2.0 has not brought back yet. Every place that says
-//! it (the Settings alert rows, the MCP copy buttons, the `--mcp` reply) uses these, so the
+//! it (such as the Settings alert rows) uses these, so the
 //! version and the phrasing change in one place.
 
 /// "<what> <verb> in Sprawl 2.1." (the only place the version is written)
@@ -41,9 +41,6 @@ pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
 /// listed are kept, and each can be removed.
 pub const PROGRAM_FOLDERS: &str = returns_in!("Adding program folders", "returns");
 
-/// On the MCP copy buttons, and the error `--mcp` answers every request with.
-pub const MCP: &str = returns_in!("MCP", "returns");
-
 /// The Settings alert rows' short note: the choice is kept, nothing acts on it in 2.0.
 pub const ALERTS_KEPT: &str = "Alerts return in Sprawl 2.1. Your choice is kept.";
 
@@ -54,7 +51,6 @@ mod tests {
     #[test]
     fn both_notes_name_the_same_release_in_the_same_words() {
         assert_eq!(ALERTS, "Alerts return in Sprawl 2.1.");
-        assert_eq!(MCP, "MCP returns in Sprawl 2.1.");
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
         assert!(ALERTS_KEPT.starts_with(ALERTS));

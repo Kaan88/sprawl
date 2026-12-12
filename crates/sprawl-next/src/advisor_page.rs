@@ -35,7 +35,7 @@
 //! the space the scan can't see are read after the report, off the UI thread.
 //!
 //! Deliberately not here: Ask the AI (its tab says it is not available here) and what the AI
-//! proposes in Remembered (rules and cleaners to approve; the MCP line), Restart as
+//! proposes in Remembered (rules and cleaners to approve), Restart as
 //! administrator, the review's Scan again and the result's Find more with AI.
 //!
 //! Dropped (user, 2026-12-10): 1.0.16's "Save as a script instead...". An exported script can't
@@ -227,6 +227,7 @@ pub enum Hit {
     /// pattern).
     Undo(String),
     ForgetLearning,
+    CopyMcpSetup,
     KeptShow,
     MemShow,
     Pref,
@@ -1476,6 +1477,7 @@ impl AdvisorPage {
             Hit::ManageLibrary => self.manage_library(),
             Hit::Undo(k) => self.undo_kept(&k),
             Hit::ForgetLearning => self.forget_learning(),
+            Hit::CopyMcpSetup => self.copy_mcp_setup(mdshared_ui::platform::set_clipboard_text),
             Hit::KeptShow => self.show_kept = !self.show_kept,
             Hit::MemShow => self.show_memory = !self.show_memory,
             Hit::QuietShow => self.show_quiet = !self.show_quiet,

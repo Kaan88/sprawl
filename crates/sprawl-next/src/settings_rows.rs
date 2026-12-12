@@ -38,18 +38,19 @@ pub enum Act {
     ClearRecent,
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
     RestoreDefaults,
+    /// Copy the command that adds Sprawl to Claude Code.
+    CopyMcpSetup,
     /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
     /// the row says.
     NotWired(&'static str),
 }
 
 /// What the row of a button that is not wired says, by the WinUI function it waits for: the AI
-/// rows and MCP's Copy return in 2.1, and so does adding a program folder.
+/// rows and adding a program folder return in 2.1.
 pub fn unwired_reason(why: &str) -> &'static str {
     match why.split(':').next().unwrap_or(why) {
         w if w.starts_with("Wiz") => sprawl_shell::later::AI,
         "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
-        "PfB_mcpCopy" => sprawl_shell::later::MCP,
         "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
         _ => crate::settings_data::RETURNS_IN_2_1,
     }
@@ -169,7 +170,7 @@ fn help_of(p: &Pref) -> String {
 
 #[cfg(test)]
 #[test]
-fn alert_rows_and_the_mcp_row_carry_the_2_1_note_under_them() {
+fn alert_rows_carry_the_2_1_note_under_them() {
     let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
     for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
         assert_eq!(help(key), sprawl_shell::later::ALERTS_KEPT, "{key}");
@@ -500,9 +501,8 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
             }
             "mcp" => {
-                // `--mcp` answers an MCP client with the error that says when MCP returns, so there
-                // is no line to copy yet
-                self.action(Act::NotWired("PfB_mcpCopy: MCP returns in Sprawl 2.1"), p.label, "Copy", sprawl_shell::later::MCP);
+                self.action(Act::CopyMcpSetup, p.label, "Copy setup command", p.help);
+                self.paragraph(&crate::mcp_setup::setup_command());
             }
             "dataFolder" => {
                 self.header("Your data");
@@ -694,7 +694,7 @@ impl Built {
             }
             let Slot::Pref(key) = slot else {
                 // the AI rows (shown as the draft of a provider that is saved by the AI step),
-                // MCP's Copy and Add folder: each says when it returns
+                // and Add folder: each says when it returns
                 if let Slot::Act(Act::NotWired(why)) = slot {
                     self.form.set_disabled(id, Some(unwired_reason(why).into()));
                 }

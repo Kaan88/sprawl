@@ -17,6 +17,14 @@ use super::{AdvisorPage, Entry, Pick, Row, WHY_SEALED_WRITES};
 use crate::clean_flow::OWED;
 
 impl AdvisorPage {
+    pub(super) fn copy_mcp_setup(&mut self, clipboard: impl FnOnce(&str) -> bool) {
+        let said = match crate::mcp_setup::copy(clipboard) {
+            Ok(()) => "Copied. Run it once in a terminal, then ask Claude Code about your disk while Sprawl is open.",
+            Err(why) => why,
+        };
+        self.note = Some(said.into());
+    }
+
     /// A change of the memory is refused in a run that writes nothing of the user's (a test's,
     /// a timed run's); a picture's keeps it on screen only. True when refused (said).
     fn memory_writes_refused(&mut self) -> bool {

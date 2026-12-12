@@ -95,6 +95,8 @@ pub enum Outcome {
     Open(Act),
     /// Copy theme: put this line on the clipboard (the window does, then [`SettingsPage::say`]s).
     CopyTheme(String),
+    /// Put the Claude Code setup command on the clipboard.
+    CopyMcpSetup,
     /// Paste theme: the window reads the clipboard and gives its text to
     /// [`SettingsPage::paste_theme`] (None: it had none).
     PasteTheme,
@@ -1827,6 +1829,7 @@ impl SettingsPage {
                 Outcome::ClearRecent
             }
             Slot::Act(Act::RestoreDefaults) => self.restore_defaults(),
+            Slot::Act(Act::CopyMcpSetup) => Outcome::CopyMcpSetup,
             Slot::Backup(i) => Outcome::AskPutBack(*i),
             Slot::Act(Act::HistoryClear) => {
                 self.note = None;
@@ -3285,14 +3288,14 @@ mod tests {
         assert!(matches!(row, mdshared_ui::settings::Row::Number { step: 1, .. }), "{row:?}");
     }
 
-    /// The settings this page shows and does not change are disabled with their reason: MCP's
-    /// Copy (MCP returns in 2.1), the AI's web lookup hidden with no provider.
+    /// The AI's web lookup is hidden with no provider. Copy setup command works either way.
     #[test]
     fn what_the_preview_cannot_do_is_shown_so() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::Ai);
-        let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert_eq!(mcp.as_deref(), Some(sprawl_shell::later::MCP));
+        let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| (b.slot(id).cloned(), b.form.disabled_reason(id).is_none()))).unwrap();
+        assert_eq!(mcp, (Some(Slot::Act(Act::CopyMcpSetup)), true));
+        assert_eq!(r.page.pressed(mcp.0.as_ref(), None), Outcome::CopyMcpSetup);
         assert!(r.page.row_rect("aiWebLookup").is_some(), "a provider is chosen in the demo");
         let mut env = Env::demo();
         env.ai.provider = sprawl_advisor::config::Provider::Off;
@@ -3420,10 +3423,10 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 12, "{seen} unwired buttons walked");
+        assert!(seen >= 11, "{seen} unwired buttons walked");
         // a press on one that still got through says its row's reason and changes nothing
         let draft = r.page.draft.get("programFolders").to_string();
-        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP), ("WizModel", sprawl_shell::later::AI)] {
+        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("WizModel", sprawl_shell::later::AI)] {
             let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
             assert!(r.page.note().is_some_and(|(t, _)| t == said), "{what}");
         }

@@ -62,7 +62,7 @@
 //! 1.0.16's did.
 //!
 //! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
-//! wizard, the AI and MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
+//! wizard, the AI, the alerts, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -95,6 +95,7 @@ mod map_draw;
 mod map_bench;
 mod map_host;
 mod map_shot;
+mod mcp_setup;
 mod update_bar;
 mod update_steps;
 mod updates;
@@ -6660,19 +6661,24 @@ fn profile_start(profile: bool, migrate: impl FnOnce(), restart: impl FnOnce() -
 /// elevated copy starts as the user (`run_install_route`). What opens the window is given to the
 /// window's parser as it came.
 fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    use sprawl_shell::legacy_args::Route;
+
     let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let route = sprawl_shell::legacy_args::route(&given);
     if let Some(code) = run_install_route(&route, &mut machine(), sprawl_install::setup::uninstall) {
         std::process::exit(code);
     }
-    let stdin = std::io::stdin();
-    // stdout is the MCP client's: only `--mcp` writes to it
-    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
-        std::process::exit(code);
-    }
     match route {
-        sprawl_shell::legacy_args::Route::Open(rest) => rest,
-        _ => given,
+        Route::Mcp => {
+            let args: Vec<_> = given.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            sprawl_advisor::mcp::main(&args, || {
+                settings_host::apply_program_folders(&Settings::load(), sprawl_advisor::program_folders::load);
+            });
+            std::process::exit(0);
+        }
+        Route::Check | Route::MigrateAlertTask => std::process::exit(0),
+        Route::Open(rest) => rest,
+        Route::Uninstall { .. } | Route::RemovePerUser => unreachable!("handled by run_install_route"),
     }
 }
 
@@ -9851,6 +9857,19 @@ mod tests {
             paste: || CLIPBOARD.with(|c| c.borrow().clone()),
             colour: |owner, from| { DIALOG_ASKED.with(|a| a.borrow_mut().push((owner, from))); DIALOG_GIVES.with(|g| g.get()) },
         }
+    }
+
+    #[test]
+    fn settings_copies_the_claude_code_command_and_reports_clipboard_failure() {
+        let (mut n, _dir, file, _inbox) = writing_window("mcp-copy", None);
+        n.theme_io = fake_theme_io();
+        n.settings_open = Some(settings_over(&mut n, &file));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::CopyMcpSetup, 0), settings_page::Outcome::Redraw);
+        assert_eq!(CLIPBOARD.with(|c| c.borrow().clone()), Some(mcp_setup::setup_command()));
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some(("Copied the Claude Code setup command.", false)));
+        n.theme_io.copy = |_| false;
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::CopyMcpSetup, 0), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some(("Couldn't put the setup command on the clipboard.", true)));
     }
 
     #[test]
