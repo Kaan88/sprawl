@@ -5,6 +5,8 @@ use mdshared_ui::gfx::{Face, Rect};
 use crate::ask_ai::{Hit, Pane};
 use crate::kit::Kit;
 
+pub const REPLY_CHECK: &str = "Verify this AI reply before cleaning.";
+
 pub fn button<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, x: f32, y: f32, w: f32, label: &str, hit: Hit) {
     let width = k.button_w(label, None, Kind::Secondary).min(w);
     k.button(Rect::new(x, y, width, 26.0), label, None, Kind::Secondary, hit.into(), false);
@@ -12,7 +14,7 @@ pub fn button<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, x: f32, y: f32, 
 
 #[allow(clippy::too_many_arguments)]
 pub fn pane<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y: f32, ai: &mut Pane,
-    examples: &[&str], caret_on: bool, more: bool, available: bool, pending: (usize, usize)) -> f32 {
+    examples: &[&str], caret_on: bool, more: bool, available: bool, pending: (usize, usize), saved_more: Option<&str>) -> f32 {
     let x = view.x + 12.0;
     let w = (view.w - 26.0).max(1.0);
     ai.rect = Rect::default();
@@ -39,6 +41,9 @@ pub fn pane<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y:
     if ai.status.is_none() && more {
         button(k, x, y, w, "Find more with AI", Hit::More);
         y += 34.0;
+    }
+    if let Some(saved) = saved_more {
+        y += k.para_whole(Face::Ui, 12.5, x, y, w, saved, k.t.t1) + 10.0;
     }
 
     if let Some((id, query, _)) = &ai.consent {

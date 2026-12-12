@@ -1,6 +1,7 @@
 //! The Advisor and Cleaners conversations. A worker owns its provider session and only
 //! reports results; the page decides whether they still belong to the scan on screen.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -99,6 +100,8 @@ pub struct Pane {
     next_consent: u64,
     generation: Option<u64>,
     worker: Option<Worker>,
+    reply_target: Option<String>,
+    row_replies: HashMap<String, String>,
 }
 
 impl Pane {
@@ -109,6 +112,7 @@ impl Pane {
             rect: Rect::default(), focused: false, status: None, partial: None,
             log: Vec::new(), filter: None, suggestion: None, consent: None,
             proposal_notes: Vec::new(), next_consent: 0, generation: None, worker: None,
+            reply_target: None, row_replies: HashMap::new(),
         }
     }
 
@@ -117,9 +121,15 @@ impl Pane {
         self.consent = None;
         self.status = None;
         self.partial = None;
+        self.reply_target = None;
     }
 
     pub fn clear(&mut self) {
+        self.clear_chat();
+        self.row_replies.clear();
+    }
+
+    fn clear_chat(&mut self) {
         self.cancel();
         self.generation = None;
         self.log.clear();
@@ -157,10 +167,16 @@ impl Pane {
 
     #[cfg(test)]
     pub(crate) fn fixture(&mut self, generation: u64) -> (mpsc::Sender<Message>, Stop) {
+        self.fixture_for(generation, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_for(&mut self, generation: u64, target: Option<String>) -> (mpsc::Sender<Message>, Stop) {
         let (tx, rx) = mpsc::channel();
         let stop = Stop::default();
         self.worker = Some(Worker { rx, questions: None, stop: stop.clone(), web_allowed: Arc::default() });
         self.generation = Some(generation);
+        self.reply_target = target;
         self.status = Some("Sending the question...".into());
         (tx, stop)
     }
@@ -178,6 +194,10 @@ impl Pane {
         self.tell(false, text);
     }
 
+    pub fn row_reply(&self, key: &str) -> Option<&str> {
+        self.row_replies.get(key).map(String::as_str)
+    }
+
     pub fn invalidate(&mut self, generation: Option<u64>) -> bool {
         if self.generation.is_some() && self.generation != generation {
             self.clear();
@@ -188,7 +208,7 @@ impl Pane {
         }
     }
 
-    pub fn ask(&mut self, cfg: AiConfig, context: Context, question: String, extra: String) {
+    pub fn ask(&mut self, cfg: AiConfig, context: Context, question: String, extra: String, target: Option<String>) {
         let q = question.trim();
         if q.is_empty() || self.status.is_some() {
             return;
@@ -226,6 +246,7 @@ impl Pane {
         self.proposal_notes.clear();
         self.filter = None;
         self.suggestion = None;
+        self.reply_target = target;
         self.status = Some("Sending the question...".into());
     }
 
@@ -233,7 +254,8 @@ impl Pane {
         if self.status.is_some() {
             return;
         }
-        self.clear();
+        self.invalidate(Some(context.generation));
+        self.clear_chat();
         let (tx, rx) = mpsc::channel();
         let stop = Stop::default();
         self.generation = Some(context.generation);
@@ -270,8 +292,19 @@ impl Pane {
             match message {
                 Message::Event(ChatEvent::Progress(line)) => self.status = Some(line),
                 Message::Event(ChatEvent::Partial(text)) => self.partial = Some(text),
-                Message::Event(ChatEvent::Reply(text)) => self.answer(text),
-                Message::Event(ChatEvent::Failed(why)) => self.answer(format!("Couldn't answer ({why}).")),
+                Message::Event(ChatEvent::Reply(text)) => {
+                    if let Some(key) = self.reply_target.take() {
+                        if self.row_replies.len() < 100 || self.row_replies.contains_key(&key) {
+                            let reply = sprawl_advisor::facts::clean_text_to(&text.replace(['\r', '\n', '\t'], " "), 4000);
+                            if !reply.is_empty() { self.row_replies.insert(key, reply); }
+                        }
+                    }
+                    self.answer(text);
+                }
+                Message::Event(ChatEvent::Failed(why)) => {
+                    self.reply_target = None;
+                    self.answer(format!("Couldn't answer ({why})."));
+                }
                 Message::Event(ChatEvent::Filter(text)) => self.filter = Some(text),
                 Message::Event(ChatEvent::Suggest { parts, why, reasons }) => {
                     self.suggestion = Some(Suggestion { parts, why, reasons });

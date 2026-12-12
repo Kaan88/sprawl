@@ -31,6 +31,8 @@ pub enum FlowHit {
     PrivacyOk,
     /// "Check again": the running programs read again.
     CheckAgain,
+    /// The Advisor review's disk scan.
+    ScanAgain,
     /// The sheet's card (a press there is the sheet's) and its list's scroll bar.
     Card,
     SheetBar,
@@ -554,7 +556,7 @@ pub fn sheet_card(area: Rect) -> Rect {
 /// outside the view is never one of its boxes. `shown`: a text with paths as the page shows it
 /// (a picture's fixture as C:).
 #[allow(clippy::too_many_arguments)] // drawing call: the review and where it is drawn
-pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String) -> SheetGeo {
+pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String, scan_again: bool) -> SheetGeo {
     let t = k.t;
     let pal = k.pal;
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
@@ -658,6 +660,9 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     let br = Rect::new(left, fy - 16.0, back_w, 32.0);
     k.button(br, "Back", None, Kind::Secondary, H::from(FlowHit::Back), false);
     left = br.right() + 12.0;
+    if scan_again {
+        k.button_right_of(&mut left, fy, 32.0, "Scan again", None, Kind::Secondary, H::from(FlowHit::ScanAgain), false);
+    }
     let mut right = x + w;
     let kind = if r.danger { Kind::Destructive } else { Kind::Primary };
     geo.run = k.button_left_of(&mut right, fy, 36.0, &r.button, None, kind, H::from(FlowHit::Run), !r.can_run);

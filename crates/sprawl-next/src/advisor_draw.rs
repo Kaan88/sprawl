@@ -162,7 +162,8 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
         if let Some(a) = pg.active() {
             let review = crate::clean_flow::review(&cl.cleanup, &a, &cl.memory, cl.recycle_on, cl.procs.as_ref().map(|(_, p)| p), std::time::SystemTime::now(), &cl.flow.privacy_shown);
             let shown = |s: &str| shown_text(pg, s);
-            let sg = flow_draw::sheet(&mut k, pane, &review, &cl.cleanup, cl.recycle_on, cl.flow.sheet_scroll, cl.flow.free, &cl.flow.drive, cl.flow.said.as_deref(), &shown);
+            let scan_again = !cl.flow.file_op && pg.review_scan_root().is_some();
+            let sg = flow_draw::sheet(&mut k, pane, &review, &cl.cleanup, cl.recycle_on, cl.flow.sheet_scroll, cl.flow.free, &cl.flow.drive, cl.flow.said.as_deref(), &shown, scan_again);
             geo.sheet_list = sg.view;
             geo.sheet_content = sg.content;
             geo.sheet_bar = sg.bar;
@@ -829,7 +830,7 @@ fn side_draw(pg: &mut AdvisorPage, k: &mut K, side: Rect, geo: &mut Geo, caret_o
     let end = if pg.ask {
         let cl = pg.cl.borrow();
         let pending = (cl.memory.proposals.len(), cl.memory.cleaner_proposals.len());
-        crate::ask_ai_draw::pane(k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::EXAMPLES, caret_on, true, cl.policy.profile, pending)
+        crate::ask_ai_draw::pane(k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::EXAMPLES, caret_on, true, cl.policy.profile, pending, pg.saved_more.as_deref())
     } else if let Some((f, why)) = pg.sel_finding() {
         details(pg, k, x, y0, w, f, why)
     } else {
@@ -987,11 +988,17 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
             k.hits.push((br, Hit::Why(why.into())));
         }
     }
+    y += 30.0;
+    if let Some(reply) = pg.ai.row_reply(&sprawl_shell::cleanup_logic::key(&f.path)) {
+        y = lab_at(k, x, y, "AI reply");
+        y += k.para_whole(Face::Ui, 12.5, x, y, w, reply, t.t1) + 4.0;
+        y += k.para_whole(Face::Ui, 12.0, x, y, w, crate::ask_ai_draw::REPLY_CHECK, t.t3);
+    }
     // the decisions on a finding (not on what the checks held back): a row of their own
     if why.is_none() && idx.is_some() {
-        return crate::advisor_remembered_draw::decisions(pg, k, x, y + 30.0 + 8.0, w, f);
+        return crate::advisor_remembered_draw::decisions(pg, k, x, y + 8.0, w, f);
     }
-    y + 30.0
+    y
 }
 
 // ---- the bar, Pick --------------------------------------------------------------------------------

@@ -169,6 +169,30 @@ fn cleaners_ai_suggestions_wait_for_a_tick_and_never_open_a_review() {
     assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running().is_none());
 }
 
+#[test]
+fn cleaner_part_details_keep_the_reply_with_the_part_that_was_asked_about() {
+    use sprawl_advisor::llm::agent::ChatEvent;
+    use crate::ask_ai::{Hit as AiHit, Message};
+    let mut pg = page();
+    let mut parts = pg.rows.iter().flat_map(|c| &c.parts).filter(|p| !p.findings.is_empty());
+    let first = parts.next().unwrap().key.clone();
+    let other = parts.next().unwrap().key.clone();
+    pg.act(&Hit::Part(first.clone()));
+    let (_, before) = drawn(&mut pg, 1360.0, 860.0, false);
+    let (tx, _) = pg.ai.fixture_for(pg.report().unwrap().tree, Some(first.clone()));
+    pg.act(&Hit::Part(other.clone()));
+    tx.send(Message::Event(ChatEvent::Reply("This part removes regenerable data.".into()))).unwrap();
+    assert!(pg.poll_ai());
+    assert!(pg.ai.row_reply(&other).is_none());
+    pg.act(&Hit::Part(first));
+    let (_, after) = drawn(&mut pg, 1360.0, 860.0, false);
+    assert!(after.side_content > before.side_content);
+    pg.act(&Hit::Ai(AiHit::Clear));
+    let (_, cleared) = drawn(&mut pg, 1360.0, 860.0, false);
+    assert_eq!(cleared.side_content, before.side_content);
+    assert!(pg.cleanup.ticked().is_empty() && !pg.cleanup.is_reviewing());
+}
+
 pub(crate) type Saved = Arc<Mutex<Vec<(Memory, Memory)>>>;
 
 /// A memory writer that keeps what it was asked to write (mine, base), or fails.

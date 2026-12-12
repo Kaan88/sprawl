@@ -324,10 +324,8 @@ pub struct Geo {
     pub sheet_bar: Option<(Rect, Rect)>,
 }
 
-/// What a report's worker sends back: the memory when it was read for it, the report, the
-/// rules' count the report was made with, and who answers the AI (read with it, off the UI
-/// thread; Off in a run that reads none of the user's).
-type Answer = (Option<Result<Memory, String>>, Option<Report>, u64);
+/// The report, the rules and memory used to build it, and any saved result checked against it.
+type Answer = (Option<Result<Memory, String>>, Option<Report>, u64, Option<ai::saved::SavedRun>);
 
 struct Analysing {
     progress: Arc<Progress>,
@@ -482,6 +480,7 @@ pub struct AdvisorPage {
     /// The pane's Ask the AI tab is on show.
     pub ask: bool,
     pub ai: ask_ai::Pane,
+    pub saved_more: Option<String>,
     ai_out: Option<Took>,
     ai_finding_keys: Vec<String>,
     checked_rules_gen: Option<u64>,
@@ -578,6 +577,7 @@ pub struct AdvisorPage {
     want_tab: Option<usize>,
     /// The "As administrator" group's Restart as administrator was pressed: the window restarts.
     want_restart: bool,
+    want_scan_again: Option<(u64, PathBuf)>,
     /// The direct "Delete..." of the picked finding was pressed: (its row's node, its path), for
     /// the window's manual Delete (1.0.16's "AdvDelete").
     want_delete: Option<(usize, PathBuf)>,
@@ -635,6 +635,7 @@ impl AdvisorPage {
             sel: None,
             ask: false,
             ai: ask_ai::Pane::new("Ask about this scan"),
+            saved_more: None,
             ai_out: None,
             ai_finding_keys: Vec::new(),
             checked_rules_gen: None,
@@ -694,6 +695,7 @@ impl AdvisorPage {
             demo_run: None,
             want_tab: None,
             want_restart: false,
+            want_scan_again: None,
             want_delete: None,
             uninstaller: String::new(),
             uninstall_io: advisor_uninstall::Io::SYSTEM,
@@ -775,6 +777,7 @@ impl AdvisorPage {
             // under the filter
             if blocked.is_some() {
                 self.ai.invalidate(None);
+                self.saved_more = None;
                 if let Some(a) = self.analysing.take() {
                     a.progress.cancel();
                 }
@@ -800,6 +803,7 @@ impl AdvisorPage {
         }
         self.whole = whole.cloned();
         self.ai.invalidate(None);
+        self.saved_more = None;
         if let Some(a) = self.analysing.take() {
             a.progress.cancel();
         }
@@ -832,6 +836,7 @@ impl AdvisorPage {
         }
         let Some(tree) = self.whole.clone() else { return };
         self.ai.invalidate(None);
+        self.saved_more = None;
         if let Some(a) = self.analysing.take() {
             a.progress.cancel();
         }
@@ -848,10 +853,11 @@ impl AdvisorPage {
         self.analysis_pending = false;
         self.gen += 1;
         let gen = self.gen;
-        let (memory, profile, community_choice) = {
+        let (memory, policy, community_choice) = {
             let cl = self.cl.borrow();
-            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy.profile, cl.community_prefs.choice)
+            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy, cl.community_prefs.choice)
         };
+        let profile = policy.profile;
         let load = self.load_memory;
         let progress = Progress::new();
         let (tx, rx) = channel();
@@ -884,7 +890,17 @@ impl AdvisorPage {
                 Some((r, f)) => (Some(r), Some(f)),
                 None => (None, None),
             };
-            let _ = tx.send((loaded, report, rules_gen));
+            // Replay is local and works offline. A failed memory read cannot establish Keeps.
+            let saved = if profile && policy.persist && !cfg!(test) && !sprawl_advisor::read_only()
+                && !p2.is_cancelled() && !matches!(loaded.as_ref(), Some(Err(_)))
+            {
+                report.as_ref().and_then(|r| {
+                    sprawl_shell::advisor_logic::caught(|| ai::saved::load(&t2, &r.findings, &memory)).flatten()
+                })
+            } else {
+                None
+            };
+            let _ = tx.send((loaded, report, rules_gen, saved));
             crate::views_body::wake();
             // what follows the report: growth reads a few of History's snapshots, and the space
             // the scan can't see starts PowerShell, so they come after it, off the UI thread, and
@@ -930,10 +946,10 @@ impl AdvisorPage {
             return false;
         }
         let Some(a) = &self.analysing else { return false };
-        let (memory, report, rules_gen) = match a.rx.try_recv() {
+        let (memory, report, rules_gen, saved) = match a.rx.try_recv() {
             Ok(v) => v,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => (None, None, 0),
+            Err(TryRecvError::Disconnected) => (None, None, 0, None),
         };
         let Some(a) = self.analysing.take() else { return false };
         self.cl.borrow_mut().take_memory(memory);
@@ -960,6 +976,9 @@ impl AdvisorPage {
             if (cl.memory.check_finished(rules_gen) || learned) && !world.read_only() {
                 cl.save_memory_now();
             }
+        }
+        if let Some(saved) = saved.filter(|_| self.cl.borrow().memory.rules_gen == rules_gen) {
+            self.install_saved_ai(saved);
         }
         if self.report.is_some() {
             self.ticks_owed = true;
@@ -1023,13 +1042,13 @@ impl AdvisorPage {
             if let Some(p) = cl.cleanup.pending() {
                 // carried over a restart as administrator: ticks only for findings of this report
                 // that can still be ticked, and the review still asks (1.0.16's `cleanup_defaults`)
-                let ticked = still_tickable(&r.findings, &r.counted, p);
+                let ticked = Self::new_report_ticks(r, p);
                 let left = cl.cleanup.adopt_pending(ticked, r.tree);
                 if left > 0 {
                     self.note = Some(carried_note(left));
                 }
             } else if !cl.cleanup.auto() && cl.cleanup.ticked_for().is_some() {
-                let kept = still_tickable(&r.findings, &r.counted, cl.cleanup.ticked());
+                let kept = Self::new_report_ticks(r, cl.cleanup.ticked());
                 cl.cleanup.keep_ticks(kept, r.tree);
             } else {
                 cl.cleanup.no_ticks(r.tree);
@@ -1040,6 +1059,17 @@ impl AdvisorPage {
         if count {
             clean_flow::measure_report(&mut cl.cleanup, &act, &cl.memory, &*world);
         }
+    }
+
+    fn new_report_ticks(report: &Report, picks: &HashSet<String>) -> HashSet<String> {
+        let mut ticks = still_tickable(&report.findings, &report.counted, picks);
+        // Replay adds suggestions to this report. Each needs a pick in the current scan.
+        for f in &report.findings {
+            if matches!(f.source, sprawl_advisor::Source::Model(_)) {
+                ticks.remove(&key(&f.path));
+            }
+        }
+        ticks
     }
 
     /// The ticks bound to the report on show (1.0.16's `render_advisor` does it each time), but
@@ -1771,9 +1801,33 @@ impl AdvisorPage {
         self.opened(opened);
     }
 
+    pub(super) fn review_scan_root(&self) -> Option<PathBuf> {
+        if self.scanning || self.uncompress.is_some() {
+            return None;
+        }
+        let active = self.active_with(false)?;
+        sprawl_shell::commands_logic::current_scan(Some(active.tree)).filter(|root| root.is_absolute())
+    }
+
     /// A press on the review sheet, the run's bar or the result. The result's Check again and
     /// Put back go to the page whose report the run came from.
     fn flow_act(&mut self, h: FlowHit) {
+        if h == FlowHit::ScanAgain {
+            if !self.sheet_open() {
+                return;
+            }
+            let Some(root) = self.review_scan_root() else { return };
+            let mut cl = self.cl.borrow_mut();
+            if cl.flow.file_op {
+                return;
+            }
+            cl.cleanup.discard_review_for_rescan();
+            cl.flow.privacy_shown = Default::default();
+            cl.flow.said = None;
+            cl.flow.rows_moved = true;
+            self.want_scan_again = Some((cl.flow.window_scan, root));
+            return;
+        }
         let origin = self.cl.borrow().flow.origin;
         if origin == Some(Origin::Cleaners) && matches!(h, FlowHit::PrivacyAgain | FlowHit::RegBack(_)) {
             // with the window's busy state as this tab's frame has it now (the hidden Cleaners
@@ -2263,8 +2317,10 @@ impl AdvisorPage {
                 if self.geo.gen != self.report.as_ref().map(|r| r.tree) {
                     return (true, None, true);
                 }
-                // the red button: only a press that began on this sheet as it was drawn
-                if h == Hit::Flow(FlowHit::Run) && (!self.sheet_open() || !self.cl.borrow().flow.run_release_ok(press_sheet)) {
+                // These actions require a press that began on this sheet as it was drawn.
+                if matches!(h, Hit::Flow(FlowHit::Run | FlowHit::ScanAgain))
+                    && (!self.sheet_open() || !self.cl.borrow().flow.run_release_ok(press_sheet))
+                {
                     return (true, None, true);
                 }
                 self.act(&h);
@@ -2547,6 +2603,9 @@ impl AdvisorPage {
         }
         if let Some((node, path)) = self.want_delete.take() {
             return Took::Delete { node, path };
+        }
+        if let Some((scan_id, root)) = self.want_scan_again.take() {
+            return Took::ScanAgain { scan_id, root };
         }
         if std::mem::take(&mut self.want_restart) {
             return Took::RestartAdmin;

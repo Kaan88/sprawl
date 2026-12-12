@@ -923,7 +923,7 @@ fn previewing(p: sprawl_advisor::clean::Preview) -> Fake {
 fn draw_sheet(b: &Bench) -> crate::flow_draw::SheetGeo {
     let a = b.active();
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
-    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string()))
+    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false))
 }
 
 /// What a press would hold back, every gate passed (nothing starts).
@@ -1293,7 +1293,7 @@ fn picture_the_sheets_privacy_rows() {
                         let mut k: crate::kit::Kit<crate::flow_draw::FlowHit> = crate::kit::Kit { p: &mut p, pal, t, hc: false, hits: Vec::new(), hover: None, held: None };
                         let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
                         pane.h = h - 10.0 - pane.y;
-                        crate::flow_draw::sheet(&mut k, pane, &r, &b.c, true, scroll, Some((500 << 30, 120 << 30)), "C:", None, &|s: &str| s.to_string())
+                        crate::flow_draw::sheet(&mut k, pane, &r, &b.c, true, scroll, Some((500 << 30, 120 << 30)), "C:", None, &|s: &str| s.to_string(), false)
                     };
                     if let Some(out) = out {
                         bmp.write_png(out).unwrap();
@@ -1340,7 +1340,7 @@ fn small_sheet(findings: Vec<Finding>, privacy: Vec<Finding>, file: &str, said: 
     b.review_all_in(&Fake { preview: RefCell::new(Some(vec![(PathBuf::from(file), 4096)])), ..Fake::default() });
     let a = b.active();
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
-    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", said, &|s: &str| s.to_string()))
+    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", said, &|s: &str| s.to_string(), false))
 }
 
 /// A name with no space in it, far wider than the sheet: a path, say.
@@ -1386,7 +1386,7 @@ fn a_kept_folder_on_the_review_wraps_and_is_never_cut_at_900_by_560() {
         let a = b.active();
         let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
         assert_eq!(r.kept.len(), 1);
-        on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string())).content
+        on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false)).content
     };
     let (short, long) = (kept("mine"), kept(&long_name("kept")));
     assert!(long >= short + 14.0, "{short} -> {long}");

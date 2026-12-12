@@ -150,9 +150,10 @@ impl CleanersPage {
                 self.side_scroll = 0.0;
             }
             Hit::Send | Hit::Example(_) | Hit::ExplainApps | Hit::ExplainPart => {
+                let target = if hit == Hit::ExplainPart { self.sel_row().map(|(_, p)| p.key.clone()) } else { None };
                 self.ask = true;
                 self.side_scroll = 0.0;
-                if let Err(why) = self.start_ai(hit) {
+                if let Err(why) = self.start_ai(hit, target) {
                     self.ai.answer(why);
                 }
             }
@@ -171,7 +172,7 @@ impl CleanersPage {
             .map(|i| key(&r.findings[i].path)).collect()
     }
 
-    fn start_ai(&mut self, hit: Hit) -> Result<(), String> {
+    fn start_ai(&mut self, hit: Hit, target: Option<String>) -> Result<(), String> {
         if self.ai.status.is_some() { return Ok(()); }
         if self.frozen().is_some() || self.cleanup.is_reviewing() {
             return Err("Finish the current file operation before asking.".into());
@@ -180,7 +181,7 @@ impl CleanersPage {
         let generation = self.ai_generation().ok_or("Wait for Cleaners to finish reading, then ask.")?;
         if !self.memory_ready() { return Err("Couldn't read what Advisor remembers.".into()); }
         if self.cleanup.is_measuring() && !matches!(hit, Hit::ExplainApps) {
-            self.ai_count = Some((generation, hit));
+            self.ai_count = Some((generation, hit, target));
             self.ai.status = Some("Counting what the cleaners would free...".into());
             return Ok(());
         }
@@ -190,7 +191,7 @@ impl CleanersPage {
             Hit::Example(q) => q,
             Hit::ExplainApps => ask_ai::explain(self.unclaimed().iter().cloned(), true),
             Hit::ExplainPart => {
-                let Some((c, part)) = self.sel_row() else { return Ok(()); };
+                let Some((c, part)) = target.as_deref().and_then(|id| self.part_by_key(id)) else { return Ok(()); };
                 format!("Explain what the {} cleaner's {} part would remove, what uses it, and what happens if I clean it. Its part id is {}.", c.name, part.title, part.key)
             }
             _ => return Ok(()),
@@ -214,7 +215,7 @@ impl CleanersPage {
             tree: own.tree.clone(), began: own.began, generation,
             findings: own.report.findings.clone(), notes: String::new(), memory: self.memory.clone(),
         };
-        self.ai.ask(cfg, context, q, extra);
+        self.ai.ask(cfg, context, q, extra, target);
         Ok(())
     }
 
@@ -238,10 +239,10 @@ impl CleanersPage {
             }
         }
         if !self.cleanup.is_measuring() {
-            if let Some((gen, hit)) = self.ai_count.take() {
+            if let Some((gen, hit, target)) = self.ai_count.take() {
                 self.ai.status = None;
                 if self.ai_generation() == Some(gen) {
-                    if let Err(why) = self.start_ai(hit) { self.ai.answer(why); }
+                    if let Err(why) = self.start_ai(hit, target) { self.ai.answer(why); }
                 }
                 changed = true;
             }

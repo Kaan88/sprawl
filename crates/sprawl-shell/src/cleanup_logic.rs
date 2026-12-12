@@ -613,6 +613,17 @@ impl Cleanup {
         self.own_ok = false;
     }
 
+    /// Scan again abandons the review and every pick made for it, even if the scan fails.
+    pub fn discard_review_for_rescan(&mut self) {
+        self.forget_ticks();
+        self.pending = None;
+        self.pending_left = 0;
+        self.armed = None;
+        self.confirmation_selection = None;
+        self.clear_privacy_selection();
+        self.clear_counts();
+    }
+
     /// `running` started: the review closes and the last result goes.
     pub fn started(&mut self, running: Running) {
         self.review = false;
@@ -3627,6 +3638,23 @@ mod accounting_tests {
 #[cfg(test)]
 mod selection_context_tests {
     use super::*;
+
+    #[test]
+    fn scan_again_drops_every_pick_and_consent_even_before_a_new_report() {
+        let mut c = Cleanup::default();
+        c.tick_from_ai(["item".into()]);
+        c.toggle_privacy("privacy".into());
+        c.carry_over(HashSet::from(["restart".into()]), 1);
+        c.review_one("item".into());
+        c.sync_confirmation_selection(true);
+        c.toggle_own_ok();
+        c.toggle_privacy_ok();
+        c.discard_review_for_rescan();
+        assert!(c.ticked().is_empty() && c.privacy_ticked().is_empty());
+        assert!(c.pending().is_none() && c.single().is_none());
+        assert!(!c.own_ok() && !c.privacy_ok() && !c.is_reviewing());
+        assert!(c.running().is_none());
+    }
 
     #[test]
     fn changed_definitions_actions_and_selection_require_fresh_consent() {

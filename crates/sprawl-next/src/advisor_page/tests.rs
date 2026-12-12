@@ -384,7 +384,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 }
 
 /// A report made on the worker, as the page takes one in (`poll_analysis`).
-fn arrives(pg: &mut AdvisorPage, answer: Answer) {
+fn arrives(pg: &mut AdvisorPage, (memory, report, rules): (Option<Result<Memory, String>>, Option<Report>, u64)) {
+    arrives_with_saved(pg, (memory, report, rules, None));
+}
+
+fn arrives_with_saved(pg: &mut AdvisorPage, answer: Answer) {
     let (tx, rx) = channel();
     tx.send(answer).unwrap();
     pg.analysing = Some(Analysing { progress: Progress::new(), rx, extras: channel().1, tree: pg.whole.clone().unwrap() });
@@ -2009,6 +2013,49 @@ fn page_on(scratch: &Scratch, findings: Vec<Finding>) -> AdvisorPage {
     pg
 }
 
+#[test]
+fn review_scan_again_clears_the_plan_and_requires_a_fresh_review_of_the_new_scan() {
+    let disk = Scratch::new("review-reread");
+    let file = disk.file(r"output\data.bin", &[7; 64]);
+    let mut f = green("fixture");
+    f.path = file.parent().unwrap().to_owned();
+    let mut pg = page_on(&disk, vec![f.clone()]);
+    let root = pg.whole.as_ref().unwrap().path_of(sprawl_core::ROOT);
+    pg.cl.borrow_mut().flow.window_scan = 41;
+    reviewed(&mut pg);
+    pg.cl.borrow_mut().cleanup.toggle_own_ok();
+    drawn(&mut pg, 900.0, 560.0, true);
+    let again = hit_rect(&pg, &Hit::Flow(FlowHit::ScanAgain)).unwrap();
+    let run = hit_rect(&pg, &Hit::Flow(FlowHit::Run)).unwrap();
+    assert!(!overlaps(again, run));
+    press_at(&mut pg, again, 1);
+    release_at(&mut pg, again);
+    assert_eq!(pg.handed_on(true), Took::ScanAgain { scan_id: 41, root });
+    assert!(ticked(&pg).is_empty());
+    assert!(!pg.cl.borrow().cleanup.own_ok());
+    assert!(!pg.sheet_open());
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert!(pg.cl.borrow().cleanup.running().is_none());
+    assert_eq!(std::fs::read(&file).unwrap(), [7; 64]);
+
+    std::fs::write(&file, [8; 128]).unwrap();
+    let scanned = disk.tree();
+    let node = sprawl_advisor::find_path(&scanned, &f.path).unwrap();
+    f.bytes = scanned.nodes[node].size;
+    pg.scan(Some(&scanned), Some(SystemTime::now()), true, false);
+    let mut fresh = report(vec![f], vec![]);
+    fresh.tree = 2;
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(fresh), rules));
+    assert!(pg.poll_analysis());
+    pg.scan(Some(&scanned), pg.began, false, false);
+    assert_eq!(pg.report.as_ref().unwrap().findings[0].bytes, 128);
+    assert!(ticked(&pg).is_empty() && !pg.sheet_open());
+    reviewed(&mut pg);
+    assert!(!pg.cl.borrow().cleanup.own_ok());
+    assert_eq!(std::fs::read(file).unwrap(), [8; 128]);
+}
+
 fn tip_at(path: PathBuf) -> Finding {
     let mut f = finding("tip", Risk::Amber, Action::Remove);
     f.path = path;
@@ -2603,6 +2650,80 @@ fn find_more_installs_current_model_findings_without_ticking_them() {
     assert_eq!(pg.report.as_ref().unwrap().findings[1].source, model.source);
     assert!(ticked(&pg).is_empty());
     assert!(pg.ai.log.last().unwrap().1.contains("1 finding"));
+}
+
+#[test]
+fn a_legacy_find_more_file_is_rechecked_before_joining_the_new_report() {
+    use serde_json::json;
+    let disk = Scratch::new("saved-more");
+    let path = |folder: &str, bytes: usize| {
+        disk.file(&format!("{folder}\\a.bin"), &vec![1; bytes]).parent().unwrap().to_owned()
+    };
+    let (same, grown, kept, known) = (path("same", 4096), path("grown", 4097), path("kept", 4096), path("known", 4096));
+    let mut rule = green("known");
+    rule.path = known.clone();
+    let mut pg = page_on(&disk, vec![rule]);
+    let tree = pg.whole.clone().unwrap();
+    let now = SystemTime::now();
+    let when = now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let claim = |p: &Path| json!({
+        "path": p, "bytes": 4096, "title": "Fixture cache", "risk": "green", "remedy": "delete",
+        "evidence": ["Regenerable output"], "confidence": 0.9, "command": "untrusted.exe",
+    });
+    let data = json!({
+        "when": when, "model": "Fixture", "summary": "These files are build output.",
+        "with_tools": true, "turns": 2, "usage": "24 tokens", "claims": [
+            claim(&same), claim(&grown), claim(&kept), claim(&known), claim(&disk.0.join("gone")),
+        ],
+    });
+    let file = disk.0.join("legacy.json");
+    std::fs::write(&file, data.to_string()).unwrap();
+    let mut memory = Memory::fresh();
+    memory.decide(&kept, "Keep this", sprawl_advisor::memory::Verdict::Keep);
+    pg.cl.borrow_mut().memory = memory.clone();
+    let mut base = pg.report.take().unwrap();
+    assert!(ai::saved::load_file(&file, &tree, &base.findings, &memory, now + Duration::from_secs(31 * 86_400)).is_none());
+    let saved = ai::saved::load_file(&file, &tree, &base.findings, &memory, now).unwrap();
+    assert_eq!(saved.findings.iter().map(|f| &f.path).collect::<Vec<_>>(), [&same]);
+    assert_eq!(saved.findings[0].risk, Risk::Orange);
+    assert_ne!(saved.findings[0].command.as_deref(), Some("untrusted.exe"));
+
+    // A previously ticked model finding must be picked again when replayed.
+    pg.cl.borrow_mut().cleanup.keep_ticks(HashSet::from([key(&same)]), base.tree);
+    base.tree += 1;
+    arrives_with_saved(&mut pg, (None, Some(base), memory.rules_gen, Some(saved)));
+    assert!(pg.poll_analysis());
+    assert_eq!(pg.report.as_ref().unwrap().findings.last().unwrap().path, same);
+    assert!(ticked(&pg).is_empty() && !pg.sheet_open());
+    let summary = pg.saved_more.as_deref().unwrap();
+    assert!(summary.contains("1 finding") && summary.contains("4 saved claims") && summary.contains("24 tokens"));
+}
+
+#[test]
+fn finding_details_show_only_the_completed_reply_for_that_finding() {
+    use sprawl_advisor::llm::agent::ChatEvent;
+    use crate::ask_ai::Message;
+    let mut pg = page(vec![green("first"), green("second")]);
+    let first = k(&pg, 0);
+    let second = k(&pg, 1);
+    pg.act(&Hit::Row(Pick::Finding(second.clone())));
+    drawn(&mut pg, 1360.0, 860.0, false);
+    let other_height = pg.geo.side_content;
+    let (tx, _) = pg.ai.fixture_for(pg.report.as_ref().unwrap().tree, Some(first.clone()));
+    tx.send(Message::Event(ChatEvent::Partial("Streaming".into()))).unwrap();
+    pg.poll_ai();
+    assert!(pg.ai.row_reply(&first).is_none());
+    tx.send(Message::Event(ChatEvent::Reply("This folder holds cached build results.".into()))).unwrap();
+    pg.poll_ai();
+    drawn(&mut pg, 1360.0, 860.0, false);
+    assert_eq!(pg.geo.side_content, other_height);
+    assert!(pg.ai.row_reply(&second).is_none());
+    pg.act(&Hit::Row(Pick::Finding(first)));
+    drawn(&mut pg, 1360.0, 860.0, false);
+    assert!(pg.geo.side_content > other_height);
+    pg.ai.invalidate(None);
+    drawn(&mut pg, 1360.0, 860.0, false);
+    assert_eq!(pg.geo.side_content, other_height);
 }
 
 /// A page over `names`, each a folder of the counted scan (4096 bytes each), with a test's world

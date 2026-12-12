@@ -572,7 +572,7 @@ pub struct CleanersPage {
     pub ask: bool,
     pub ai: ask_ai::Pane,
     ai_out: Option<Took>,
-    ai_count: Option<(u64, ask_ai::Hit)>,
+    ai_count: Option<(u64, ask_ai::Hit, Option<String>)>,
     ai_matches: Option<Receiver<ai::ProposalMatches>>,
     checked_rules_gen: Option<u64>,
     pub rail_scroll: f32,

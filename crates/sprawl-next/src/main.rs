@@ -3579,6 +3579,11 @@ impl Next {
         }
     }
 
+    fn review_scan_matches(&self, scan_id: u64, root: &Path) -> bool {
+        self.page.scan_id == scan_id && self.page.header.job.is_none() && !self.page.filter_on()
+            && commands_logic::current_scan(self.page.tree.as_deref()).as_deref() == Some(root)
+    }
+
     /// The paths File > Copy Path copies: on the Search page the picked results (or the
     /// keyboard's row), at most `most`; on another tab its view's primary row alone, as the
     /// WinUI front end's `menu_paths` and `menu_primary_path` take `selected_path` off Search.
@@ -4895,6 +4900,19 @@ impl Next {
             }
             Took::Delete { node, path } => {
                 self.delete_advisor(node, &path);
+                cx.request_redraw_all();
+                true
+            }
+            Took::ScanAgain { scan_id, root } => {
+                if self.review_scan_matches(scan_id, &root) {
+                    self.ask_scan();
+                    self.start_scan(cx, Source::Folder(root));
+                    if self.page.header.job.is_some() {
+                        self.page.said = Some("Review selection cleared. Choose what to clean after the scan.".into());
+                    }
+                } else {
+                    self.refuse("The review's scan has changed. Pick items from the current scan.");
+                }
                 cx.request_redraw_all();
                 true
             }
@@ -7332,6 +7350,20 @@ mod tests {
         // the facts card offers it with a scan on screen; with none it falls back as F5 does
         assert_eq!(scan_target("ScanAgain", None, Some(&drive)), Some(PathBuf::from(r"C:\")));
         assert!(commands_logic::SCAN_COMMANDS.contains(&"ScanAgain"));
+    }
+
+    #[test]
+    fn advisor_review_rescan_is_bound_to_the_current_unfiltered_scan() {
+        let mut n = next();
+        let tree = Arc::new(tree_of(&[("a.bin", 0, 10, false)]));
+        let root = tree.path_of(ROOT);
+        n.page.tree = Some(tree.clone());
+        n.page.scan_id = 41;
+        assert!(n.review_scan_matches(41, &root));
+        assert!(!n.review_scan_matches(40, &root));
+        assert!(!n.review_scan_matches(41, &root.join("elsewhere")));
+        n.page.filtered = Some(("*.bin".into(), tree));
+        assert!(!n.review_scan_matches(41, &root));
     }
 
     /// A view whose keyboard's row is at `path`.
