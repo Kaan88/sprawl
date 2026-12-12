@@ -545,6 +545,8 @@ pub struct AdvisorPage {
     pub geo: Geo,
     pointer: (f32, f32),
     rev: u64,
+    /// A real window also takes in reports for the MCP bridge while this tab is hidden.
+    mcp_live: bool,
     /// The window asked to close while a clean-up ran: it closes when the clean-up has stopped.
     close_after: bool,
     /// The window was asked to close while an uncompress ran: it closes once that has ended,
@@ -658,6 +660,7 @@ impl AdvisorPage {
             geo: Geo::default(),
             pointer: (0.0, 0.0),
             rev: 0,
+            mcp_live: false,
             close_after: false,
             close_after_uncompress: false,
             window_said: None,
@@ -863,12 +866,10 @@ impl AdvisorPage {
         self.touch();
     }
 
-    /// The report, when it is made: its ticks set (1.0.16's `cleanup_defaults`) and the "up
-    /// to" items counted. Taken only while the tab is on screen: a report made while another
-    /// tab shows waits, so it never rebinds the ticks under that tab's review. True when
-    /// something changed.
+    /// Take in a report for the visible Advisor or the live bridge. Bind ticks and count the
+    /// "up to" items when the Advisor is shown, so an off-screen report leaves other tabs' ticks alone.
     pub fn poll_analysis(&mut self) -> bool {
-        if !self.visible {
+        if !self.visible && !self.mcp_live {
             return false;
         }
         let Some(a) = &self.analysing else { return false };
@@ -904,7 +905,9 @@ impl AdvisorPage {
         }
         if self.report.is_some() {
             self.ticks_owed = true;
-            self.bind_report_ticks();
+            if self.visible {
+                self.bind_report_ticks();
+            }
         }
         self.touch();
         true
@@ -2656,6 +2659,29 @@ impl Body for AdvisorPage {
 
     fn map_advice(&self) -> Option<(&Arc<Tree>, &Report)> {
         Some((self.analysed.as_ref()?, self.report.as_ref()?))
+    }
+
+    fn publish_mcp(&mut self, bridge: &mut crate::mcp_bridge::Bridge, display: &crate::mcp_bridge::Display<'_>) {
+        self.mcp_live = true;
+        self.scan(display.tree, display.began, display.scanning, display.filtered);
+        let cl = self.cl.borrow();
+        let own = display.cleaners && (!display.scanning || cl.own.is_some());
+        let (tree, began, report) = if own {
+            match &cl.own {
+                Some(own) => (Some(&own.tree), Some(own.began), Some(&own.report)),
+                None => (None, None, None),
+            }
+        } else {
+            let report = self.map_advice().filter(|(source, _)| {
+                !display.scanning && !self.analysing() && self.blocked.is_none()
+                    && display.tree.is_some_and(|tree| Arc::ptr_eq(source, tree))
+            }).map(|(_, report)| report);
+            (display.tree, display.began, report)
+        };
+        let cleaners = cl.mcp_revision();
+        let report = report.map(|r| (r, crate::mcp_bridge::ReportStamp { generation: r.tree, advisor: self.rev, cleaners }));
+        let memory = cl.memory_loaded().then_some((&cl.memory, (self.rev, cleaners)));
+        bridge.publish(display, tree, began, report, |r| crate::mcp_bridge::cleaners_text(r, &cl), memory);
     }
 
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {

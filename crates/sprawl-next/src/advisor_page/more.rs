@@ -250,7 +250,9 @@ impl AdvisorPage {
     fn report_changed(&mut self) {
         self.rebuild_list();
         self.ticks_owed = true;
-        self.bind_report_ticks();
+        if self.visible {
+            self.bind_report_ticks();
+        }
     }
 
     // ---- a second click that ticks -----------------------------------------------------------
@@ -492,8 +494,8 @@ impl AdvisorPage {
     /// Growth and the space the scan can't see, taken in as the worker reads them. True when the
     /// page changed.
     pub(super) fn poll_extras(&mut self) -> bool {
-        // taken only while the tab is on screen, as a report is: it rebinds the ticks
-        if !self.visible {
+        // The live bridge also publishes growth findings from a hidden Advisor.
+        if !self.visible && !self.mcp_live {
             return false;
         }
         let Some(e) = self.extras.as_mut() else { return false };

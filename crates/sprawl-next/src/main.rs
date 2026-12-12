@@ -96,6 +96,7 @@ mod map_bench;
 mod map_host;
 mod map_shot;
 mod mcp_setup;
+mod mcp_bridge;
 mod update_bar;
 mod update_steps;
 mod updates;
@@ -261,6 +262,8 @@ impl Poster {
 pub(crate) enum Msg {
     /// The system's light or dark setting may have changed (the settings portal on Linux).
     Theme,
+    /// The MCP worker queued a filter for the scan displayed on the map.
+    McpFilters,
     /// A place is being read: its name meanwhile.
     Reading(String),
     /// A place was read, or could not be: its name while reading, and the result.
@@ -513,6 +516,8 @@ struct Next {
     /// Whether this run may read the user's own files (the folders Settings > Scanning skips,
     /// in `settings.ini`): not a timing run, whose policy is sealed (`run_policy`).
     profile: bool,
+    /// The live pipe in an interactive window.
+    mcp: Option<mcp_bridge::Bridge>,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
     last_tab: LastTab,
@@ -1284,6 +1289,7 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            mcp: None,
             elevate: ElevateIo::NONE,
             admin_io: settings_data::AdminIo::NONE,
             advisor_restart: None,
@@ -2347,11 +2353,13 @@ impl Next {
             Effect::Hide => {
                 let place = self.saves.then(|| self.place.capture_now(cx.window())).flatten();
                 self.update_saves_before(&Effect::Hide, place);
+                if let Some(bridge) = &self.mcp { bridge.stop(); }
                 cx.hide_window();
                 false
             }
             Effect::Show => {
                 cx.show_window();
+                if let Some(bridge) = &self.mcp { bridge.start(); }
                 false
             }
             Effect::Exit => {
@@ -3285,6 +3293,30 @@ impl Next {
                 }
             }
         }
+    }
+
+    fn publish_mcp(&mut self) {
+        let Some(bridge) = &mut self.mcp else { return };
+        let display = mcp_bridge::Display {
+            tree: self.page.tree.as_ref(),
+            began: self.page.began,
+            scanning: self.page.header.job.is_some(),
+            filtered: self.page.filter_on(),
+            cleaners: self.page.tab == page::CLEANERS_TAB,
+        };
+        if let Some(advisor) = self.page.slots[page::ADVISOR_TAB].body() {
+            advisor.publish_mcp(bridge, &display);
+        }
+    }
+
+    fn take_mcp_filter(&mut self) -> bool {
+        self.publish_mcp();
+        let Some(bridge) = &self.mcp else { return false };
+        let Some(filter) = bridge.take_filters(self.page.tree.as_ref()).pop() else { return false };
+        self.page.filter.field_mut().set_text(&filter);
+        self.page.said = None;
+        self.page.touch();
+        true
     }
 
     /// A filtered view is ready. It goes on screen only when it is still what the box asks for
@@ -5424,6 +5456,12 @@ impl App for Next {
         // a count of what the "up to" items would free wakes it too: its figures are taken in
         // on the wake (the Advisor's poll), not at the next press or move
         sprawl_shell::cleanup_logic::wake_counts_with(views_body::wake);
+        if self.profile {
+            let proxy = cx.proxy();
+            let bridge = mcp_bridge::Bridge::new(move || { proxy.send(Msg::McpFilters); });
+            bridge.start();
+            self.mcp = Some(bridge);
+        }
         winicon::set(cx.window());
         self.marks.step("window icon set");
         // the map's device and shaders are made on a thread of their own meanwhile
@@ -5452,6 +5490,7 @@ impl App for Next {
             }
             app.window_event(cx, event);
         });
+        self.publish_mcp();
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
@@ -5503,6 +5542,11 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
+                Msg::McpFilters => {
+                    if self.take_mcp_filter() {
+                        cx.timer_at("filter", cx.now() + FILTER_WAIT);
+                    }
+                }
                 Msg::Update(answer) => {
                     self.updater.owner = winicon::hwnd(cx.window());
                     let effect = self.update_answer(answer);
@@ -5523,6 +5567,7 @@ impl App for Next {
         }
         self.watch_search_reads(cx);
         self.watch_sync();
+        self.publish_mcp();
         cx.request_redraw_all();
     }
 
@@ -5649,6 +5694,7 @@ impl App for Next {
             None => (self.under, self.under_asked) = (None, false),
         }
         self.map_paint(cx, p, &view, map);
+        self.publish_mcp();
         let ime_rect = match self.page.focus {
             Focus::Filter => l.filter,
             _ => l.field,
@@ -6755,6 +6801,9 @@ fn main() {
     // the one window that may restart elevated and write the administrator permissions (a timed
     // run keeps the seams that do nothing)
     if policy.profile {
+        if let Ok(exe) = std::env::current_exe() {
+            sprawl_advisor::llm::set_mcp_exe(exe);
+        }
         app.elevate = ElevateIo::SYSTEM;
         app.admin_io = settings_data::AdminIo::SYSTEM;
     }

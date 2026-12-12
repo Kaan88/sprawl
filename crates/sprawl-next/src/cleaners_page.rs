@@ -1128,6 +1128,10 @@ impl CleanersPage {
         self.memory_loaded
     }
 
+    pub(crate) fn mcp_revision(&self) -> u64 {
+        self.rev
+    }
+
     /// The memory as a worker read it for the Advisor, when it had not been read yet.
     pub fn take_memory(&mut self, m: Option<Result<Memory, String>>) {
         match m {
@@ -1425,6 +1429,9 @@ impl CleanersPage {
         if std::mem::take(&mut self.flow.remake_cleaners) && !self.picture {
             self.read_again();
             return true;
+        }
+        if p.redraw {
+            self.touch();
         }
         p.redraw
     }

@@ -374,9 +374,12 @@ impl Next {
             Ok(held) => held,
             Err(e) => return fail(self, &e),
         };
+        // Give the restarted window the pipe before it tries to claim the name.
+        if let Some(bridge) = &self.mcp { bridge.stop(); }
         if (m.restart)(&exe, &apply::restart_args(self.page.tree.as_deref())) {
             return Effect::Quit;
         }
+        if let Some(bridge) = &self.mcp { bridge.start(); }
         // the files are in: Update and restart stays idle in this copy (1.0.16 keeps `applying`)
         self.update_say(apply::REOPEN_BY_HAND);
         Effect::None

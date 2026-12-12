@@ -1469,6 +1469,24 @@ fn remembered_offers_the_claude_code_setup_command() {
 }
 
 #[test]
+fn the_bridge_gets_a_hidden_advisors_report_without_rebinding_ticks() {
+    let mut pg = page(vec![]);
+    pg.visible = false;
+    let t = tree();
+    let display = crate::mcp_bridge::Display {
+        tree: Some(&t), began: Some(SystemTime::now()), scanning: false, filtered: false, cleaners: false,
+    };
+    pg.cl.borrow_mut().cleanup.keep_ticks(HashSet::from(["existing".into()]), 42);
+    let mut bridge = crate::mcp_bridge::Bridge::new(|| {});
+    pg.publish_mcp(&mut bridge, &display);
+    assert!(pg.poll_analysis());
+    assert!(pg.map_advice().is_some_and(|(source, _)| Arc::ptr_eq(source, &t)));
+    assert_eq!(pg.cl.borrow().cleanup.ticked_for(), Some(42));
+    assert!(pg.ticks_owed);
+    pg.publish_mcp(&mut bridge, &display);
+}
+
+#[test]
 fn put_back_of_a_cleaners_run_pressed_on_the_advisor_waits_for_the_windows_scan() {
     let mut pg = page(vec![]);
     let (done, ids) = three_parts();

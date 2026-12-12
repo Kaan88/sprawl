@@ -2931,9 +2931,8 @@ mod tests {
     }
 
     /// Settings > Scanning's administrator rows, as 1.0.16 shows them: Always run as administrator
-    /// is a live switch; the Windows menu and clean-up commands only while elevated (the store
-    /// they are kept in takes no other writer); the three whose features return in 2.1 show their
-    /// value, greyed with that reason, elevated or not.
+    /// is a live switch. The Windows menu, clean-up commands and MCP disk-read permissions
+    /// can change while elevated. The remaining switches show their stored values.
     #[test]
     fn the_administrator_rows_are_live_only_where_this_build_acts_on_them() {
         let why = |r: &mut Rig, key: &str| r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap_or_else(|| panic!("{key} is shown"));

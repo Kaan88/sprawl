@@ -34,7 +34,7 @@ pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
 
 /// The administrator permissions whose features return in 2.1 (handing an application to the
-/// uninstaller, Claude Code and Codex, MCP tools reading the disk), under their switches.
+/// uninstaller, Claude Code and Codex), under their switches.
 pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
 
 /// Settings > Scanning's Add folder (the system's folder dialog): the program folders already

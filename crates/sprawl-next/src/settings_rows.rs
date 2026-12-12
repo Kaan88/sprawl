@@ -164,6 +164,7 @@ fn help_of(p: &Pref) -> String {
         // 2.0 has no alerts: the saved choice stays, and the row says when they return
         "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan" => sprawl_shell::later::ALERTS_KEPT.into(),
         "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
+        crate::mcp_bridge::DISK_PERMISSION => "Lets programs on your account ask Sprawl to read folders that only an administrator can read.".into(),
         _ => String::new(),
     }
 }
@@ -541,7 +542,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
-                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
+                    r.note("These permissions let other programs act with administrator rights or ask Sprawl to read folders with those rights. Leave them off unless you trust everything installed for your account.");
                     r.key = Some(key);
                     r.pref(p);
                 }
