@@ -20,8 +20,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Component, Path, Prefix};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
 use mdshared_ui::gfx::Rect;
@@ -176,6 +177,7 @@ pub struct MapView {
     advice_rev: u64,
     /// The scan panel's model, and what it showed last (its picture of the block map).
     pub hud: Hud,
+    scan_space: Option<mpsc::Receiver<Option<(u64, u64)>>>,
     pub hud_shown: Option<HudShown>,
     pub hud_pic: Option<Vec<u8>>,
     /// The History panel, while open, and its words.
@@ -290,6 +292,7 @@ impl MapView {
             advice_rev: 0,
             live: None,
             hud: Hud::default(),
+            scan_space: None,
             hud_shown: None,
             hud_pic: None,
             hist: None,
@@ -490,10 +493,37 @@ impl MapView {
         format!("{}{slash} ({})", t.nodes[n].name, listing::size(self.size_of(n)))
     }
 
+    /// Start this scan with any space we already know. The receiver belongs to this scan, so
+    /// replacing it also drops any answer still in flight for the previous scan.
+    pub fn scan_started(&mut self, drive: Option<&Path>, known: Option<(u64, u64)>, query: impl FnOnce(&Path) -> Option<(u64, u64)> + Send + 'static) {
+        self.live = None;
+        self.hud.reset(known.map_or(0, |(total, free)| total.saturating_sub(free)));
+        self.scan_space = drive.filter(|_| known.is_none()).and_then(|drive| {
+            let drive = drive.to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(query(&drive));
+            }).ok()?;
+            Some(rx)
+        });
+    }
+
     /// Keeps the map in step with the window: the tree on screen (`tree`, the filter's view
     /// when one is on), the scan reading (`job`), the views' picked row. A new tree starts the
     /// map at its root, its folders opening out of the live picture.
     pub fn sync(&mut self, tree: Option<&Arc<Tree>>, job: Option<&crate::header::Job>, selected: Option<usize>, free: Option<u64>) {
+        if job.is_none() {
+            self.scan_space = None;
+        } else if let Some(rx) = &self.scan_space {
+            match rx.try_recv() {
+                Ok(space) => {
+                    self.hud.expected_bytes = space.map_or(0, |(total, free)| total.saturating_sub(free));
+                    self.scan_space = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.scan_space = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         // a scan reading: the live picture of its top-level entries
         match (job, &mut self.live) {
             (Some(job), Some(live)) => {
@@ -504,16 +534,11 @@ impl MapView {
                     self.dirty = true;
                 }
             }
-            (Some(job), None) => {
-                // the map shows the scan growing; a drive's used space lets the panel estimate
+            (Some(_), None) => {
                 self.scene.clear();
                 self.live = Some(LiveMap::new());
                 self.hist_close();
                 self.dirty = true;
-                let s = job.subject.display().to_string();
-                let drive = s.len() <= 3 && s.as_bytes().get(1) == Some(&b':');
-                let expected = if drive { sprawl_shell::drives::disk_space(&job.subject).map(|(t, f)| t.saturating_sub(f)).unwrap_or(0) } else { 0 };
-                self.hud.reset(expected);
             }
             (None, _) => {}
         }
@@ -1538,6 +1563,15 @@ impl MapView {
     }
 }
 
+/// The canonical letter of a whole-drive scan. This is purely lexical, even for an offline drive.
+pub fn scan_drive(path: &Path) -> Option<String> {
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else { return None };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
+    matches!(parts.next(), None | Some(Component::RootDir)).then_some(())?;
+    parts.next().is_none().then(|| format!("{}:\\", char::from(letter.to_ascii_uppercase())))
+}
+
 /// The scan panel's width (1.0.16's Hud: 336 DIPs).
 pub const HUD_W: f32 = 336.0;
 /// The History panel's width (1.0.16's: 440 DIPs).
@@ -1563,7 +1597,75 @@ fn city_labels(labels: Vec<Label>, height: f32) -> Vec<Label> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::header::Job;
     use crate::listing::tests::tree_of;
+
+    fn drive_job() -> Job {
+        Job { subject: r"X:\".into(), progress: sprawl_core::Progress::new(), started: Instant::now() }
+    }
+
+    #[test]
+    fn sync_keeps_running_while_a_drive_space_query_waits_and_fails() {
+        let mut map = MapView::new(Default::default());
+        let job = drive_job();
+        let ui_thread = std::thread::current().id();
+        let (entered, started) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        map.scan_started(Some(&job.subject), None, move |path| {
+            assert_ne!(std::thread::current().id(), ui_thread);
+            assert_eq!(path, Path::new(r"X:\"));
+            entered.send(()).unwrap();
+            waiting.recv_timeout(timeout).unwrap();
+            None
+        });
+        started.recv_timeout(timeout).unwrap();
+        map.sync(None, Some(&job), None, None);
+        assert!(map.live.is_some());
+        assert_eq!(map.hud.expected_bytes, 0);
+        assert!(map.scan_space.is_some());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + timeout;
+        while map.scan_space.is_some() {
+            assert!(Instant::now() < deadline, "the failed space query was never retired");
+            map.sync(None, Some(&job), None, None);
+            std::thread::yield_now();
+        }
+        assert_eq!(map.hud.expected_bytes, 0);
+    }
+
+    #[test]
+    fn a_late_space_result_cannot_reach_the_next_scan_of_the_same_drive() {
+        let mut map = MapView::new(Default::default());
+        let old = drive_job();
+        let (old_result, old_rx) = mpsc::channel();
+        map.scan_space = Some(old_rx);
+        map.sync(None, Some(&old), None, None);
+        map.hud_step(Some(&old), 0.1);
+
+        let current = drive_job();
+        map.scan_started(Some(&current.subject), Some((100, 20)), |_| panic!("space is already known"));
+        assert!(old_result.send(Some((100, 50))).is_err());
+        map.sync(None, Some(&current), None, None);
+        assert_eq!(map.hud.expected_bytes, 80);
+        assert_eq!(map.hud.opacity(), 0.0);
+        assert!(map.scan_space.is_none());
+    }
+
+    #[test]
+    fn a_space_result_updates_the_live_hud_without_resetting_it() {
+        let mut map = MapView::new(Default::default());
+        let job = drive_job();
+        let (result, rx) = mpsc::channel();
+        map.scan_space = Some(rx);
+        map.sync(None, Some(&job), None, None);
+        map.hud_step(Some(&job), 0.1);
+        let opacity = map.hud.opacity();
+        result.send(Some((150, 30))).unwrap();
+        map.sync(None, Some(&job), None, None);
+        assert_eq!(map.hud.expected_bytes, 120);
+        assert_eq!(map.hud.opacity(), opacity);
+    }
 
     #[test]
     fn old_history_indexes_are_discarded_after_renumbering() {

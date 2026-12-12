@@ -346,6 +346,37 @@ impl AdvisorPage {
         self.goal_options = true;
         self.goal_compared = self.goal.text().to_string();
         self.entry = if matches!(self.entry, Entry::All | Entry::Group(_)) { self.entry } else { Entry::All };
+        self.destination_space.clear();
+        self.destination_read = None;
+        *self.plans.borrow_mut() = None;
+        if self.report.as_ref().is_some_and(|r| !r.games.is_empty()) {
+            let (tx, rx) = channel();
+            if std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(sprawl_advisor::hidden::fixed_drives());
+                crate::views_body::wake();
+            }).is_ok() {
+                self.destination_read = Some(rx);
+            }
+        }
+    }
+
+    pub(super) fn poll_destinations(&mut self) -> bool {
+        if self.armed.held().is_some() { return false; }
+        let Some(read) = &self.destination_read else { return false };
+        match read.try_recv() {
+            Ok(space) => {
+                self.destination_read = None;
+                self.destination_space = space;
+                *self.plans.borrow_mut() = None;
+                self.touch();
+                true
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.destination_read = None;
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+        }
     }
 
     /// The goal in the box is not the one the options were compared for.
@@ -370,7 +401,7 @@ impl AdvisorPage {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let (review, bin_on) = (|f: &Finding| cl.cleanup.review_size(f, cl.recycle_on).0, cl.recycle_on);
         let figure = |picked: &[usize]| cl.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), bin_on);
-        let plans = Rc::new(follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &cl.memory, home.as_deref(), &review, &figure, need, &|c| (self.destinations)(c)));
+        let plans = Rc::new(follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &cl.memory, home.as_deref(), &review, &figure, need, &|c| sprawl_advisor::goal::destinations(c, &self.destination_space)));
         *self.plans.borrow_mut() = Some(PlansMemo { key, plans: plans.clone() });
         Some((need, plans))
     }

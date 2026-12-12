@@ -502,8 +502,8 @@ pub struct AdvisorPage {
     pub goal_options: bool,
     pub goal_compared: String,
     plans: RefCell<Option<PlansMemo>>,
-    /// The drives a game could move to from a drive (a test's in a test).
-    pub destinations: fn(char) -> Vec<(char, u64, u64)>,
+    destination_space: Vec<(char, u64, u64)>,
+    destination_read: Option<Receiver<Vec<(char, u64, u64)>>>,
     /// The smallest file a duplicate search looks at, and the most bytes it reads (a test's in a test).
     pub dupes_limits: fn() -> (u64, u64),
     /// A picture's History folder (a picture reads no profile: `--history-root`).
@@ -650,7 +650,8 @@ impl AdvisorPage {
             goal_options: false,
             goal_compared: String::new(),
             plans: RefCell::new(None),
-            destinations: sprawl_shell::advisor_follow::fixed_destinations,
+            destination_space: Vec::new(),
+            destination_read: None,
             picture_history: None,
             open_after_draw: None,
             dupes_limits: || (sprawl_advisor::tuning::get(&sprawl_advisor::tuning::DUPES_MIN_MB) << 20, sprawl_advisor::tuning::get(&sprawl_advisor::tuning::DUPES_BUDGET_GB) << 30),
@@ -820,6 +821,8 @@ impl AdvisorPage {
         self.analysis_pending = false;
         self.growth_lens = None;
         self.goal_options = false;
+        self.destination_read = None;
+        self.destination_space.clear();
         self.growth_done = false;
         self.extras_done = false;
         self.forget_rows();
@@ -2084,6 +2087,7 @@ impl AdvisorPage {
         let mut b = Background { redraw: self.poll_analysis(), ..Background::default() };
         b.redraw |= self.poll_ai();
         b.redraw |= self.poll_extras();
+        b.redraw |= self.poll_destinations();
         b.redraw |= self.poll_dupes();
         let ended = self.uncompress_take();
         b.redraw |= ended.is_some();
@@ -2778,6 +2782,7 @@ impl AdvisorPage {
         self.cl.borrow_mut().flow.window_scan = f.scan_id;
         let mut changed = self.poll_analysis();
         changed |= self.poll_extras();
+        changed |= self.poll_destinations();
         changed |= self.poll_dupes();
         if std::mem::take(&mut self.cl.borrow_mut().flow.remake_advisor) && !self.picture {
             self.start_analysis();

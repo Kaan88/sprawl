@@ -4,6 +4,7 @@
 //! waits (`state.rs`, `shot_tick`), and its 3D frame drawn by the same renderer and read back,
 //! so the picture holds what the composition layer shows in the window.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,8 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
         let p2 = progress.clone();
         let f2 = folder.clone();
         reading = Some(std::thread::spawn(move || sprawl_core::scan_auto(&f2, &p2)));
+        let drive = crate::map::scan_drive(&folder);
+        page.map.scan_started(drive.as_deref().map(Path::new), None, sprawl_shell::drives::disk_space);
         page.header.job = Some(Job { subject: folder, progress, started: Instant::now() });
     }
     let slot = page.map_slot(view).ok_or("the tab shows no map (--tab 0 or 1, with --scan)")?;

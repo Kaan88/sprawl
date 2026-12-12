@@ -18,7 +18,8 @@
 //! and [`World`]; [`Live`] is the app's, and the tests give their own to test each gate.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -1162,6 +1163,7 @@ pub struct FlowState {
     pub sheet_scroll: f32,
     /// The drive's size and free space when the review opened, and its letter ("C:").
     pub free: Option<(u64, u64)>,
+    free_read: Option<SpaceRead>,
     pub drive: String,
     /// The root of the tree the review is of (its drive's free space is read after the run).
     pub root: Option<PathBuf>,
@@ -1173,6 +1175,7 @@ pub struct FlowState {
     pub lines: Vec<ItemLine>,
     /// The drive's free space after the run.
     pub free_after: Option<u64>,
+    free_after_read: Option<SpaceRead>,
     /// What each cleaned item's folder holds now, for the window to put into the scan.
     pub rescans: Vec<(PathBuf, Option<Tree>)>,
     /// Another file operation runs (an uncompress, the Advisor's Remembered): no clean-up
@@ -1218,6 +1221,27 @@ pub struct FlowState {
 /// what it wrote and left.
 pub type Restore = fn(&std::path::Path, Option<&str>, &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String>;
 
+type SpaceRead = Receiver<Option<(u64, u64)>>;
+
+fn read_space(root: &Path) -> Option<SpaceRead> {
+    let root = root.to_path_buf();
+    let (tx, rx) = channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(sprawl_advisor::hidden::free_space(&root));
+        crate::views_body::wake();
+    }).ok()?;
+    Some(rx)
+}
+
+fn take_space(read: &mut Option<SpaceRead>) -> Option<(u64, u64)> {
+    let got = match read.as_ref()?.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        got => got.ok().flatten(),
+    };
+    *read = None;
+    got
+}
+
 impl FlowState {
     /// The review opened for `origin`'s report of the tree rooted at `root`, its privacy parts
     /// read as `shown` ([`privacy_shown`]).
@@ -1229,8 +1253,19 @@ impl FlowState {
         self.said = None;
         self.sheet_scroll = 0.0;
         self.drive = drive_of(root);
-        self.free = sprawl_advisor::hidden::free_space(root);
+        self.free = None;
+        self.free_read = read_space(root);
         self.root = Some(root.to_path_buf());
+    }
+
+    pub fn poll_space(&mut self, review: bool, done: bool) -> bool {
+        if !review { self.free_read = None; }
+        if !done { self.free_after_read = None; }
+        let free = take_space(&mut self.free_read);
+        let after = take_space(&mut self.free_after_read).map(|(_, free)| free);
+        self.free = free.or(self.free);
+        self.free_after = after.or(self.free_after);
+        free.is_some() || after.is_some()
     }
 
     /// A left press on the open sheet, `clicks` its click count, `drawn` the sheet's generation
@@ -1283,6 +1318,8 @@ impl FlowState {
         self.ended_at = None;
         self.stop_pressed = false;
         self.lines.clear();
+        self.free_after = None;
+        self.free_after_read = None;
     }
 
     /// The run ended: its lines kept, its rescans for the window, the drive's free space read.
@@ -1290,7 +1327,8 @@ impl FlowState {
         self.ended_at = Some(SystemTime::now());
         self.lines = e.lines;
         self.rescans.extend(e.rescans);
-        self.free_after = root.and_then(sprawl_advisor::hidden::free_space).map(|(_, f)| f);
+        self.free_after = None;
+        self.free_after_read = root.and_then(read_space);
     }
 }
 
