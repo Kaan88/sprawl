@@ -256,6 +256,9 @@ pub trait Body {
         None
     }
 
+    /// The Advisor keeps the bridge up to date with the scan and its shared Cleaners state.
+    fn publish_mcp(&mut self, _bridge: &mut crate::mcp_bridge::Bridge, _display: &crate::mcp_bridge::Display<'_>) {}
+
     /// The paths of the clean-ups this body started since the last call, with when each began:
     /// the window does not pulse the map for the folder changes they make.
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
@@ -358,6 +361,8 @@ pub trait Body {
 
     /// The settings file was read: the columns the user left are taken from it.
     fn apply_settings(&mut self, _settings: &Settings) {}
+
+    fn community_status(&mut self) -> Option<String> { None }
 
     /// A picture's run only: the view set up as the flags ask (levels opened, rows picked, titles
     /// clicked, columns shown, a type picked, a menu open). An answer of [`Took::RowMenu`] is the

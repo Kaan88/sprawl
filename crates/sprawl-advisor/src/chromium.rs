@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn an_electron_app_is_recognised_and_only_its_caches_offered() {
         // a profile's AppData, built where a test may write
-        let base = crate::fixtures::dir("sprawl-chromium");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-chromium");
         let base = base.join("Users").join("sam").join("AppData");
         let app = base.join("Roaming").join("chatapp");
         write(&app.join("Local State"), 10);
@@ -282,6 +282,5 @@ mod tests {
         let t2 = sprawl_core::scan(&elsewhere, |_| {}).unwrap();
         assert!(find(&t2, &facts, &HashSet::new(), 1000).is_empty());
         let _ = std::fs::remove_dir_all(&elsewhere);
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sprawl-chromium-{}", std::process::id())));
     }
 }

@@ -378,8 +378,9 @@ mod tests {
 
     /// The window over a scan of a folder of its own under the temp folder, its scan the place
     /// Search searches, every `.bin` found.
-    fn window(tag: &str) -> (Next, PathBuf) {
-        let base = std::env::temp_dir().join(format!("sprawl-next-delhost-{tag}-{}", std::process::id()));
+    fn window(tag: &str) -> (Next, PathBuf, crate::TestCleanup) {
+        let mut base = std::env::temp_dir().join(format!("sprawl-next-delhost-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("d")).unwrap();
         let base = sprawl_core::canonical_root(&base);
@@ -398,7 +399,7 @@ mod tests {
         n.read_box();
         let hits = find::search(&n.page.places, ".bin", Default::default(), n.page.sort(), 1, &AtomicBool::new(false)).unwrap();
         assert!(n.page.set_hits(hits, 1));
-        (n, base)
+        (n, base, cleanup)
     }
 
     use std::path::PathBuf;
@@ -462,7 +463,7 @@ mod tests {
     /// once the Delete has ended.
     #[test]
     fn a_running_delete_holds_the_cleaners_file_operation_flag() {
-        let (mut n, base) = window("fileop");
+        let (mut n, base, _cleanup) = window("fileop");
         let hold = Arc::new(std::sync::Mutex::new(()));
         n.page.deleting = crate::deleting::Deleting::with(Arc::new(Held(hold.clone())), Arc::new(|| {}));
         let shared = cleaners_tab(&mut n);
@@ -489,7 +490,7 @@ mod tests {
     #[test]
     fn update_and_restart_waits_for_a_delete_and_its_check() {
         use crate::update_steps::Effect;
-        let (mut n, base) = window("update-waits");
+        let (mut n, base, _cleanup) = window("update-waits");
         let offer = sprawl_shell::update_logic::Avail { version: "99.0.0".into(), notes: String::new(), files: Vec::new(), setup: None };
         n.update_answer(crate::updates::Answer::Found(offer));
         let hold = Arc::new(std::sync::Mutex::new(()));
@@ -515,7 +516,7 @@ mod tests {
     /// A manual Delete refuses while an update is being applied (1.0.16's `delete_busy_refusal`).
     #[test]
     fn a_delete_waits_for_an_update_being_applied() {
-        let (mut n, base) = window("delete-waits");
+        let (mut n, base, _cleanup) = window("delete-waits");
         n.updater.applying = true;
         assert_eq!(n.delete_scene().busy.as_deref(), Some(md::BUSY));
         n.page.cursor = Some(0);
@@ -534,7 +535,7 @@ mod tests {
     /// folders are being read, or the run may write nothing; Search reading dates says so.
     #[test]
     fn the_scene_says_why_the_window_is_busy() {
-        let (mut n, base) = window("scene");
+        let (mut n, base, _cleanup) = window("scene");
         assert_eq!(n.delete_scene().busy, None);
         // a scan
         n.page.header.job = Some(crate::header::Job { subject: base.clone(), progress: sprawl_core::Progress::new(), started: Instant::now() });
@@ -567,7 +568,7 @@ mod tests {
     /// Bin; a row that is no longer the finding's is refused.
     #[test]
     fn the_advisors_delete_through_the_window_is_asked_at_once() {
-        let (mut n, base) = window("advisor");
+        let (mut n, base, _cleanup) = window("advisor");
         let tree = n.page.tree.clone().unwrap();
         let d = sprawl_advisor::find_path(&tree, &base.join("d")).unwrap();
         let a = sprawl_advisor::find_path(&tree, &base.join("a.bin")).unwrap();
@@ -599,7 +600,7 @@ mod tests {
     /// Delete is in hand; while one is, they do.
     #[test]
     fn idle_wakes_make_no_scene() {
-        let (mut n, base) = window("idle");
+        let (mut n, base, _cleanup) = window("idle");
         let reads = std::rc::Rc::new(std::cell::Cell::new(0));
         n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(KeepReads(reads.clone()));
         for _ in 0..3 {
@@ -620,7 +621,7 @@ mod tests {
     /// among them), and no route starts another Delete under it.
     #[test]
     fn with_a_sheet_up_no_shortcut_or_route_starts_a_delete() {
-        let (mut n, base) = window("sheetkeys");
+        let (mut n, base, _cleanup) = window("sheetkeys");
         n.page.focus = crate::Focus::Rows;
         let keys = crate::menus::bound_keys();
         let press = |(name, mods): &(KeyName, mdshared_ui::keys::Mods)| Event::Key(mdshared_ui::host::KeyPress { name: Some(name.clone()), mods: *mods, text: None, repeat: false });
@@ -648,7 +649,7 @@ mod tests {
     /// Search's results of the scan on screen: the keyboard's row is checked, then asked about.
     #[test]
     fn a_search_result_of_the_scan_goes_through_the_check() {
-        let (mut n, base) = window("rows");
+        let (mut n, base, _cleanup) = window("rows");
         assert!(n.page.live());
         n.page.cursor = Some(0);
         n.delete_command(true);
@@ -661,7 +662,7 @@ mod tests {
     /// so; with nothing picked it says to pick first.
     #[test]
     fn stale_or_missing_search_picks_delete_nothing() {
-        let (mut n, base) = window("stale");
+        let (mut n, base, _cleanup) = window("stale");
         n.page.cursor = None;
         n.delete_command(false);
         assert_eq!(n.page.said.as_deref(), Some(md::pick_words(false).0));
@@ -700,20 +701,19 @@ mod tests {
     /// A superseded on-screen scan index must never be treated as an other-place source.
     #[test]
     fn a_superseded_scan_is_not_an_other_place() {
-        let (mut n, base) = window("other");
+        let (mut n, _, _cleanup) = window("other");
         // the scan on screen replaced: its results are of another scan now
         n.page.tree = Some(Arc::new((**n.page.tree.as_ref().unwrap()).clone()));
         n.page.cursor = Some(0);
         n.delete_command(true);
         assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { text, .. }) if text == md::pick_words(false).1));
         assert!(!n.page.deleting.checking());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A map tile's menu acts only while its scan is the one on screen.
     #[test]
     fn a_tile_of_another_scan_is_not_deleted() {
-        let (mut n, base) = window("tile");
+        let (mut n, base, _cleanup) = window("tile");
         let other = Arc::new((**n.page.tree.as_ref().unwrap()).clone());
         n.delete_tile(&MapTile { tree: other, node: 1 }, true);
         assert!(n.page.said.as_deref().is_some_and(|s| s.contains("scan changed")) && !n.page.deleting.checking());
@@ -727,7 +727,7 @@ mod tests {
     /// The Delete key is the window's on the rows, and the box's own while it has the keyboard.
     #[test]
     fn the_delete_key_is_a_boxs_while_it_has_the_keyboard() {
-        let (mut n, base) = window("key");
+        let (mut n, base, _cleanup) = window("key");
         let key = |shift: bool| Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Delete), mods: mdshared_ui::keys::Mods { shift, ..Default::default() }, text: None, repeat: false });
         n.page.focus = crate::Focus::Field;
         assert_eq!(n.shortcut(&key(false)), None, "the search box's own Delete");
@@ -741,7 +741,7 @@ mod tests {
     /// drawn, or on another place, answers nothing; the Delete is taken off with No.
     #[test]
     fn the_sheet_takes_the_events_and_only_its_buttons_answer() {
-        let (mut n, base) = window("sheet");
+        let (mut n, base, _cleanup) = window("sheet");
         n.page.deleting.notice("Not deleted", "why");
         let dc = std::time::Duration::from_millis(500);
         let now = Instant::now();
@@ -765,7 +765,7 @@ mod tests {
     /// keyboard elsewhere, as several, top-most.
     #[test]
     fn the_views_give_what_1_0_16_deletes() {
-        let (n, base) = window("views");
+        let (n, base, _cleanup) = window("views");
         let tree = n.page.tree.clone().unwrap();
         let at = |p: &str| sprawl_advisor::find_path(&tree, &base.join(p)).unwrap();
         let (a, d, c) = (at("a.bin"), at("d"), at("d\\c.bin"));

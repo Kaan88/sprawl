@@ -15,6 +15,7 @@ extern "system" {
     fn Process32NextW(snapshot: isize, entry: *mut Entry) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn GetCurrentProcess() -> isize;
+    fn GetProcessTimes(process: isize, created: *mut FileTime, exited: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     fn TerminateProcess(process: isize, code: u32) -> i32;
     fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
     fn CloseHandle(handle: isize) -> i32;
@@ -22,6 +23,25 @@ extern "system" {
 
 struct Handle(isize);
 impl Drop for Handle { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
+
+#[repr(C)]
+#[derive(Default)]
+struct FileTime { low: u32, high: u32 }
+
+/// An instance's lifetime identity, so a reused PID never inherits approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdatePeer {
+    pub pid: u32,
+    pub created: u64,
+}
+
+fn creation_time(process: &Handle) -> Result<u64, String> {
+    let (mut created, mut exited, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    if unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err("Windows could not verify a Sprawl process; close other instances and try Update again.".into());
+    }
+    Ok((u64::from(created.high) << 32) | u64::from(created.low))
+}
 
 fn current_image() -> Result<Vec<u16>, String> {
     let current = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(GetCurrentProcess() as _) };
@@ -56,9 +76,13 @@ fn wait_unstoppable(pid: u32, expected: &[u16], account: &str, deadline: std::ti
 }
 
 fn stop_candidates(expected: &[u16], account: &str, current: u32, candidates: &[u32]) -> Result<usize, String> {
+    stop_selected(expected, account, current, candidates.iter().map(|&pid| (pid, None)))
+}
+
+fn stop_selected(expected: &[u16], account: &str, current: u32, candidates: impl IntoIterator<Item = (u32, Option<u64>)>) -> Result<usize, String> {
     let mut stopped = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    for &pid in candidates {
+    for (pid, created) in candidates {
         if pid == current { continue; }
         // Query, terminate and wait rights requested together so verification and termination
         // cannot cross PID reuse. Never terminate a process verified through another handle.
@@ -72,6 +96,9 @@ fn stop_candidates(expected: &[u16], account: &str, current: u32, candidates: &[
         let process = Handle(process);
         if !matches(&process, expected, account) { continue; }
         if unsafe { WaitForSingleObject(process.0, 0) } == 0 { continue; }
+        if let Some(created) = created {
+            if creation_time(&process)? != created { continue; }
+        }
         if unsafe { TerminateProcess(process.0, 0) } == 0 && unsafe { WaitForSingleObject(process.0, 0) } != 0 {
             return Err("Another Sprawl process could not be stopped. Close it and try Update again.".into());
         }
@@ -119,6 +146,33 @@ pub fn stop_other_instances() -> Result<usize, String> {
     stop_candidates(&image, &account, std::process::id(), &candidates)
 }
 
+/// Take the identities covered by the update's confirmation. A failed enumeration aborts the update.
+pub fn review_update_peers() -> Result<Vec<UpdatePeer>, String> {
+    let (image, account, candidates) = list()?;
+    let current = std::process::id();
+    let mut peers = Vec::new();
+    for pid in candidates.into_iter().filter(|&pid| pid != current) {
+        let query = unsafe { OpenProcess(0x1000 | 0x0010_0000, 0, pid) };
+        if query == 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(87) { continue; }
+            return Err("Windows could not verify the other Sprawl processes. Close them and try Update again.".into());
+        }
+        let process = Handle(query);
+        if matches(&process, &image, &account) && unsafe { WaitForSingleObject(process.0, 0) } != 0 {
+            peers.push(UpdatePeer { pid, created: creation_time(&process)? });
+        }
+    }
+    Ok(peers)
+}
+
+/// Stop only the verified lifetimes in the approved snapshot, without listing new processes.
+pub fn stop_reviewed_update_peers(peers: &[UpdatePeer]) -> Result<usize, String> {
+    crate::setup::per_user_only()?;
+    let image = current_image()?;
+    let account = sprawl_core::identity::account_sid().map_err(|e| e.to_string())?;
+    stop_selected(&image, &account, std::process::id(), peers.iter().map(|peer| (peer.pid, Some(peer.created))))
+}
+
 /// This exe's image, the account, and the processes with its file name.
 fn list() -> Result<(Vec<u16>, String, Vec<u32>), String> {
     crate::setup::per_user_only()?;
@@ -161,7 +215,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let account = sprawl_core::identity::account_sid().unwrap();
         let image = current_image().unwrap();
-        let ready = std::env::temp_dir().join(format!("sprawl-update-peer-{}.ready", std::process::id()));
+        let mut ready = std::env::temp_dir().join(format!("sprawl-update-peer-{}.ready", std::process::id()));
+        let _cleanup = crate::tests::TestCleanup::isolate(&mut ready);
         let _ = std::fs::remove_file(&ready);
         let mut child = std::process::Command::new(&exe).args(["--exact", "processes::tests::disposable_update_peer", "--nocapture"])
             .env("SPRAWL_DISPOSABLE_UPDATE_PEER", &ready).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
@@ -176,7 +231,12 @@ mod tests {
             assert_eq!(stop_candidates(&other_case, &account, std::process::id(), &candidates).unwrap(), 0, "case-distinct native paths are not the same installation");
             assert_eq!(stop_candidates(&image, "S-1-5-999999", std::process::id(), &candidates).unwrap(), 0);
             assert!(child.try_wait().unwrap().is_none());
-            assert_eq!(stop_candidates(&image, &account, std::process::id(), &candidates).unwrap(), 1);
+            let process = Handle(unsafe { OpenProcess(0x1000, 0, child.id()) });
+            assert_ne!(process.0, 0);
+            let created = creation_time(&process).unwrap();
+            assert_eq!(stop_selected(&image, &account, std::process::id(), [(child.id(), Some(created ^ 1))]).unwrap(), 0);
+            assert!(child.try_wait().unwrap().is_none());
+            assert_eq!(stop_selected(&image, &account, std::process::id(), [(child.id(), Some(created))]).unwrap(), 1);
             assert!(child.try_wait().unwrap().is_some());
         };
         // Only the explicitly spawned fixture process can be terminated in this test.
@@ -196,7 +256,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let account = sprawl_core::identity::account_sid().unwrap();
         let image = current_image().unwrap();
-        let ready = std::env::temp_dir().join(format!("sprawl-wait-peer-{}.ready", std::process::id()));
+        let mut ready = std::env::temp_dir().join(format!("sprawl-wait-peer-{}.ready", std::process::id()));
+        let _cleanup = crate::tests::TestCleanup::isolate(&mut ready);
         let _ = std::fs::remove_file(&ready);
         let mut child = std::process::Command::new(&exe).args(["--exact", "processes::tests::disposable_update_peer", "--nocapture"])
             .env("SPRAWL_DISPOSABLE_UPDATE_PEER", &ready).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();

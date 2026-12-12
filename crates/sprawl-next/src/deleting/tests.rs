@@ -6,11 +6,12 @@ use std::path::Path;
 
 /// A fresh folder for a test, by its long path (a scan says every folder the long way; a CI
 /// runner's temp folder is an 8.3 short name).
-fn temp(tag: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("sprawl-next-del-{tag}-{}", std::process::id()));
+fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
+    let mut base = std::env::temp_dir().join(format!("sprawl-next-del-{tag}-{}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut base);
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    sprawl_core::canonical_root(&base)
+    (sprawl_core::canonical_root(&base), cleanup)
 }
 
 /// The test's effects: no folders skipped, its own Keep list, its own bin (or none). `hold`:
@@ -124,7 +125,7 @@ fn text_of(d: &Deleting) -> String {
 /// the worker, and the end with the path read back as gone. Nothing goes before the press.
 #[test]
 fn a_hand_picked_delete_checks_asks_and_deletes_only_on_the_press() {
-    let base = temp("route");
+    let (base, _cleanup) = temp("route");
     let scene = scanned(&base, &["a\\one.bin", "b\\two.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("a")), true, Picked::ByHand);
@@ -226,7 +227,7 @@ fn keys_typed_as_the_sheet_comes_up_never_confirm() {
 /// No says no: nothing runs. A notice's OK only takes it away.
 #[test]
 fn no_deletes_nothing() {
-    let base = temp("no");
+    let (base, _cleanup) = temp("no");
     let scene = scanned(&base, &["a.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
@@ -240,7 +241,7 @@ fn no_deletes_nothing() {
 /// nothing is deleted, and the question's path is named.
 #[test]
 fn a_yes_on_a_scan_no_longer_on_screen_deletes_nothing() {
-    let base = temp("stale");
+    let (base, _cleanup) = temp("stale");
     let scene = scanned(&base, &["a.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
@@ -256,7 +257,7 @@ fn a_yes_on_a_scan_no_longer_on_screen_deletes_nothing() {
 /// The scan replaced while the check ran: no question, nothing deleted.
 #[test]
 fn a_scan_changed_during_the_check_asks_nothing() {
-    let base = temp("checkstale");
+    let (base, _cleanup) = temp("checkstale");
     let scene = scanned(&base, &["a.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
@@ -270,7 +271,7 @@ fn a_scan_changed_during_the_check_asks_nothing() {
 /// at the yes, as at the start.
 #[test]
 fn each_item_is_refused_again_at_the_yes() {
-    let base = temp("again");
+    let (base, _cleanup) = temp("again");
     let scene = scanned(&base, &["a.bin", "b.bin"]);
     let mut d = deleting(Fake::default());
     d.many(&scene, vec![node(&scene, &base.join("a.bin")), node(&scene, &base.join("b.bin"))], true, Picked::ByHand);
@@ -288,7 +289,7 @@ fn each_item_is_refused_again_at_the_yes() {
 /// the yes stands and the Delete runs, taking what the question showed.
 #[test]
 fn a_late_yes_checks_again_first() {
-    let base = temp("late");
+    let (base, _cleanup) = temp("late");
     let scene = scanned(&base, &["a.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
@@ -306,7 +307,7 @@ fn a_late_yes_checks_again_first() {
 /// A late yes whose re-check finds more asks again, naming it; nothing goes meanwhile.
 #[test]
 fn a_late_yes_that_finds_more_asks_again() {
-    let base = temp("latemore");
+    let (base, _cleanup) = temp("latemore");
     let scene = scanned(&base, &["d\\a.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("d")), true, Picked::ByHand);
@@ -325,7 +326,7 @@ fn a_late_yes_that_finds_more_asks_again() {
 /// One Delete at a time, and none while the window is busy: each says why, and nothing is asked.
 #[test]
 fn a_busy_window_or_a_delete_in_hand_refuses() {
-    let base = temp("busy");
+    let (base, _cleanup) = temp("busy");
     let scene = scanned(&base, &["a.bin", "b.bin"]);
     let (a, b) = (node(&scene, &base.join("a.bin")), node(&scene, &base.join("b.bin")));
     let hold = Arc::new(std::sync::Mutex::new(()));
@@ -356,7 +357,7 @@ fn a_busy_window_or_a_delete_in_hand_refuses() {
 /// (under the bar), and while the Delete runs, that Stop ends it after the item in hand.
 #[test]
 fn the_cards_words_say_what_stop_does_now() {
-    let base = temp("cardwords");
+    let (base, _cleanup) = temp("cardwords");
     let scene = scanned(&base, &["a.bin"]);
     let hold = Arc::new(std::sync::Mutex::new(()));
     let mut d = deleting(Fake { hold: Some(hold.clone()), ..Fake::default() });
@@ -376,7 +377,7 @@ fn the_cards_words_say_what_stop_does_now() {
 /// Esc, Stop or another tab cancels the check: nothing is asked or deleted.
 #[test]
 fn a_cancelled_check_asks_nothing() {
-    let base = temp("cancel");
+    let (base, _cleanup) = temp("cancel");
     let scene = scanned(&base, &["a.bin"]);
     let mut d = deleting(Fake::default());
     d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
@@ -391,7 +392,7 @@ fn a_cancelled_check_asks_nothing() {
 /// test's own); a row that is no longer the finding's path is refused with 1.0.16's words.
 #[test]
 fn the_advisors_delete_is_strict_to_the_bin_and_refuses_a_stale_row() {
-    let base = temp("advisor");
+    let (base, _cleanup) = temp("advisor");
     let bin = base.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let scene = scanned(&base, &["cache\\x.bin", "other.bin"]);
@@ -417,7 +418,7 @@ fn the_advisors_delete_is_strict_to_the_bin_and_refuses_a_stale_row() {
 /// question) leaves nothing waiting: the next Delete ends without closing the window.
 #[test]
 fn close_asks_stops_the_delete_and_closes_when_it_has() {
-    let base = temp("close");
+    let (base, _cleanup) = temp("close");
     let scene = scanned(&base, &["a.bin", "b.bin"]);
     let mut d = deleting(Fake::default());
     let mut never = |_: &str, _: &str, _: &str| -> bool { panic!("nothing runs: nothing to ask") };
@@ -461,7 +462,7 @@ fn a_check_that_could_not_look_deletes_nothing() {
             Err("your Keep list couldn't be read (test)".into())
         }
     }
-    let base = temp("blind");
+    let (base, _cleanup) = temp("blind");
     let scene = scanned(&base, &["a.bin"]);
     let mut d = Deleting::with(Arc::new(Blind), Arc::new(|| {}));
     d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
@@ -475,7 +476,7 @@ fn a_check_that_could_not_look_deletes_nothing() {
 /// what was left alone.
 #[test]
 fn a_keep_made_after_the_question_keeps_and_is_said() {
-    let base = temp("keep");
+    let (base, _cleanup) = temp("keep");
     let scene = scanned(&base, &["d\\kept.bin", "d\\other.bin"]);
     let fx = Arc::new(Fake::default());
     let mut d = Deleting::with(fx.clone(), Arc::new(|| {}));

@@ -95,6 +95,8 @@ pub enum Outcome {
     Open(Act),
     /// Copy theme: put this line on the clipboard (the window does, then [`SettingsPage::say`]s).
     CopyTheme(String),
+    /// Put the Claude Code setup command on the clipboard.
+    CopyMcpSetup,
     /// Paste theme: the window reads the clipboard and gives its text to
     /// [`SettingsPage::paste_theme`] (None: it had none).
     PasteTheme,
@@ -230,6 +232,7 @@ pub struct SettingsPage {
     focus: Focus,
     /// The line in the bar: what a button not wired yet is waiting for, what was saved, or why not.
     note: Option<(String, bool)>,
+    alert_status: Option<String>,
     /// Windows' icon font can be drawn (the host asks its `Gfx`).
     pub icon_face: bool,
     pub high_contrast: bool,
@@ -299,6 +302,12 @@ fn is_save_key(key: &KeyName, mods: Mods) -> bool {
 }
 
 impl SettingsPage {
+    pub(crate) fn refresh_explorer_menu(&mut self, state: crate::settings_data::MenuRead) {
+        if self.draft.env.explorer_busy || self.draft.env.explorer_unavailable {
+            self.draft.take_explorer_snapshot(state, true);
+            self.remake();
+        }
+    }
     /// The page for `settings`, opened on `sec` (an index of `Sec::ALL`). `env` is what the page
     /// shows that the settings file does not hold, `store` where Save writes. `settings` are
     /// what Save writes over: a [`settings_data::snapshot`] of the store.
@@ -319,6 +328,7 @@ impl SettingsPage {
             pick: 0,
             focus: Focus::Page,
             note: None,
+            alert_status: None,
             icon_face: false,
             high_contrast: false,
             system_dark: true,
@@ -451,7 +461,6 @@ impl SettingsPage {
         self.group = 0;
         self.first_page();
         self.close_find();
-        self.refresh_alert_status();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
@@ -486,7 +495,7 @@ impl SettingsPage {
         }
     }
 
-    fn section_of(&self) -> Sec {
+    pub(crate) fn section_of(&self) -> Sec {
         Sec::ALL[self.sec]
     }
 
@@ -517,6 +526,11 @@ impl SettingsPage {
         let make = |d: &Draft, page: usize| {
             let mut b = settings_rows::build(d, Sec::ALL[sec], only, page);
             b.refresh(d, true);
+            if Sec::ALL[sec] == Sec::History {
+                if let Some(status) = self.alert_status.as_deref() {
+                    b.set_alert_status(status);
+                }
+            }
             b.synced = edits;
             b
         };
@@ -554,19 +568,45 @@ impl SettingsPage {
     }
 
     /// Another window may have saved alert switches since these forms were built.
-    pub(crate) fn refresh_alert_status(&mut self) {
-        if self.section_of() != Sec::History || self.built[self.sec].is_none() {
-            return;
-        }
-        let Some(status) = self.draft.env.alert_task.status() else { return };
-        if let Some(form) = self.built[self.sec].as_mut() {
+    pub(crate) fn take_alert_status(&mut self, status: &str) {
+        self.alert_status = Some(status.into());
+        let history = crate::settings_host::section_index(Sec::History);
+        if let Some(form) = self.built[history].as_mut() {
             form.set_alert_status(status);
         }
         for ((sec, _), form) in &mut self.one {
-            if *sec == self.sec {
+            if *sec == history {
                 form.set_alert_status(status);
             }
         }
+    }
+
+    pub(crate) fn saved_alert_settings(&mut self) {
+        self.alert_status = None;
+        self.remake();
+    }
+
+    pub(crate) fn refresh_community_status(&mut self, status: String) {
+        if self.draft.env.community_status != status {
+            for form in self.built.iter_mut().flatten().chain(self.one.values_mut()) {
+                form.set_community_status(&status);
+            }
+            self.draft.env.community_status = status;
+        }
+    }
+
+    pub(crate) fn take_community_fallback(&mut self, choice: Option<bool>) {
+        self.draft.take_community_fallback(choice);
+        let ai = crate::settings_host::section_index(Sec::Ai);
+        self.built[ai] = None;
+        self.one.retain(|(sec, _), _| *sec != ai);
+    }
+
+    pub(crate) fn take_keep_list(&mut self, kept: Vec<String>) {
+        self.draft.env.kept = Some(kept);
+        let cleaning = crate::settings_host::section_index(Sec::Cleaning);
+        self.built[cleaning] = None;
+        self.one.retain(|(sec, _), _| *sec != cleaning);
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -1844,6 +1884,7 @@ impl SettingsPage {
                 Outcome::ClearRecent
             }
             Slot::Act(Act::RestoreDefaults) => self.restore_defaults(),
+            Slot::Act(Act::CopyMcpSetup) => Outcome::CopyMcpSetup,
             Slot::Backup(i) => Outcome::AskPutBack(*i),
             Slot::Act(Act::HistoryClear) => {
                 self.note = None;
@@ -1927,7 +1968,14 @@ impl SettingsPage {
         if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;
             if latest && self.note().is_some_and(|(why, bad)| bad && why.starts_with(crate::SAVE_WAIT_TIMEOUT)) {
-                if let Some(warning) = alert_warning {
+                if !self.draft.unapplied.is_empty() {
+                    let mut message = format!("Not all settings could be applied. {}.", self.draft.unapplied.join(". "));
+                    if let Some(warning) = alert_warning {
+                        message.push(' ');
+                        message.push_str(warning);
+                    }
+                    self.say(&message, true);
+                } else if let Some(warning) = alert_warning {
                     self.say(&format!("Settings saved. {warning}"), true);
                 } else {
                     self.say("Settings saved.", false);
@@ -2056,6 +2104,24 @@ mod tests {
     use mdshared_ui::gfx::Gfx;
     use sprawl_shell::settings::Settings;
 
+    #[test]
+    fn live_alert_status_survives_opening_and_rebuilding_history_forms() {
+        let history = crate::settings_host::section_index(Sec::History);
+        let env = Env { alert_task: crate::alert_task::Task::fixture(|_| true), ..Env::demo() };
+        let mut page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+        page.take_alert_status("Windows couldn't schedule the alert task.");
+        page.open(history);
+        page.ensure(history, None);
+        assert_eq!(page.built[history].as_ref().unwrap().group_description("Low space"), Some("Windows couldn't schedule the alert task."));
+        page.open(0);
+        page.take_alert_status("The alert task is scheduled.");
+        page.remake();
+        page.open(history);
+        let group = crate::settings_data::place("alertLow").unwrap().1;
+        page.ensure(history, Some(group));
+        assert_eq!(page.one[&(history, group)].group_description("Low space"), Some("The alert task is scheduled."));
+    }
+
     /// The page, over a settings file of its own, drawn once into a bitmap of `size` at `scale`.
     struct Rig {
         page: SettingsPage,
@@ -2063,18 +2129,19 @@ mod tests {
         size: (f32, f32),
         scale: f32,
         root: Option<std::path::PathBuf>,
+        _cleanup: crate::TestCleanup,
     }
 
     impl Rig {
         fn new(size: (f32, f32), scale: f32, dark: bool) -> Rig {
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (root, file) = scratch(&format!("page-{n}-{}-{}-{}", size.0, scale, dark));
+            let (root, file, cleanup) = scratch(&format!("page-{n}-{}-{}-{}", size.0, scale, dark));
             std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
             let mut page = SettingsPage::new(Settings::load_from(&file), Env::demo(), Store::File(file), 0);
             page.system_dark = dark;
             let gfx = Gfx::new();
-            Rig { page, gfx, size, scale, root: Some(root) }
+            Rig { page, gfx, size, scale, root: Some(root), _cleanup: cleanup }
         }
 
         /// The window under its title row, as the window draws the page.
@@ -2956,9 +3023,8 @@ mod tests {
     }
 
     /// Settings > Scanning's administrator rows, as 1.0.16 shows them: Always run as administrator
-    /// is a live switch; the Windows menu and clean-up commands only while elevated (the store
-    /// they are kept in takes no other writer); the three whose features return in 2.1 show their
-    /// value, greyed with that reason, elevated or not.
+    /// is a live switch. The Windows menu, clean-up commands and MCP disk-read permissions
+    /// can change while elevated. The remaining switches show their stored values.
     #[test]
     fn the_administrator_rows_are_live_only_where_this_build_acts_on_them() {
         let why = |r: &mut Rig, key: &str| r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap_or_else(|| panic!("{key} is shown"));
@@ -3312,14 +3378,14 @@ mod tests {
         assert!(matches!(row, mdshared_ui::settings::Row::Number { step: 1, .. }), "{row:?}");
     }
 
-    /// The settings this page shows and does not change are disabled with their reason: MCP's
-    /// Copy (MCP returns in 2.1), the AI's web lookup hidden with no provider.
+    /// The AI's web lookup is hidden with no provider. Copy setup command works either way.
     #[test]
     fn what_the_preview_cannot_do_is_shown_so() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::Ai);
-        let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert_eq!(mcp.as_deref(), Some(sprawl_shell::later::MCP));
+        let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| (b.slot(id).cloned(), b.form.disabled_reason(id).is_none()))).unwrap();
+        assert_eq!(mcp, (Some(Slot::Act(Act::CopyMcpSetup)), true));
+        assert_eq!(r.page.pressed(mcp.0.as_ref(), None), Outcome::CopyMcpSetup);
         assert!(r.page.row_rect("aiWebLookup").is_some(), "a provider is chosen in the demo");
         let mut env = Env::demo();
         env.ai.provider = sprawl_advisor::config::Provider::Off;
@@ -3369,21 +3435,21 @@ mod tests {
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 
-    /// The AI and the community are 2.1's: every control for them is fixed with the shared note
-    /// (the provider rows, the web lookup, the request log, what the AI said about folders, the
-    /// community switch and its interval), and no row anywhere tells the user to change a
-    /// setting "in Sprawl", which was the WinUI front end's.
+    /// Community download preferences are live beside the deferred AI controls.
     #[test]
-    fn ai_and_community_controls_say_they_return_in_2_1_and_no_row_sends_you_to_sprawl() {
+    fn community_download_controls_are_live_and_ai_controls_say_they_return_in_2_1() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
-        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        let mut env = Env::demo();
+        env.community_status = "winapp2.ini · 1 cleaner".into();
+        r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("aiWebLookup").map(|id| b.form.disabled_reason(id).map(str::to_string)));
         assert_eq!(why, Some(Some(sprawl_shell::later::AI.to_string())), "aiWebLookup");
         for key in ["communityFetch", "tuneCommunityDays"] {
             let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
-            assert_eq!(why, Some(Some(sprawl_shell::later::COMMUNITY.to_string())), "{key}");
+            assert_eq!(why, Some(None), "{key}");
         }
+        assert_eq!(r.page.find_shown(|b| b.group_description("Offline and downloads").map(str::to_string)), Some("winapp2.ini · 1 cleaner".into()));
         // the actions: the provider's rows, the log's Open and Clear, and Forget
         let acts = r.page.find_shown(|b| {
             let mut got = Vec::new();
@@ -3417,6 +3483,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn download_status_refresh_preserves_a_keep_path_in_progress() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        let typed = Value::Text(r"C:\Work\Unfinished".into());
+        let id = r.page.find_shown(|b| {
+            let id = b.slots.iter().position(|slot| *slot == Slot::KeepAdd)? as u32 + 1;
+            b.form.set_value(id, typed.clone());
+            Some(id)
+        }).unwrap();
+        r.page.refresh_community_status("Download finished.".into());
+        assert_eq!(r.page.find_shown(|b| b.form.value(id)), Some(typed));
+        open(&mut r, Sec::Ai);
+        r.page.refresh_community_status("Fetching again.".into());
+        assert_eq!(r.page.find_shown(|b| b.group_description("Offline and downloads").map(str::to_string)), Some("Fetching again.".into()));
+    }
+
     /// No internal name ever reaches the user: walking every section (with the lists read and
     /// not read), every button that is not wired is fixed with a plain reason, no reason holds
     /// an internal name, and pressing an unwired row changes nothing and says the one wording.
@@ -3448,10 +3532,10 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 12, "{seen} unwired buttons walked");
+        assert!(seen >= 11, "{seen} unwired buttons walked");
         // a press on one that still got through says its row's reason and changes nothing
         let draft = r.page.draft.get("programFolders").to_string();
-        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP), ("WizModel", sprawl_shell::later::AI)] {
+        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("WizModel", sprawl_shell::later::AI)] {
             let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
             assert!(r.page.note().is_some_and(|(t, _)| t == said), "{what}");
         }
@@ -3543,9 +3627,7 @@ mod tests {
         assert_eq!(r.page.edits, 0);
     }
 
-    /// What the window does not read (the backups, Community cleaners) is said to be not read,
-    /// and a Keep list that couldn't be read says so, never "Nothing yet" or Off as if it were
-    /// known; the alerts and Search's saved scans say when they take effect.
+    /// What the window does not read (the backups and Keep list) says so.
     #[test]
     fn what_the_window_does_not_read_says_not_available_here() {
         let notes = |page: &mut SettingsPage| page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| match r {
@@ -3559,9 +3641,6 @@ mod tests {
         assert!(shown.iter().any(|l| l == "Couldn't read the Keep list."), "a Keep list not read says so: {shown:?}");
         assert!(shown.iter().any(|l| l == settings_rows::BACKUPS_NOT_READ), "the backups say none were read: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
-        open(&mut r, Sec::Ai);
-        let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert_eq!(why.as_deref(), Some(sprawl_shell::later::COMMUNITY));
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);

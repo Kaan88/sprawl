@@ -1365,11 +1365,12 @@ mod tests {
 
     /// A fresh folder for a test under the temp folder, by its long path (a scan says every
     /// folder the long way).
-    fn temp(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("sprawl-md-{tag}-{}", std::process::id()));
+    fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
+        let mut base = std::env::temp_dir().join(format!("sprawl-md-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        sprawl_core::canonical_root(&base)
+        (sprawl_core::canonical_root(&base), cleanup)
     }
 
     /// The test's [`Effects`]: its own skipped folders, Keep list on disk, and Recycle Bin (a
@@ -1423,7 +1424,7 @@ mod tests {
     /// A Delete for good takes what was picked, and only that, and reads it back as gone.
     #[test]
     fn the_worker_deletes_what_was_picked_and_reads_it_back() {
-        let base = temp("plain");
+        let (base, _cleanup) = temp("plain");
         let (_t, basis) = scanned(&base, &["a\\one.bin", "b\\two.bin"]);
         let f = go(&[base.join("a")], true, basis, &Fake::default(), false);
         assert!(!base.join("a").exists() && base.join("b").join("two.bin").exists(), "{:?}", f.notes);
@@ -1435,7 +1436,7 @@ mod tests {
     /// Stop pressed: every item not yet started is left, and said so.
     #[test]
     fn a_stopped_delete_takes_nothing_more() {
-        let base = temp("stop");
+        let (base, _cleanup) = temp("stop");
         let (_t, basis) = scanned(&base, &["a.bin", "b.bin"]);
         let f = go(&[base.join("a.bin"), base.join("b.bin")], true, basis, &Fake::default(), true);
         assert!(base.join("a.bin").exists() && base.join("b.bin").exists());
@@ -1446,7 +1447,7 @@ mod tests {
     /// A folder skipped in Settings by the time an item's turn comes: left, whatever the yes said.
     #[test]
     fn a_folder_skipped_since_the_yes_is_left() {
-        let base = temp("skip");
+        let (base, _cleanup) = temp("skip");
         let (_t, basis) = scanned(&base, &["a\\x.bin"]);
         let fx = Fake { skipped: std::sync::Mutex::new(vec![base.join("a")]), ..Default::default() };
         let f = go(&[base.join("a")], true, basis, &fx, false);
@@ -1463,7 +1464,7 @@ mod tests {
     /// read deletes nothing more (an empty list would mean "nothing kept").
     #[test]
     fn a_keep_after_the_yes_keeps_and_an_unreadable_list_stops() {
-        let base = temp("keep");
+        let (base, _cleanup) = temp("keep");
         let (_t, basis) = scanned(&base, &["a\\kept.bin", "a\\other.bin"]);
         let fx = Fake { keeps: std::sync::Mutex::new(vec![base.join("a").join("kept.bin")]), ..Default::default() };
         let f = go(&[base.join("a")], true, basis, &fx, false);
@@ -1479,7 +1480,7 @@ mod tests {
     /// the user said yes to that question (`Take::new`).
     #[test]
     fn what_appeared_after_the_scan_stays_unless_the_yes_took_it() {
-        let base = temp("new");
+        let (base, _cleanup) = temp("new");
         let (_t, basis) = scanned(&base, &["a\\old.bin"]);
         std::thread::sleep(std::time::Duration::from_millis(30));
         std::fs::write(base.join("a").join("new.bin"), [1u8; 4]).unwrap();
@@ -1492,7 +1493,7 @@ mod tests {
     /// The precheck run just before each item refuses it: left, with its words.
     #[test]
     fn the_precheck_refuses_an_item_just_before_it_goes() {
-        let base = temp("pre");
+        let (base, _cleanup) = temp("pre");
         let (_t, mut basis) = scanned(&base, &["a.bin"]);
         basis.precheck = Some(std::sync::Arc::new(|_: &Path| Some("it changed".to_string())));
         let f = go(&[base.join("a.bin")], true, basis, &Fake::default(), false);
@@ -1505,7 +1506,7 @@ mod tests {
     /// folder, never the user's), and with no bin it is left as it is, never deleted instead.
     #[test]
     fn to_the_recycle_bin_it_moves_and_with_no_bin_it_stays() {
-        let base = temp("bin");
+        let (base, _cleanup) = temp("bin");
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let (_t, basis) = scanned(&base, &["a\\x.bin"]);
@@ -1524,7 +1525,7 @@ mod tests {
     /// into the scan on screen.
     #[test]
     fn rows_from_other_places_are_touched_not_read_back() {
-        let base = temp("more");
+        let (base, _cleanup) = temp("more");
         let (_t, mut basis) = scanned(&base, &["a.bin"]);
         basis.more = true;
         let f = go(&[base.join("a.bin")], true, basis, &Fake::default(), false);
@@ -1551,7 +1552,7 @@ mod tests {
     /// that changed kind or is gone, one of several scanned folders, a protected path.
     #[test]
     fn each_refusal_of_a_scan_row_holds() {
-        let base = temp("refuse");
+        let (base, _cleanup) = temp("refuse");
         let (t, _) = scanned(&base, &["d\\x.bin", "f.bin"]);
         let d = sprawl_advisor::find_path(&t, &base.join("d")).unwrap();
         let f = sprawl_advisor::find_path(&t, &base.join("f.bin")).unwrap();
@@ -1580,7 +1581,7 @@ mod tests {
     /// good, the left-alone line by who picked it, and the check's findings on top.
     #[test]
     fn the_questions_say_what_1_0_16_says() {
-        let base = temp("words");
+        let (base, _cleanup) = temp("words");
         let (t, _) = scanned(&base, &["d\\x.bin", "f.bin"]);
         let d = sprawl_advisor::find_path(&t, &base.join("d")).unwrap();
         let f = sprawl_advisor::find_path(&t, &base.join("f.bin")).unwrap();

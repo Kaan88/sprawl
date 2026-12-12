@@ -305,17 +305,18 @@ mod tests {
     /// A folder of the test's own, by its long path, as a scan names it: temp_dir() can be an
     /// 8.3 short name (a CI runner's is `C:\Users\RUNNER~1\AppData\Local\Temp`), which a Keep
     /// (resolved the long way) never matches.
-    fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sprawl-remembered-{tag}-{}", std::process::id()));
+    fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
+        let mut d = std::env::temp_dir().join(format!("sprawl-remembered-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut d);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("cache").join("inner")).unwrap();
-        sprawl_core::canonical_root(&d)
+        (sprawl_core::canonical_root(&d), cleanup)
     }
 
     /// Keep it keeps the checked long name and all inside it; the kind is skipped once more.
     #[test]
     fn keep_keeps_the_checked_path_and_learns_a_skip() {
-        let d = temp("keep");
+        let (d, _cleanup) = temp("keep");
         let f = finding(&d.join("cache"), Remedy::Delete);
         let mut m = Memory::fresh();
         decide(&mut m, &f, Verdict::Keep).unwrap();
@@ -330,7 +331,7 @@ mod tests {
     /// A Keep of a path that isn't there, or isn't a plain local path, keeps nothing and says why.
     #[test]
     fn a_keep_of_a_missing_path_changes_nothing() {
-        let d = temp("missing");
+        let (d, _cleanup) = temp("missing");
         let f = finding(&d.join("gone"), Remedy::Delete);
         let mut m = Memory::fresh();
         let e = decide(&mut m, &f, Verdict::Keep).unwrap_err();
@@ -343,7 +344,7 @@ mod tests {
     /// hides it for 30 days and is no Keep.
     #[test]
     fn a_tips_keep_is_exact_and_not_now_is_no_keep() {
-        let d = temp("tip");
+        let (d, _cleanup) = temp("tip");
         let mut m = Memory::fresh();
         decide(&mut m, &finding(&d.join("cache"), Remedy::Move), Verdict::Keep).unwrap();
         assert!(m.decisions[0].exact && m.kept_paths().len() == 1);
@@ -356,7 +357,7 @@ mod tests {
     /// Undo takes the hiding decision away and owes a check; it ticks nothing.
     #[test]
     fn undo_owes_a_check() {
-        let d = temp("undo");
+        let (d, _cleanup) = temp("undo");
         let mut m = Memory::fresh();
         decide(&mut m, &finding(&d.join("cache"), Remedy::Delete), Verdict::Keep).unwrap();
         let k = m.kept_paths()[0].clone();
@@ -369,7 +370,7 @@ mod tests {
     /// Settings' Add keeps the typed path (quoted or not); a bad one keeps nothing.
     #[test]
     fn settings_add_keeps_the_typed_path_and_remove_says_what_happened() {
-        let d = temp("typed");
+        let (d, _cleanup) = temp("typed");
         let mut m = Memory::fresh();
         let p = keep_typed(&mut m, &format!("  \"{}\" ", d.join("cache").display())).unwrap();
         assert_eq!(m.kept_paths(), vec![p.clone()]);

@@ -191,6 +191,9 @@ pub struct Memory {
     /// Community cleaners (winapp2.ini, BleachBit) are not fetched nor shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub community_off: bool,
+    /// Downloaded catalogues excluded from cleaning, with their files kept for later use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub community_packs_off: Vec<crate::community::Pack>,
     /// Community cleaners the user turned on: id to the fingerprint of the definition then (a
     /// changed definition needs turning on again).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -659,7 +662,11 @@ impl Memory {
     pub fn load_app() -> std::io::Result<Memory> {
         if crate::read_only() { return Ok(Self::fresh()); }
         let appdata = std::env::var_os("APPDATA").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Sprawl's settings folder is unknown (APPDATA is not set)"))?;
-        Self::read_from(Path::new(&appdata), &["Sprawl", "advisor"]).map(|m| m.unwrap_or_else(Memory::fresh))
+        Self::load_app_from(Path::new(&appdata))
+    }
+
+    pub fn load_app_from(appdata: &Path) -> std::io::Result<Memory> {
+        Self::read_from(appdata, &["Sprawl", "advisor"]).map(|m| m.unwrap_or_else(Memory::fresh))
     }
 
     /// The memory below `trusted`, None when there is no file yet.
@@ -744,7 +751,13 @@ impl Memory {
         macro_rules! unchanged {
             ($($field:ident),* $(,)?) => { $(if mine.$field == base.$field { out.$field = theirs.$field.clone(); })* };
         }
-        unchanged!(learning, usual, usual_definitions, declined_parts, freed, community_off, community_on);
+        unchanged!(learning, usual, usual_definitions, declined_parts, freed, community_off);
+        out.community_on = merge_map(&base.community_on, &mine.community_on, &theirs.community_on);
+        out.community_packs_off = crate::community::Pack::ALL.into_iter().filter(|pack| {
+            let on_disk = theirs.community_packs_off.contains(pack);
+            let yours = mine.community_packs_off.contains(pack);
+            if yours == base.community_packs_off.contains(pack) { on_disk } else { yours }
+        }).collect();
         out.part_days = merge_map(&base.part_days, &mine.part_days, &theirs.part_days);
         let prior: std::collections::HashSet<_> = base.cleaner_ticks.iter().collect();
         let local: std::collections::HashSet<_> = mine.cleaner_ticks.iter().collect();
@@ -1290,7 +1303,7 @@ mod keep_store_tests {
         let mut seen = Vec::new();
         refresh_keeps_with(&mut seen, || Ok(saved), |p| Err(std::io::Error::other(sprawl_core::local::NonLocalDrive(p.to_path_buf())))).unwrap();
         assert_eq!(seen, vec![away.to_path_buf()]);
-        let base = crate::fixtures::dir("sprawl-keep-gone");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-keep-gone");
         let gone = base.join("~backup");
         assert_eq!(checked_keep_path(&gone, true, |_| Err(std::io::ErrorKind::NotFound.into())).unwrap(), sprawl_core::local::lexical(&gone).unwrap());
         let _ = std::fs::remove_dir_all(&base);
@@ -1925,7 +1938,8 @@ mod tests {
 
     #[test]
     fn concurrent_approvals_merge_and_leave_preoccupied_temporary_names_untouched() {
-        let root = std::env::temp_dir().join(format!("sprawl-concurrent-approval-{}", std::process::id()));
+        let mut root = std::env::temp_dir().join(format!("sprawl-concurrent-approval-{}", std::process::id()));
+        let _cleanup_root = crate::fixtures::Cleanup::isolate(&mut root);
         let dir = root.join("new/rules");
         let path = dir.join("local.toml");
         // Normal folder creation is itself performed under pinned existing ancestors.
@@ -1934,17 +1948,20 @@ mod tests {
         let occupied = path.with_extension("toml.tmp");
         std::fs::hard_link(root.join("sentinel"), &occupied).unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let workers: Vec<_> = (0..2).map(|i| {
-            let (path, barrier) = (path.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                let mut memory = Memory::default();
-                memory.proposals.push(Proposal { id: format!("local.concurrent{i}"), title: "Concurrent".into(), paths: vec![r"C:\SprawlFixtures\Product\cache".into()], risk: Risk::Orange, remedy: Remedy::Info, why: "Evidence".into(), min_bytes: None });
-                barrier.wait();
-                memory.approve_at(0, &path).unwrap();
-                assert!(memory.proposals.is_empty());
-            })
-        }).collect();
-        for worker in workers { worker.join().unwrap(); }
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..2).map(|i| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                scope.spawn(move || {
+                    let mut memory = Memory::default();
+                    memory.proposals.push(Proposal { id: format!("local.concurrent{i}"), title: "Concurrent".into(), paths: vec![r"C:\SprawlFixtures\Product\cache".into()], risk: Risk::Orange, remedy: Remedy::Info, why: "Evidence".into(), min_bytes: None });
+                    barrier.wait();
+                    memory.approve_at(0, &path).unwrap();
+                    assert!(memory.proposals.is_empty());
+                })
+            }).collect();
+            let joined: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            for result in joined { result.unwrap(); }
+        });
         let pack = RulePack::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(pack.rules.len(), 2, "neither concurrent approval can silently replace the other");
         assert_eq!(std::fs::read_to_string(&occupied).unwrap(), "untouched");
@@ -1963,7 +1980,8 @@ mod tests {
     #[test]
     fn failed_approval_preserves_rules_and_proposal() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("sprawl-approval-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-approval-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("local.toml");
         let old = pack_with("remedy = 'info'\npaths = ['C:\\SprawlFixtures\\Product\\cache']");

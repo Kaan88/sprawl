@@ -1611,7 +1611,8 @@ mod tests {
 
     #[test]
     fn a_filtered_view_forgets_what_a_clean_up_removed() {
-        let base = std::env::temp_dir().join(format!("sprawl-forget-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("sprawl-forget-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("cache").join("sub")).unwrap();
         // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
@@ -1639,7 +1640,8 @@ mod tests {
 
     #[test]
     fn a_branch_is_replaced_and_totals_follow() {
-        let base = std::env::temp_dir().join(format!("sprawl-splice-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("sprawl-splice-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("cache").join("sub")).unwrap();
         // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder

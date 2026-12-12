@@ -8,9 +8,11 @@
 //! restart) is `update_steps`, on the steps `sprawl_shell::update_apply` shares with WinUI.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sprawl_shell::update_apply::{self as apply, HeldSetup, SetupEnd, Staged};
+use sprawl_install::processes::UpdatePeer;
 use sprawl_shell::update_logic::{self as logic, Avail};
 
 use crate::update_bar::{Out, UpdateBar};
@@ -22,10 +24,12 @@ pub(crate) enum Answer {
     Found(Avail),
     Latest,
     Failed(String),
+    /// Saved policy vetoed an automatic look. A held check can retry after the policy changes.
+    Deferred,
     /// What applying is doing now (which file is downloading).
     Progress(String),
     /// The release's files are downloaded and checked, in the stage: swap them in.
-    Staged(String, Staged),
+    Staged(String, Staged, Vec<UpdatePeer>),
     /// The answer of "Install for all users"'s own look (the latest release, newer or not):
     /// only this answer goes on to Setup, whatever `Updater::all_users` says.
     ForAllUsers(Result<Option<Avail>, String>),
@@ -33,6 +37,7 @@ pub(crate) enum Answer {
     SetupReady(HeldSetup),
     /// A download or check of applying failed: why.
     ApplyFailed(String),
+    ApplyAllowed { reviewed: Option<Vec<UpdatePeer>> },
     /// A handed-over update: the elevated copy that handed it over has closed (or the wait
     /// ended), so its Update carries on here.
     Resume,
@@ -42,10 +47,19 @@ pub(crate) enum Answer {
 
 /// The look itself. The window's is the GitHub check; a test gives its own, which never goes
 /// out.
-pub(crate) type Look = Arc<dyn Fn() -> Result<Option<Avail>, String> + Send + Sync>;
+pub(crate) type Permit<'a> = dyn FnMut() -> Result<(), String> + 'a;
+pub(crate) type NetworkReader = dyn Fn() -> crate::Settings + Send + Sync;
+pub(crate) type Look = Arc<dyn Fn(&mut Permit<'_>) -> Result<Option<Avail>, String> + Send + Sync>;
+const HELD_RETRY: Duration = Duration::from_secs(5);
+const HELD_MAX_RETRY: Duration = Duration::from_secs(300);
+const AUTOMATIC_OFF: &str = "Automatic update checks are off.";
 
 pub(crate) struct Updater {
+    pub(crate) network_settings: Option<Arc<NetworkReader>>,
     pub(crate) schedule: logic::Schedule,
+    held_attempt: Option<Instant>,
+    held_retry: Option<Instant>,
+    held_delay: Duration,
     /// The first look's turn has come (the first frame is on screen).
     started: bool,
     /// A look is out and has not answered.
@@ -53,6 +67,7 @@ pub(crate) struct Updater {
     /// The look in flight was asked for from the Help menu: say so when there is nothing new
     /// or it failed.
     pub(crate) manual: bool,
+    lookup_manual: Option<Arc<AtomicBool>>,
     /// What is offered (kept after Later, so the daily look does not offer it again).
     pub(crate) avail: Option<Avail>,
     look: Look,
@@ -74,8 +89,6 @@ pub(crate) struct Updater {
     pub(crate) resume: Option<String>,
     /// Why a hand-off from an elevated copy could not be taken (said at start).
     pub(crate) resume_error: Option<String>,
-    /// The user agreed to close the other Sprawl processes for this update.
-    pub(crate) others_ok: bool,
     /// Setup started with no process to wait on: held as checked until this copy has closed.
     pub(crate) setup_held: Option<HeldSetup>,
     /// The window questions and Windows' administrator prompt belong to (its handle).
@@ -92,13 +105,18 @@ pub(crate) struct Updater {
 impl Default for Updater {
     fn default() -> Updater {
         Updater {
+            network_settings: None,
             schedule: logic::Schedule::default(),
+            held_attempt: None,
+            held_retry: None,
+            held_delay: HELD_RETRY,
             started: false,
             running: false,
             manual: false,
+            lookup_manual: None,
             avail: None,
-            look: Arc::new(|| logic::guarded(|| logic::check(false))),
-            look_all: Arc::new(|| {
+            look: Arc::new(|permit| logic::guarded(|| logic::check_with_policy(false, permit))),
+            look_all: Arc::new(|_permit| {
                 // a test gives its own look: none goes online
                 #[cfg(test)]
                 {
@@ -106,7 +124,7 @@ impl Default for Updater {
                 }
                 #[cfg(not(test))]
                 {
-                    logic::guarded(|| logic::check(true))
+                    logic::guarded(|| logic::check_with_policy(true, _permit))
                 }
             }),
             all_users: false,
@@ -115,7 +133,6 @@ impl Default for Updater {
             working: false,
             resume: None,
             resume_error: None,
-            others_ok: false,
             setup_held: None,
             owner: None,
             pending: None,
@@ -128,7 +145,7 @@ impl Default for Updater {
 impl Updater {
     #[cfg(test)]
     pub(crate) fn with_look(look: impl Fn() -> Result<Option<Avail>, String> + Send + Sync + 'static) -> Updater {
-        Updater { look: Arc::new(look), ..Updater::default() }
+        Updater { look: Arc::new(move |permit| { permit()?; look() }), ..Updater::default() }
     }
 }
 
@@ -156,17 +173,13 @@ const FAILS_KEY: &str = "update_fails";
 
 impl Next {
     /// Whether Work offline, or a sealed profile, keeps every request in.
-    fn update_offline(&self) -> bool {
+    pub(crate) fn update_offline(&self) -> bool {
         self.page.settings.offline() || sprawl_advisor::offline()
     }
 
-    /// The automatic look may go out: the switch is on, not offline, and not a timing run. 2.0
-    /// looks from a fresh profile's first start on purpose (the owner's choice, 2026-12-11):
-    /// the port has no setup wizard (it is 2.1's), and nothing holds the first look for one. The
-    /// shared schedule can hold for a wizard, and 2.1's wizard may bring the hold back here (pass
-    /// its `wizard_done` to `first_look` and `release`, and to `auto_allowed`).
+    /// Automatic checks wait for setup and respect the saved Network choices.
     pub(crate) fn update_auto(&self) -> bool {
-        self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
+        logic::auto_allowed(self.setup_done()) && self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
     }
 
     /// Each frame and each "update" timer: the first look when the first frame is up, the
@@ -194,18 +207,31 @@ impl Next {
                     // automatic look never installs without a press
                     self.updater.resume = None;
                 }
-            } else if self.updater.schedule.first_look(self.update_auto(), true) {
+            } else if self.updater.schedule.first_look(self.update_auto(), self.setup_done()) {
                 self.update_look(false);
             }
         }
         if !self.updater.started {
             return;
         }
-        self.updater.schedule.release(now, true);
-        if self.updater.schedule.due(now, !self.updater.running && self.updater.avail.is_none()) && self.update_auto() {
+        let idle = !self.updater.running && !self.updater.working && self.updater.avail.is_none();
+        let held = self.updater.schedule.held();
+        if held && idle && self.update_auto() && self.updater.held_retry.is_none_or(|at| now >= at) {
+            self.update_look(false);
+            if self.updater.running {
+                self.updater.held_attempt = Some(now);
+                self.updater.held_retry = Some(now + self.updater.held_delay);
+                self.updater.held_delay = self.updater.held_delay.saturating_mul(2).min(HELD_MAX_RETRY);
+            }
+        } else if !held && self.updater.schedule.due(now, idle) && self.update_auto() {
             self.update_look(false);
         }
-        if let Some(at) = self.updater.schedule.next().filter(|at| self.updater.armed != Some(*at)) {
+        let next = if self.updater.schedule.held() {
+            self.updater.held_retry.filter(|at| *at > now)
+        } else {
+            self.updater.schedule.next()
+        };
+        if let Some(at) = next.filter(|at| self.updater.armed != Some(*at)) {
             self.updater.armed = Some(at);
             arm(at);
         }
@@ -229,16 +255,33 @@ impl Next {
             // a look is out already (the automatic one at start): the user's ask is its
             // answer's to say
             self.updater.manual |= manual;
+            if let Some(choice) = self.updater.lookup_manual.as_ref().filter(|_| manual) {
+                choice.store(true, Ordering::Release);
+            }
             return;
         }
         let Some(post) = self.post.clone() else { return };
         self.updater.manual = manual;
         self.updater.running = true;
+        let manual_requested = Arc::new(AtomicBool::new(manual));
+        self.updater.lookup_manual = Some(manual_requested.clone());
         let look = self.updater.look.clone();
+        let reader = self.updater.network_settings.clone();
         std::thread::spawn(move || {
-            post.send(Msg::Update(match look() {
+            let mut sent = false;
+            let mut refused = false;
+            let mut auto_vetoed = false;
+            let result = look(&mut || {
+                let allowed = permit_lookup(reader.as_deref(), manual_requested.load(Ordering::Acquire));
+                sent |= allowed.is_ok();
+                refused |= allowed.is_err();
+                auto_vetoed |= allowed.as_ref().is_err_and(|why| why == AUTOMATIC_OFF);
+                allowed
+            });
+            post.send(Msg::Update(match result {
                 Ok(Some(found)) => Answer::Found(found),
                 Ok(None) => Answer::Latest,
+                Err(_) if !manual && (auto_vetoed || refused && !sent) => Answer::Deferred,
                 Err(why) => Answer::Failed(why),
             }));
         });
@@ -267,7 +310,12 @@ impl Next {
         self.updater.running = true;
         self.page.said = Some(ALL_USERS_LOOKING.into());
         let look = self.updater.look_all.clone();
-        std::thread::spawn(move || post.send(Msg::Update(Answer::ForAllUsers(look()))));
+        let reader = self.updater.network_settings.clone();
+        std::thread::spawn(move || {
+            let mut permit = || permit_lookup(reader.as_deref(), true);
+            let result = look(&mut permit);
+            post.send(Msg::Update(Answer::ForAllUsers(result)))
+        });
     }
 
     /// "Install for all users"'s look answered: the release found goes in at once, through
@@ -283,10 +331,7 @@ impl Next {
             Err(why) => Err(why),
         };
         match found {
-            Ok(f) => {
-                self.updater.avail = Some(f.clone());
-                self.update_start_setup(f);
-            }
+            Ok(f) => self.update_start_setup(f),
             Err(why) => {
                 self.updater.all_users = false;
                 self.page.said = Some(all_users_failed(&why));
@@ -299,7 +344,7 @@ impl Next {
     pub(crate) fn update_answer(&mut self, answer: Answer) -> Effect {
         let answer = match answer {
             Answer::ForAllUsers(found) => return self.all_users_answer(found),
-            Answer::Found(_) | Answer::Latest | Answer::Failed(_) => answer,
+            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::Deferred => answer,
             step => return self.update_step(step),
         };
         self.updater.running = false;
@@ -308,6 +353,19 @@ impl Next {
         // update's words go back to its bar
         self.updater.all_users = false;
         let manual = std::mem::take(&mut self.updater.manual);
+        self.updater.lookup_manual = None;
+        let held_attempt = self.updater.held_attempt.take();
+        if matches!(answer, Answer::Deferred) {
+            if manual {
+                self.update_look(true);
+            }
+            return Effect::None;
+        }
+        if let Some(at) = held_attempt {
+            self.updater.schedule.release(at, true);
+            self.updater.schedule.due(at, true);
+            self.reset_held_update_retry();
+        }
         match answer {
             Answer::Found(found) => {
                 self.update_reached();
@@ -402,5 +460,88 @@ impl Next {
         let on = !self.page.settings.bool("oUpdates").unwrap_or(true);
         self.page.set_updates_switch(on);
         self.write_setting("oUpdates", if on { "1" } else { "0" }.into());
+        self.reset_held_update_retry();
     }
+
+    pub(crate) fn reset_held_update_retry(&mut self) {
+        self.updater.held_retry = None;
+        self.updater.held_delay = HELD_RETRY;
+    }
+}
+
+fn permit_lookup(reader: Option<&(dyn Fn() -> crate::Settings + Send + Sync)>, manual: bool) -> Result<(), String> {
+    if let Some(read) = reader {
+        let settings = read();
+        if settings.offline() {
+            return Err(sprawl_advisor::OFFLINE_MSG.into());
+        }
+        if !manual && !(settings.bool(crate::settings_data::WIZARD_DONE) == Some(true) && settings.bool("oUpdates").unwrap_or(true)) {
+            return Err(AUTOMATIC_OFF.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_running_lookup_stops_before_signed_assets_when_another_window_saves_offline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::Settings;
+    let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-lookup-policy").unwrap();
+    let file = dir.path().join("Sprawl/settings.ini");
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    let (mut n, _, _, messages) = crate::updates_tests::window(Ok(None));
+    let read = file.clone();
+    n.updater.network_settings = Some(Arc::new(move || Settings::load_from(&read)));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    n.updater.look = Arc::new(move |permit| {
+        permit()?;
+        count.fetch_add(1, Ordering::SeqCst); // release metadata was requested
+        let mut settings = Settings::default();
+        settings.set_bool("offline", true);
+        settings.save_to(&file).unwrap();
+        permit()?;
+        count.fetch_add(1, Ordering::SeqCst); // signed manifest request
+        Ok(None)
+    });
+    n.update_look(true);
+    let Msg::Update(Answer::Failed(why)) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("the asset request must be refused") };
+    assert_eq!(why, sprawl_advisor::OFFLINE_MSG);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn a_manual_lookup_joining_an_automatic_lookup_controls_later_requests() {
+    use crate::Settings;
+    use std::sync::{mpsc, Mutex};
+    let (mut n, _, _, messages) = crate::updates_tests::window(Ok(None));
+    let automatic = Arc::new(AtomicBool::new(true));
+    let saved = automatic.clone();
+    n.updater.network_settings = Some(Arc::new(move || {
+        let mut settings = Settings::default();
+        settings.remember(crate::settings_data::WIZARD_DONE, "1");
+        settings.remember("oUpdates", if saved.load(Ordering::Acquire) { "1" } else { "0" });
+        settings
+    }));
+    let (first_request, first) = mpsc::channel();
+    let (resume, later) = mpsc::channel();
+    let later = Mutex::new(later);
+    n.updater.look = Arc::new(move |permit| {
+        permit()?;
+        first_request.send(()).unwrap();
+        later.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        permit()?;
+        Ok(None)
+    });
+    n.update_look(false);
+    first.recv_timeout(Duration::from_secs(5)).unwrap();
+    automatic.store(false, Ordering::Release);
+    n.update_look(true);
+    resume.send(()).unwrap();
+    let Msg::Update(answer @ Answer::Latest) = messages.recv_timeout(Duration::from_secs(5)).unwrap()
+        else { panic!("the user's check permits the next request") };
+    n.update_answer(answer);
+    assert_eq!(n.page.said.as_deref(), Some(logic::latest_words(logic::current()).as_str()));
 }

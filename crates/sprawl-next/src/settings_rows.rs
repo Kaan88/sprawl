@@ -38,18 +38,19 @@ pub enum Act {
     ClearRecent,
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
     RestoreDefaults,
+    /// Copy the command that adds Sprawl to Claude Code.
+    CopyMcpSetup,
     /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
     /// the row says.
     NotWired(&'static str),
 }
 
 /// What the row of a button that is not wired says, by the WinUI function it waits for: the AI
-/// rows and MCP's Copy return in 2.1, and so does adding a program folder.
+/// rows and adding a program folder return in 2.1.
 pub fn unwired_reason(why: &str) -> &'static str {
     match why.split(':').next().unwrap_or(why) {
         w if w.starts_with("Wiz") => sprawl_shell::later::AI,
         "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
-        "PfB_mcpCopy" => sprawl_shell::later::MCP,
         "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
         _ => crate::settings_data::RETURNS_IN_2_1,
     }
@@ -164,6 +165,7 @@ fn help_of(p: &Pref) -> String {
         "alertGrowth" => "Uses recent scans in History. Keep scan history to include new scans.".into(),
         "alertDailyScan" => "Saves folder sizes from your user folder at low priority.".into(),
         "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
+        crate::mcp_bridge::DISK_PERMISSION => "Lets programs on your account ask Sprawl to read folders that only an administrator can read.".into(),
         _ => String::new(),
     }
 }
@@ -175,6 +177,45 @@ fn alert_rows_explain_what_the_checks_read() {
     assert!(help("alertLow").contains("fixed drives"));
     assert!(help("alertGrowth").contains("recent scans in History"));
     assert!(help("alertDailyScan").contains("at low priority"));
+}
+
+#[cfg(test)]
+#[test]
+fn settings_shows_setup_ai_choices_and_allows_editing_community_downloads() {
+    use crate::settings_data::{Env, Store, WIZARD_PROVIDER};
+    use sprawl_shell::settings::Settings;
+    let mut settings = Settings::default();
+    settings.remember(WIZARD_PROVIDER, "open-ai");
+    settings.remember("aiWebLookup", "1");
+    settings.remember("communityFetch", "1");
+    let draft = Draft::new(settings, Env::default(), Store::Never);
+    let mut rows = build(&draft, Sec::Ai, None, 0);
+    rows.refresh(&draft, true);
+    assert_eq!(rows.form.value(rows.id_of("ai").unwrap()), Some(Value::Choice(4)));
+    let web = rows.id_of("aiWebLookup").unwrap();
+    assert_eq!(rows.form.value(web), Some(Value::Bool(true)));
+    assert!(rows.form.disabled_reason(web).is_some());
+    let community = rows.id_of("communityFetch").unwrap();
+    assert_eq!(rows.form.value(community), Some(Value::Bool(true)));
+    assert_eq!(rows.form.disabled_reason(community), None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_wizard_renders_the_full_privacy_recycle_bin_and_network_disclosures() {
+    let d = Draft::for_setup(Default::default(), Default::default(), crate::settings_data::Store::Never);
+    let painted_text = |section| {
+        build_setup(&d, section, 0).form.rows().iter().filter_map(|row| match row {
+            Row::Toggle { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let cleaning = painted_text(5);
+    for key in ["privacyCleaners", "recycleOwn"] {
+        assert!(cleaning.iter().any(|label| label == prefs::get(key).unwrap().help));
+    }
+    assert!(painted_text(1).iter().any(|label| label.contains("may read small text files") && label.contains("request log")));
+    assert!(painted_text(0).iter().any(|label| label.contains("Ctrl+Shift+S") && label.contains("nothing else that sends data")));
 }
 
 #[cfg(test)]
@@ -280,7 +321,7 @@ impl<'a> Rows<'a> {
     /// The row of a setting of the draft by its kind.
     fn pref(&mut self, p: &'static Pref) {
         let v = self.d.get(p.key).to_string();
-        let help = help_of(p);
+        let help = if self.d.setup { String::new() } else { help_of(p) };
         let label = Self::label_of(p);
         let label = label.as_str();
         let id = match &p.kind {
@@ -501,9 +542,8 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
             }
             "mcp" => {
-                // `--mcp` answers an MCP client with the error that says when MCP returns, so there
-                // is no line to copy yet
-                self.action(Act::NotWired("PfB_mcpCopy: MCP returns in Sprawl 2.1"), p.label, "Copy", sprawl_shell::later::MCP);
+                self.action(Act::CopyMcpSetup, p.label, "Copy setup command", p.help);
+                self.paragraph(&crate::mcp_setup::setup_command());
             }
             "dataFolder" => {
                 self.header("Your data");
@@ -542,7 +582,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
-                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
+                    r.note("These permissions let other programs act with administrator rights or ask Sprawl to read folders with those rights. Leave them off unless you trust everything installed for your account.");
                     r.key = Some(key);
                     r.pref(p);
                 }
@@ -569,13 +609,81 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
+        if *name == "Offline and downloads" {
+            r.describe(name, &d.env.community_status);
+        }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
-            if let Some(status) = d.env.alert_task.status() {
+            if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
                 r.describe(name, status);
             }
         }
     }
     finish(r, only, true, sec != Sec::Ai)
+}
+
+pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
+    use crate::settings_data::WIZARD_PROVIDER;
+    let mut rows = Rows::new(d, list_page);
+    let (title, _, subtitle, keys) = prefs::WIZARD[step];
+    rows.header(if step == 0 { "Welcome to Sprawl" } else { title });
+    rows.paragraph(subtitle);
+    if step == 0 {
+        rows.paragraph("A few choices before you start, all optional, and each one is in Settings (Ctrl+Shift+S) too. Once setup is finished or skipped, Sprawl looks on GitHub for a newer version (Network turns that off); nothing else that sends data is on unless you choose it. Recent searches are kept on this PC; Scanning and search turns that off.");
+        for (title, _, subtitle, _) in &prefs::WIZARD[1..] {
+            rows.paragraph(&format!("{title} · {subtitle}"));
+        }
+    }
+    for &key in keys {
+        if key == "aiWebLookup" && d.index(WIZARD_PROVIDER) == 0 {
+            continue;
+        }
+        rows.key = Some(key);
+        let pref = prefs::get(key).expect("wizard preference");
+        match key {
+            "ai" => {
+                let labels: Vec<_> = Provider::ALL.iter().map(|p| p.label()).collect();
+                let id = rows.add(Slot::Pref(WIZARD_PROVIDER), |id| Row::choice(id, "Provider", &labels, d.index(WIZARD_PROVIDER)));
+                rows.mark(id, Mark::Dropdown);
+                rows.paragraph("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup. See Logs and integrations for the request log.");
+                rows.paragraph("Sprawl saves these choices for when provider setup and the request log return.");
+                if wizard_logic::provider_at(d.index(WIZARD_PROVIDER)) == Provider::Codex {
+                    rows.paragraph(sprawl_advisor::llm::codex::RISK);
+                }
+            }
+            "searchDrivesOn" => {
+                if !d.env.drives.is_empty() {
+                    let count = sprawl_shell::format::plural(d.env.drives.len() as u64, "fixed drive");
+                    rows.key = None;
+                    rows.paragraph(&format!("{count} available for Search"));
+                    rows.key = Some(key);
+                }
+                rows.custom(pref);
+            }
+            _ => rows.setup_pref(pref),
+        }
+        rows.key = None;
+    }
+    if keys.contains(&"snapshots") {
+        rows.header("Disk space alerts");
+        if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
+            rows.paragraph(status);
+        }
+        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+            rows.setup_pref(prefs::get(key).expect("alert preference"));
+        }
+    }
+    let mut built = finish(rows, None, false, false);
+    built.refresh(d, false);
+    built
+}
+
+impl Rows<'_> {
+    fn setup_pref(&mut self, pref: &'static Pref) {
+        self.pref(pref);
+        if !pref.help.is_empty() {
+            self.paragraph(pref.help);
+        }
+    }
 }
 
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
@@ -633,6 +741,18 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn set_community_status(&mut self, status: &str) {
+        for (heading, text) in self.group_help.iter_mut().filter(|(heading, _)| heading == "Offline and downloads") {
+            status.clone_into(text);
+            self.form.describe_group(heading, status);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn group_description(&self, heading: &str) -> Option<&str> {
+        self.group_help.iter().find(|(name, _)| name == heading).map(|(_, text)| text.as_str())
+    }
+
     pub(crate) fn set_alert_status(&mut self, status: &str) {
         for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
             status.clone_into(text);
@@ -707,7 +827,7 @@ impl Built {
             }
             let Slot::Pref(key) = slot else {
                 // the AI rows (shown as the draft of a provider that is saved by the AI step),
-                // MCP's Copy and Add folder: each says when it returns
+                // and Add folder: each says when it returns
                 if let Slot::Act(Act::NotWired(why)) = slot {
                     self.form.set_disabled(id, Some(unwired_reason(why).into()));
                 }
@@ -726,7 +846,13 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if not_wired(key) {
+            let reason = if *key == "oExplorer" && d.env.explorer_busy {
+                Some(crate::settings_data::MENU_BUSY)
+            } else if *key == "oExplorer" && d.env.explorer_unavailable {
+                Some(crate::settings_data::MENU_UNAVAILABLE)
+            } else if *key == crate::community_downloads::SETTING && d.env.community_loading {
+                Some("Reading your community cleaner preference.")
+            } else if not_wired(key) && !(d.setup && crate::settings_data::setup_only(key)) {
                 Some(not_wired_reason(key))
             } else if crate::settings_data::is_admin(key) && !d.env.elevated {
                 // greyed unless elevated: the store they are kept in takes no other writer
