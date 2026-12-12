@@ -131,6 +131,9 @@ pub enum Took {
     /// The body took it, and asks the window to show something on the map and the tree (the
     /// Advisor's Show in Tree, and Growth's History and Tideline).
     Map(MapAsk),
+    AiSetup,
+    AiFilter(String),
+    AiReview { cleaners: bool },
 }
 
 /// A change of the Advisor's Keep list asked for in Settings: Add of a typed path, Remove of a
@@ -483,6 +486,16 @@ pub trait Body {
     /// The History panel's "Advisor > Growth" was pressed, and this body's tab is on show now: a
     /// body that has a Growth part shows it.
     fn show_growth(&mut self) {}
+
+    fn show_ai_proposals(&mut self) {}
+
+    fn ai_notes(&mut self) -> Option<usize> { None }
+
+    fn forget_ai_notes(&mut self) -> Option<Result<usize, String>> { None }
+
+    fn clear_ai_conversation(&mut self) {}
+
+    fn ai_settings_changed(&mut self) {}
 
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).

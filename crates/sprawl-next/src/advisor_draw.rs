@@ -20,7 +20,8 @@ use sprawl_advisor::{Remedy, Source};
 use sprawl_shell::advisor_findings::{risk_label, risk_words_for};
 use sprawl_shell::cleanup_logic::{goes_to_bin, key, outcome, Fate};
 
-use crate::advisor_page::{AdvisorPage, Entry, Geo, Group, Hit, Row, NOT_HERE_AI};
+use crate::advisor_page::{AdvisorPage, Entry, Geo, Group, Hit, Row};
+use crate::ask_ai::Hit as AiHit;
 use sprawl_shell::advisor_logic::Only;
 use crate::kit::whole_sentences;
 use crate::cleaners_draw::{tones, BAR_H, HEAD_H, RAIL_W, SIDE_W, SUMMARY_H};
@@ -111,7 +112,13 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     } else if let Some(d) = cl.cleanup.done() {
         side_head(pg, &mut k, side, false);
         let old = k.p.clip(view);
-        let c = flow_draw::done_pane(&mut k, view, d, &cl.flow.lines, cl.flow.started_at, cl.flow.ended_at, said, pg.note_below.as_deref(), pg.side_scroll);
+        let mut c = flow_draw::done_pane(&mut k, view, d, &cl.flow.lines, cl.flow.started_at, cl.flow.ended_at, said, pg.note_below.as_deref(), pg.side_scroll);
+        if cl.policy.profile {
+            let first = k.hits.len();
+            crate::ask_ai_draw::button(&mut k, view.x + 12.0, view.y + c - pg.side_scroll, view.w - 26.0, "Find more with AI", AiHit::More);
+            k.clip_hits(first, view);
+            c += 36.0;
+        }
         k.p.restore(old);
         flow_draw::done_bar(&mut k, bar, d, cl.flow.free_after);
         Some(c)
@@ -127,7 +134,7 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
             k.hits.push((track, Hit::SideBar));
         }
     } else {
-        side_draw(pg, &mut k, side, &mut geo);
+        side_draw(pg, &mut k, side, &mut geo, f.view.caret_on && f.focused);
         pick_bar(pg, &mut k, bar, &mut geo, cl.flow.said.as_deref());
     }
     // the goal box, with its own text and caret
@@ -430,7 +437,11 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         k.hline(view.x, y + h + 15.0, view.w);
         y + h + 16.0
     };
-    if let Some(why) = pg.blocked {
+    if pg.entry == Entry::Remembered {
+        y = crate::advisor_remembered_draw::remembered(pg, k, view, y, geo);
+        y = note(k, y, crate::advisor_page::COMPRESSED_HEAD);
+        y = compressed_list(pg, k, view, y);
+    } else if let Some(why) = pg.blocked {
         y = note(k, y, why);
     } else if pg.report.is_none() {
         y = note(k, y, if pg.whole.is_none() { "Nothing to look at yet: scan a drive or a folder." } else { "The findings come once the scan is looked at." });
@@ -439,17 +450,27 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
             Entry::Group(Group::Uninstall) | Entry::Group(Group::Howto) => y = note(k, y, "Each finding explains what you can do and how much space it could free. A tip about a folder can be ticked with a second click on its box."),
             Entry::Group(Group::Know) => y = note(k, y, "Nothing to do here, or nothing safe to do. Listed so the space is accounted for."),
             Entry::Growth => y = crate::advisor_more_draw::growth(pg, k, view, y),
-            Entry::Remembered => {
-                y = crate::advisor_remembered_draw::remembered(pg, k, view, y, geo);
-                y = note(k, y, crate::advisor_page::COMPRESSED_HEAD);
-                y = compressed_list(pg, k, view, y);
-            }
             Entry::Caches => y = note(k, y, "Application caches are ticked on the Cleaners tab."),
             _ => {}
         }
         let findings_list = matches!(pg.entry, Entry::All | Entry::Group(_));
         if findings_list {
             y = crate::advisor_more_draw::notes(pg, k, view, y);
+        }
+        let explains = matches!(pg.entry, Entry::All | Entry::Group(Group::Know)) && pg.only != Only::Compressed;
+        if let Some(report) = pg.report.as_ref().filter(|_| explains) {
+            let cl = pg.cl.borrow();
+            let named = sprawl_advisor::memory::Named::new(&cl.memory.labels);
+            let unknown: Vec<_> = report.unexplained.iter().filter(|(path, _)| !named.names(path)).take(5).collect();
+            if !unknown.is_empty() {
+                y = note(k, y, "Folders the rules haven't explained");
+                for (path, bytes) in unknown {
+                    y += k.para(Face::Mono, 12.0, view.x + 12.0, y, view.w - 24.0,
+                        &format!("{} · {}", path.display(), size(*bytes)), t.t2) + 4.0;
+                }
+                crate::ask_ai_draw::button(k, view.x + 12.0, y, view.w - 24.0, "Explain folders with AI", AiHit::ExplainFolders);
+                y += 34.0;
+            }
         }
         // "Compressed" shows the folders Sprawl compressed in place of the findings
         let sections = if pg.only == Only::Compressed && findings_list { Vec::new() } else { pg.shown_sections() };
@@ -794,7 +815,7 @@ fn side_head(pg: &AdvisorPage, k: &mut K, side: Rect, live: bool) {
     k.p.restore(old);
 }
 
-fn side_draw(pg: &AdvisorPage, k: &mut K, side: Rect, geo: &mut Geo) {
+fn side_draw(pg: &mut AdvisorPage, k: &mut K, side: Rect, geo: &mut Geo, caret_on: bool) {
     side_head(pg, k, side, true);
     let pal = k.pal;
     let old = k.p.clip(side);
@@ -806,7 +827,9 @@ fn side_draw(pg: &AdvisorPage, k: &mut K, side: Rect, geo: &mut Geo) {
     let w = view.w - 28.0;
     let y0 = view.y + 12.0 - pg.side_scroll;
     let end = if pg.ask {
-        placeholder(k, view, y0, NOT_HERE_AI)
+        let cl = pg.cl.borrow();
+        let pending = (cl.memory.proposals.len(), cl.memory.cleaner_proposals.len());
+        crate::ask_ai_draw::pane(k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::EXAMPLES, caret_on, true, cl.policy.profile, pending)
     } else if let Some((f, why)) = pg.sel_finding() {
         details(pg, k, x, y0, w, f, why)
     } else {
@@ -939,6 +962,9 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
         places.push(("Delete\u{2026}".into(), Some(glyph::DELETE), Kind::Secondary, Hit::Delete, false));
     }
     places.push(("Show in Explorer".into(), Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false));
+    if pg.cl.borrow().policy.profile {
+        places.push(("Ask about this finding".into(), Some(glyph::SPARK), Kind::Secondary, AiHit::ExplainFinding.into(), false));
+    }
     if node {
         places.push(("Show in Tree".into(), Some(glyph::OUTLINE), Kind::Secondary, Hit::ShowInTree, false));
     }

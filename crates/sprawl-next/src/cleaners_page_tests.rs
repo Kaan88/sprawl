@@ -148,6 +148,27 @@ pub(crate) fn page() -> CleanersPage {
     pg
 }
 
+#[test]
+fn cleaners_ai_suggestions_wait_for_a_tick_and_never_open_a_review() {
+    use sprawl_advisor::llm::agent::ChatEvent;
+    use crate::ask_ai::{Hit as AiHit, Message};
+    let mut pg = page();
+    let part = pg.rows.iter().flat_map(|c| &c.parts).find(|p| {
+        p.findings.iter().any(|&i| pg.auto_takes(pg.report().unwrap(), i))
+    }).unwrap().key.clone();
+    let (tx, _) = pg.ai.fixture(pg.report().unwrap().tree);
+    tx.send(Message::Event(ChatEvent::Suggest {
+        parts: vec![part, "privacy.chrome/cookies".into(), "missing/cache".into()],
+        why: "Try the cache.".into(), reasons: Vec::new(),
+    })).unwrap();
+    assert!(pg.poll_ai());
+    assert!(pg.cleanup.ticked().is_empty());
+    pg.act(&Hit::Ai(AiHit::TickSuggested));
+    assert!(!pg.cleanup.ticked().is_empty());
+    assert!(pg.cleanup.privacy_ticked().is_empty());
+    assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running().is_none());
+}
+
 pub(crate) type Saved = Arc<Mutex<Vec<(Memory, Memory)>>>;
 
 /// A memory writer that keeps what it was asked to write (mine, base), or fails.
@@ -170,6 +191,37 @@ fn saving_page(sink: Sink) -> CleanersPage {
     pg.memory_base = Some(pg.memory.clone());
     pg.take(own(OWN_GEN + 1));
     pg
+}
+
+#[test]
+fn forgetting_ai_notes_saves_the_model_labels_only_and_rolls_back_on_failure() {
+    use sprawl_advisor::memory::{From, Label, Proposal};
+    for fail in [false, true] {
+        let (sink, written) = sink(fail);
+        let mut pg = saving_page(sink);
+        pg.policy = Policy::LIVE;
+        pg.memory.labels = vec![
+            Label { pattern: r"C:\Demo\One".into(), label: "Mine".into(), from: From::You },
+            Label { pattern: r"C:\Demo\Two".into(), label: "AI".into(), from: From::Model },
+        ];
+        pg.memory.proposals.push(Proposal {
+            id: "local.pending".into(), title: "Pending".into(), why: "A fixture".into(),
+            paths: vec![r"C:\Demo\Two".into()], risk: Risk::Amber,
+            remedy: sprawl_advisor::Remedy::Info, min_bytes: None,
+        });
+        let before = pg.memory.clone();
+        let result = pg.forget_ai_notes();
+        assert_eq!(written.lock().unwrap()[0].0.model_notes(), 0);
+        if fail {
+            assert!(result.is_err());
+            assert_eq!(pg.memory, before);
+        } else {
+            assert_eq!(result.unwrap(), 2);
+            assert_eq!(pg.memory.labels, vec![before.labels[0].clone()]);
+            assert!(pg.memory.proposals.is_empty());
+            assert!(pg.memory.check_owed());
+        }
+    }
 }
 
 pub(crate) fn queued_saves_for_close() -> (CleanersPage, Saved) {

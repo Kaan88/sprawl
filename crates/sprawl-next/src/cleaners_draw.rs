@@ -447,7 +447,7 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     list_draw(pg, &mut d, list, &mut geo);
     d.vline(side.x, side.y, side.h);
     if !flow_busy {
-        side_draw(pg, &mut d, side, &mut geo);
+        side_draw(pg, &mut d, side, &mut geo, f.view.caret_on && f.focused);
     }
     // the goal box, with its own text and caret
     let goal = geo.goal;
@@ -487,7 +487,14 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
             Some(c)
         } else if let Some(done) = pg.cleanup.done() {
             let old = k.p.clip(view);
-            let c = crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at, said, pg.note_below.as_deref(), pg.side_scroll);
+            let mut c = crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at, said, pg.note_below.as_deref(), pg.side_scroll);
+            if pg.policy.profile {
+                let first = k.hits.len();
+                crate::ask_ai_draw::button(&mut k, view.x + 12.0, view.y + c - pg.side_scroll, view.w - 26.0,
+                    "Find more with AI", crate::ask_ai::Hit::More);
+                k.clip_hits(first, view);
+                c += 36.0;
+            }
             k.p.restore(old);
             crate::flow_draw::done_bar(&mut k, bar, done, pg.flow.free_after);
             Some(c)
@@ -1167,7 +1174,7 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let m = &pg.memory;
-    let intro = sprawl_shell::later::AI;
+    let intro = "Approved cleaners appear in Cleaners after it checks again. To clean anything, tick it, review what will go, and confirm.";
     y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, intro, t.t2) + 10.0;
     d.hline(view.x, y - 1.0, view.w);
     if m.cleaner_proposals.is_empty() {
@@ -1192,7 +1199,26 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             y += h + 2.0;
             let h = d.para(Face::Mono, 11.5, view.x + 42.0, y, view.w - 54.0, &part.paths.join("   "), t.t3);
             y += h + 6.0;
+            if !part.cost.is_empty() {
+                y += d.para(Face::Ui, 12.0, view.x + 42.0, y, view.w - 54.0, &part.cost, t.t2) + 4.0;
+            }
+            let behaviour = match part.closed {
+                sprawl_advisor::cleaners::Closed::Must => "Close the application before cleaning.",
+                sprawl_advisor::cleaners::Closed::Warn => "Files in use are skipped.",
+                sprawl_advisor::cleaners::Closed::No => "",
+            };
+            if !behaviour.is_empty() {
+                y += d.para(Face::Ui, 12.0, view.x + 42.0, y, view.w - 54.0, behaviour, t.t2) + 4.0;
+            }
         }
+        if !p.note.is_empty() {
+            y += d.para(Face::Ui, 12.0, view.x + 12.0, y, view.w - 26.0, &p.note, t.t2) + 5.0;
+        }
+        let mut k = crate::kit::Kit { p: d.p, pal: d.pal, t: d.t, hc: d.hc, hits: Vec::new(), hover: d.hover.clone(), held: d.held.clone() };
+        let disabled = pg.frozen().is_some() || pg.cleanup.is_reviewing() || !pg.policy.persist || !pg.policy.profile;
+        y = crate::ai_proposals::buttons(&mut k, view, y + 4.0,
+            crate::ai_proposals::Item::Cleaner(std::rc::Rc::new(p.clone())), disabled);
+        d.hits.extend(k.hits);
         d.hline(view.x, y + 3.0, view.w);
         y += 6.0;
     }
@@ -1202,11 +1228,17 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let list = pg.unclaimed();
-    let intro = format!("Big folders of programs in your AppData that no cleaner knows. Proposing a cleaner for one needs the AI. {}", sprawl_shell::later::AI);
-    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &intro, t.t2) + 10.0;
+    let intro = "These large AppData folders belong to applications that a cleaner hasn't identified. The AI can look at them and propose cleaners for you to review.";
+    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, intro, t.t2) + 10.0;
     d.hline(view.x, y - 1.0, view.w);
     if list.is_empty() {
         return empty_line(d, view, y, "Every big folder in your AppData has a cleaner, or none was read yet.");
+    }
+    if pg.policy.profile {
+        let mut left = view.x + 12.0;
+        d.button_flow(&mut left, &mut y, view.x + 12.0, view.right() - 12.0, 26.0, "Explain applications with AI",
+            Some(glyph::SPARK), Kind::Secondary, crate::ask_ai::Hit::ExplainApps.into());
+        y += 32.0;
     }
     for (path, bytes) in list {
         let r = Rect::new(view.x, y, view.w, PART_H);
@@ -1220,9 +1252,9 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 
 // ---- the details pane --------------------------------------------------------------------
 
-fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
+fn side_draw(pg: &mut CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, caret_on: bool) {
     let old = d.p.clip(side);
-    // the pane's head: Details and Ask the AI, as the Advisor's (the AI tab says it returns in 2.1)
+    // The pane's head: Details and Ask the AI.
     let head_cy = side.y + HEAD_H / 2.0;
     let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
     let sw = segments::bar_width_with(d.p, &segs);
@@ -1247,7 +1279,13 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
     let w = view.w - 28.0;
     let y0 = view.y + 12.0 - pg.side_scroll;
     let end = match &pg.sel {
-        _ if pg.ask => placeholder_text(d, view, y0, sprawl_shell::later::AI),
+        _ if pg.ask => {
+            let mut k = crate::kit::Kit { p: d.p, pal: d.pal, t: d.t, hc: d.hc, hits: Vec::new(), hover: d.hover.clone(), held: d.held.clone() };
+            let pending = (pg.memory.proposals.len(), pg.memory.cleaner_proposals.len());
+            let end = crate::ask_ai_draw::pane(&mut k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::CL_EXAMPLES, caret_on, false, pg.policy.profile, pending);
+            d.hits.extend(k.hits);
+            end
+        }
         Some(Sel::Part(_)) => match pg.sel_row() {
             Some((c, p)) => part_details(pg, d, x, y0, w, c, p),
             None => placeholder(d, view, y0),
@@ -1461,6 +1499,9 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
     }
     if !p.findings.is_empty() {
         d.button_flow(&mut left, &mut top, x, x + w, 30.0, "Show in Explorer", Some(glyph::OPEN_WITH), Kind::Secondary, Hit::Explorer);
+        if pg.policy.profile && p.class == sprawl_advisor::cleaners::Class::Space {
+            d.button_flow(&mut left, &mut top, x, x + w, 30.0, "Ask about this part", Some(glyph::SPARK), Kind::Secondary, crate::ask_ai::Hit::ExplainPart.into());
+        }
         any = true;
     }
     y = if any { top + 30.0 + 6.0 } else { y + 4.0 };

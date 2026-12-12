@@ -628,6 +628,23 @@ fn parse(text: &str) -> Result<Memory, toml::de::Error> {
 }
 
 impl Memory {
+    pub fn model_notes(&self) -> usize {
+        self.labels.iter().filter(|label| label.from == From::Model).count()
+            + self.proposals.len() + self.cleaner_proposals.len()
+    }
+
+    /// Remove the model's folder labels and unapproved proposals. Rules already approved have
+    /// moved to the local pack and are independent of this memory.
+    pub fn forget_model_notes(&mut self) -> usize {
+        let count = self.model_notes();
+        let labels = self.labels.len();
+        self.labels.retain(|label| label.from != From::Model);
+        self.proposals.clear();
+        self.cleaner_proposals.clear();
+        if self.labels.len() != labels { self.rules_changed(); }
+        count
+    }
+
     /// Load without touching the file, even if it doesn't parse.
     pub fn load_readonly() -> Memory {
         file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| parse(&t).ok()).unwrap_or_default()
@@ -1065,7 +1082,9 @@ impl Memory {
             Some(t) => RulePack::parse(&t).map_err(|e| format!("{} doesn't load ({e}); fix or remove it first", path.display()))?,
             None => RulePack::empty("Your rules"),
         };
-        pack.rules.retain(|r| r.id != p.id);
+        if pack.rules.iter().any(|r| r.id.eq_ignore_ascii_case(&p.id)) {
+            return Err(format!("rule id {} is already in your rules", p.id));
+        }
         let mut r = Rule::new(&p.id, &p.title, p.paths, p.risk, p.remedy, &p.why);
         r.kind = Kind::Any;
         r.min_bytes = p.min_bytes;
@@ -2008,6 +2027,56 @@ mod tests {
         assert!(m.proposals.is_empty());
         assert_eq!(RulePack::parse(&std::fs::read_to_string(&path).unwrap()).unwrap().rules.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_model_rule_and_cleaner_are_published_only_by_explicit_approval() {
+        let parent = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-model-approval").unwrap();
+        let root = sprawl_core::local::OwnedDir::create_in(parent.path(), "profile").unwrap();
+        let path = root.path().join("local.toml");
+        let mut m = Memory::fresh();
+        m.propose(Proposal {
+            id: "ai-fixture-info".into(), title: "Fixture app".into(), why: "Known owner".into(),
+            paths: vec![r"C:\SprawlFixtures\ExampleApp\Data".into()],
+            risk: Risk::Green, remedy: Remedy::Info, min_bytes: None,
+        }).unwrap();
+        let cleaner = toml::from_str(r#"
+id = "ai-fixture-cleaner"
+name = "Fixture Cache"
+[[part]]
+id = "cache"
+title = "Regenerated cache"
+risk = "green"
+paths = ['C:\SprawlFixtures\ExampleApp\Cache']
+why = "Built again by the fixture app"
+"#).unwrap();
+        m.propose_cleaner(CleanerProposal { cleaner, note: "Checked cache contents".into() }).unwrap();
+        assert!(!path.exists());
+        assert!(!m.check_owed());
+        assert_eq!(m.cleaner_proposals[0].cleaner.parts[0].risk, Risk::Orange);
+        // The pending entry is read from disk in the app; it still has to pass the checks on
+        // Approve even if the file with pending proposals was edited.
+        let cleaner = m.cleaner_proposals[0].clone();
+        m.cleaner_proposals[0].cleaner.parts[0].paths[0] = r"?:\Windows\System32".into();
+        assert!(m.approve_cleaner_at(0, &path).is_err());
+        assert!(!path.exists());
+        m.cleaner_proposals[0] = cleaner;
+        m.approve_at(0, &path).unwrap();
+        assert!(m.check_owed());
+        let pack = RulePack::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(pack.rules.len(), 1);
+        assert!(pack.cleaners.is_empty());
+        m.approve_cleaner_at(0, &path).unwrap();
+        let pack = RulePack::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(pack.rules.len(), 1);
+        assert_eq!(pack.cleaners.len(), 1);
+        assert!(m.proposals.is_empty() && m.cleaner_proposals.is_empty());
+        let approved = std::fs::read(&path).unwrap();
+        m.labels.push(Label { from: From::Model, pattern: r"C:\SprawlFixtures\ExampleApp\Data".into(), label: "Example".into() });
+        m.add_pref("Explain caches before choosing them", From::Model).unwrap();
+        assert_eq!(m.forget_model_notes(), 1);
+        assert_eq!(m.prefs.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), approved);
     }
 
     #[test]

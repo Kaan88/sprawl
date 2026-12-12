@@ -129,7 +129,22 @@ pub(crate) fn block_calls(v: &Value) -> Vec<(&'static str, Value)> {
 /// `partial` gets each answer's text so far, while it is written.
 /// `found` is the Advisor's findings when it has them (`None`: the report says the rules haven't run).
 pub fn chat(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, found: Option<&[Finding]>, memory: &Memory, notes: &str, questions: std::sync::mpsc::Receiver<String>, events: &mut dyn FnMut(ChatEvent), consent: &dyn Fn(&str) -> bool, stop: Stop, partial: Rc<dyn Fn(&str)>) {
+    chat_inner(tree, scan_before, cfg, found, memory, notes, questions, events, consent, stop, partial, false);
+}
+
+/// Chat with a session-wide cancel flag. Dropping a page's session also stops a question that
+/// has reached the worker but has yet to reach the provider.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_until_stopped(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, found: Option<&[Finding]>, memory: &Memory, notes: &str, questions: std::sync::mpsc::Receiver<String>, events: &mut dyn FnMut(ChatEvent), consent: &dyn Fn(&str) -> bool, stop: Stop, partial: Rc<dyn Fn(&str)>) {
+    super::with_request_stop(stop.clone(), || {
+        chat_inner(tree, scan_before, cfg, found, memory, notes, questions, events, consent, stop, partial, true);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_inner(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, found: Option<&[Finding]>, memory: &Memory, notes: &str, questions: std::sync::mpsc::Receiver<String>, events: &mut dyn FnMut(ChatEvent), consent: &dyn Fn(&str) -> bool, stop: Stop, partial: Rc<dyn Fn(&str)>, session_stop: bool) {
     let Ok(first) = questions.recv() else { return };
+    if session_stop && stop.load(Ordering::Relaxed) { return; }
     if cfg.provider == Provider::Off {
         events(ChatEvent::Failed("AI is off. Choose a provider with Set up AI.".into()));
         return;
@@ -167,7 +182,7 @@ pub fn chat(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, fou
         let c: Box<dyn Chat> = match cfg.provider {
             Provider::Off => return Err("AI is off".into()),
             Provider::Anthropic => {
-                let key = config::key(Provider::Anthropic).or_else(|| std::env::var("ANTHROPIC_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+                let key = anthropic_key()?;
                 Box::new(Anthropic::new(key.ok_or("No Anthropic API key. Add one in Options > AI setup.")?, &model, system, opening.clone(), &specs).with_effort(effort.clone()))
             }
             Provider::OpenAi => Box::new(OpenAi::new(&cfg.base_url, openai_key(&cfg.base_url)?, &model, system, opening.clone(), &specs).with_effort(effort.clone())),
@@ -207,8 +222,12 @@ pub fn chat(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, fou
             first_question = false;
         }
         question_open = false;
-        // a Stop for an earlier question doesn't carry over
-        stop.store(false, Ordering::Relaxed);
+        if session_stop {
+            if stop.load(Ordering::Relaxed) { return; }
+        } else {
+            // The WinUI chat's Stop was for the previous question only.
+            stop.store(false, Ordering::Relaxed);
+        }
         let mut failed = false;
         events(ChatEvent::Progress(format!("Asking {}...", named(cfg.provider, &model))));
         let mut turns = 0;
@@ -498,7 +517,7 @@ fn open(cfg: &AiConfig, model: &str, report: &str, mode: &Mode, stop: &Stop) -> 
     Ok(match cfg.provider {
         Provider::Off => return Err("AI is off. Choose a provider in Options > AI setup.".into()),
         Provider::Anthropic => {
-            let key = config::key(Provider::Anthropic).or_else(|| std::env::var("ANTHROPIC_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+            let key = anthropic_key()?;
             let key = key.ok_or("No Anthropic API key. Add one in Options > AI setup.")?;
             Box::new(Anthropic::new(key, model, system, first, &tools).with_effort(effort))
         }
@@ -659,9 +678,7 @@ fn named(p: Provider, model: &str) -> String {
 fn one_shot(cfg: &AiConfig, model: &str, system: &str, text: String, stop: &Stop, usage: &Rc<RefCell<Usage>>) -> Option<String> {
     let effort = super::effort::pick(cfg, model);
     let chat: Result<Box<dyn Chat>, String> = match cfg.provider {
-        Provider::Anthropic => config::key(Provider::Anthropic)
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-            .filter(|k| !k.trim().is_empty())
+        Provider::Anthropic => anthropic_key().ok().flatten()
             .map(|k| Box::new(Anthropic::new(k, model, system.into(), text.clone(), &[]).with_effort(effort.clone())) as Box<dyn Chat>)
             .ok_or_else(|| "no key".to_string()),
         Provider::OpenAi => openai_key(&cfg.base_url).map(|k| Box::new(OpenAi::new(&cfg.base_url, k, model, system.into(), text.clone(), &[]).with_effort(effort.clone())) as Box<dyn Chat>),
@@ -777,7 +794,13 @@ pub(crate) fn openai_key(base_url: &str) -> Result<Option<String>, String> {
             (saved, bound)
         }
     };
-    key_for(base_url, saved, bound, std::env::var("OPENAI_API_KEY").ok())
+    key_for(base_url, saved, bound, super::env_api_key("OPENAI_API_KEY"))
+}
+
+pub(crate) fn anthropic_key() -> Result<Option<String>, String> {
+    config::read_key(Provider::Anthropic)
+        .map(|key| key.or_else(|| super::env_api_key("ANTHROPIC_API_KEY")).filter(|k| !k.trim().is_empty()))
+        .map_err(|_| "Couldn't read the saved API key from Windows Credential Manager.".into())
 }
 
 /// A key is saved that would go to the OpenAI-compatible server at `base_url`.
@@ -823,6 +846,12 @@ pub(crate) fn json_in(text: &str) -> Option<Value> {
 /// `stop` ends the run between steps, keeping what was found. `progress` gets status lines.
 #[allow(clippy::too_many_arguments)]
 pub fn run(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, already: &[Finding], hidden: Option<&HiddenSpace>, goal: Option<u64>, memory: &Memory, notes: &str, stop: Stop, progress: &mut dyn FnMut(String)) -> Result<AiRun, String> {
+    super::with_request_stop(stop.clone(), || run_inner(tree, scan_before, cfg, already, hidden, goal, memory, notes, stop, progress))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, already: &[Finding], hidden: Option<&HiddenSpace>, goal: Option<u64>, memory: &Memory, notes: &str, stop: Stop, progress: &mut dyn FnMut(String)) -> Result<AiRun, String> {
+    super::request_gate()?;
     if cfg.provider == Provider::Off {
         return Err("AI is off. Choose a provider in Options > AI setup.".into());
     }

@@ -2559,15 +2559,50 @@ fn a_second_click_that_sorts_the_row_again_swallows_the_rest_of_a_double_click()
 }
 
 #[test]
-fn the_advisors_ask_the_ai_pane_says_the_ai_returns_in_2_1() {
+fn advisor_opens_ask_and_receives_a_reply_without_a_provider() {
     let mut pg = page(vec![]);
-    assert_eq!(super::NOT_HERE_AI, sprawl_shell::later::AI);
     assert!(!pg.ask);
     pg.act(&Hit::PaneAsk);
-    assert!(pg.ask, "the tab opens the pane that says it");
+    assert!(pg.ask);
+    let (tx, _) = pg.ai.fixture(pg.report.as_ref().unwrap().tree);
+    tx.send(crate::ask_ai::Message::Event(sprawl_advisor::llm::agent::ChatEvent::Reply("The folder contains a cache.".into()))).unwrap();
+    assert!(pg.poll_ai());
+    assert_eq!(pg.ai.log.last().unwrap().1, "The folder contains a cache.");
     drawn(&mut pg, 1360.0, 860.0, true);
     pg.act(&Hit::PaneDetails);
     assert!(!pg.ask);
+}
+
+#[test]
+fn ai_suggestions_leave_out_tools_held_back_in_the_app() {
+    let mut held = finding("held-tool", Risk::Amber, Action::Tool { command: "fixture.exe".into() });
+    // Git's repository cleanup can pass the ordinary tick gate outside the current profile.
+    held.source = Source::Rule(sprawl_advisor::devgit::GIT_GC.into());
+    let mut pg = page(vec![green("safe-cache"), held]);
+    pg.ai_finding_keys = vec![k(&pg, 0), k(&pg, 1)];
+    assert!(pg.tickable(0) && pg.tickable(1), "both findings pass the ordinary tick gate");
+    let suggested = vec!["finding/0".into(), "finding/1".into()];
+    assert_eq!(pg.suggested_tick_keys(&suggested, |_| false), pg.ai_finding_keys);
+    let keys = pg.suggested_tick_keys(&suggested, |f| matches!(f.action, Some(Action::Tool { .. })));
+    assert_eq!(keys, vec![k(&pg, 0)]);
+}
+
+#[test]
+fn find_more_installs_current_model_findings_without_ticking_them() {
+    use sprawl_advisor::llm::agent::AiRun;
+    let mut pg = page(vec![cache()]);
+    let mut model = green("model");
+    model.path = pg.analysed.as_ref().unwrap().root_path.clone();
+    model.source = Source::Model("fixture".into());
+    let (tx, _) = pg.ai.fixture(pg.report.as_ref().unwrap().tree);
+    tx.send(crate::ask_ai::Message::Found(Box::new(Ok(AiRun {
+        findings: vec![model.clone()], model: "Fixture".into(), ..AiRun::default()
+    })))).unwrap();
+    assert!(pg.poll_ai());
+    assert_eq!(pg.report.as_ref().unwrap().findings.len(), 2);
+    assert_eq!(pg.report.as_ref().unwrap().findings[1].source, model.source);
+    assert!(ticked(&pg).is_empty());
+    assert!(pg.ai.log.last().unwrap().1.contains("1 finding"));
 }
 
 /// A page over `names`, each a folder of the counted scan (4096 bytes each), with a test's world

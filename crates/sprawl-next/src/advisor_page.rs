@@ -34,9 +34,8 @@
 //! new report, a new scan and the window's close) and its findings join the list. Growth and
 //! the space the scan can't see are read after the report, off the UI thread.
 //!
-//! Deliberately not here: Ask the AI (its tab says it is not available here) and what the AI
-//! proposes in Remembered (rules and cleaners to approve), Restart as
-//! administrator, the review's Scan again and the result's Find more with AI.
+//! The Ask the AI pane gives the configured provider context from this scan. Model suggestions
+//! enter the normal review flow only when the user chooses them.
 //!
 //! Dropped (user, 2026-12-10): 1.0.16's "Save as a script instead...". An exported script can't
 //! be made as safe as Sprawl's own clean-up, so the port has no control or link for it.
@@ -71,6 +70,7 @@ use sprawl_shell::cleanup_logic::{enough_ticks, key, needs_admin, safe_ticks, st
 use sprawl_shell::settings::Settings;
 
 use crate::clean_flow::{self, Active, Origin};
+use crate::ask_ai;
 use crate::cleaners_page::CleanersPage;
 use crate::flow_draw::{FlowHit, RunView};
 use crate::tabs::{Background, Body, Frame, Picture, Took};
@@ -79,7 +79,6 @@ use crate::tabs::{Background, Body, Frame, Picture, Took};
 pub type Shared = Rc<RefCell<CleanersPage>>;
 
 /// What the Ask the AI tab says, and the rail entries this step leaves out.
-pub const NOT_HERE_AI: &str = sprawl_shell::later::AI;
 /// What Remembered says over the folders Sprawl compressed (1.0.16's words).
 pub const COMPRESSED_HEAD: &str = "Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive.";
 /// What the Not seen by the scan group says when the space isn't worked out (1.0.16 works it out
@@ -204,6 +203,8 @@ pub enum Hit {
     Why(String),
     PaneDetails,
     PaneAsk,
+    Ai(ask_ai::Hit),
+    RuleProposal(crate::ai_proposals::Decision),
     /// The details' "Clean up just this...".
     CleanOne,
     ShowCommand,
@@ -277,6 +278,14 @@ impl From<FlowHit> for Hit {
     fn from(h: FlowHit) -> Hit {
         Hit::Flow(h)
     }
+}
+
+impl From<ask_ai::Hit> for Hit {
+    fn from(hit: ask_ai::Hit) -> Self { Self::Ai(hit) }
+}
+
+impl From<crate::ai_proposals::Decision> for Hit {
+    fn from(decision: crate::ai_proposals::Decision) -> Self { Self::RuleProposal(decision) }
 }
 
 /// A group with its rows, in order.
@@ -472,6 +481,10 @@ pub struct AdvisorPage {
     pub sel: Option<Pick>,
     /// The pane's Ask the AI tab is on show.
     pub ask: bool,
+    pub ai: ask_ai::Pane,
+    ai_out: Option<Took>,
+    ai_finding_keys: Vec<String>,
+    checked_rules_gen: Option<u64>,
     /// The picked finding's command is shown.
     pub show_command: bool,
     pub folded: HashSet<Group>,
@@ -621,6 +634,10 @@ impl AdvisorPage {
             entry: Entry::All,
             sel: None,
             ask: false,
+            ai: ask_ai::Pane::new("Ask about this scan"),
+            ai_out: None,
+            ai_finding_keys: Vec::new(),
+            checked_rules_gen: None,
             show_command: false,
             folded: [Group::Build].into_iter().collect(),
             sort: Sort::default(),
@@ -757,6 +774,7 @@ impl AdvisorPage {
             // an analysis begun before a filter came on is dropped: it would install advice
             // under the filter
             if blocked.is_some() {
+                self.ai.invalidate(None);
                 if let Some(a) = self.analysing.take() {
                     a.progress.cancel();
                 }
@@ -781,6 +799,7 @@ impl AdvisorPage {
             return;
         }
         self.whole = whole.cloned();
+        self.ai.invalidate(None);
         if let Some(a) = self.analysing.take() {
             a.progress.cancel();
         }
@@ -812,6 +831,7 @@ impl AdvisorPage {
             return;
         }
         let Some(tree) = self.whole.clone() else { return };
+        self.ai.invalidate(None);
         if let Some(a) = self.analysing.take() {
             a.progress.cancel();
         }
@@ -925,6 +945,7 @@ impl AdvisorPage {
             self.extras_done = false;
             self.growth_lens = None;
             self.report = Some(r);
+            self.checked_rules_gen = Some(rules_gen);
             self.analysed = Some(a.tree);
             self.checked_at = Some(SystemTime::now());
             let world = self.world();
@@ -1510,8 +1531,12 @@ impl AdvisorPage {
                     self.folded.insert(g);
                 }
             }
-            Hit::PaneDetails => self.ask = false,
-            Hit::PaneAsk => self.ask = true,
+            Hit::PaneDetails => { self.ask = false; self.ai.hide_input(); self.side_scroll = 0.0; }
+            Hit::PaneAsk => { self.ask = true; self.side_scroll = 0.0; }
+            Hit::Ai(hit) => self.ai_action(hit),
+            Hit::RuleProposal(decision) => {
+                self.note = Some(self.cl.borrow_mut().review_ai_proposal(&decision));
+            }
             Hit::CleanOne => {
                 if !self.owed_before_cleaning() {
                     self.review_one();
@@ -2003,6 +2028,7 @@ impl AdvisorPage {
     /// screen only), and what the window must do. Called on the window's wakes.
     pub fn background_poll(&mut self) -> Background {
         let mut b = Background { redraw: self.poll_analysis(), ..Background::default() };
+        b.redraw |= self.poll_ai();
         b.redraw |= self.poll_extras();
         b.redraw |= self.poll_dupes();
         let ended = self.uncompress_take();
@@ -2510,6 +2536,9 @@ impl AdvisorPage {
     /// What the page hands the window after an event (`took`: the page used it): a tab to show,
     /// the direct Delete a press on "Delete..." asked for, or only whether it was used.
     pub fn handed_on(&mut self, took: bool) -> Took {
+        if let Some(out) = self.ai_out.take() {
+            return out;
+        }
         if let Some(tab) = self.take_tab() {
             return Took::Tab(tab);
         }
@@ -2780,7 +2809,25 @@ impl Body for AdvisorPage {
 
     fn box_has_keyboard(&self) -> bool {
         // its goal box draws its own caret (no `typing`), and takes the keys as `event` does
-        (self.goal_focused || self.pref_focused) && !self.sheet_open()
+        (self.ai.focused || self.goal_focused || self.pref_focused) && !self.sheet_open()
+    }
+
+    fn typing(&self) -> Option<Rect> {
+        self.ai.typing().filter(|_| self.ask && !self.sheet_open())
+    }
+
+    fn ime_rect(&self) -> Option<Rect> {
+        self.typing().and_then(|_| self.ai.ime_rect())
+    }
+
+    fn caret(&mut self, anim: &mut mdshared_ui::anim::Animator, blink: Option<std::time::Duration>, focused: bool) -> bool {
+        self.ai.caret(anim, blink, focused)
+    }
+
+    fn owns_timer(&self, name: &str) -> bool { name == ask_ai::TIMER }
+
+    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
+        name == ask_ai::TIMER && self.ai.timer(cx)
     }
 
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
@@ -2795,6 +2842,17 @@ impl Body for AdvisorPage {
         if self.settle_shown(f) {
             cx.request_redraw_all();
         }
+        if self.ask && !self.sheet_open() {
+            if let Some(send) = self.ai.input_event(cx, event, f.focused) {
+                self.goal_focused = false;
+                self.pref_focused = false;
+                if send { self.ai_action(ask_ai::Hit::Send); }
+                self.touch();
+                cx.request_redraw_all();
+                return self.handed_on(true);
+            }
+        }
+        if matches!(event, Event::Press { .. }) { self.ai.focused = false; }
         // the goal box has its own keys and caret while it has the keyboard, and a press on it
         let on_box = matches!(event, Event::Press { x, y, .. } if self.geo.goal.contains(*x, *y));
         let enter = matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter));
@@ -2859,12 +2917,14 @@ impl Body for AdvisorPage {
 
     fn leave(&mut self) {
         self.hide();
+        self.ai.cancel();
         self.visible = false;
         self.goal_focused = false;
         self.pref_focused = false;
     }
 
     fn hide(&mut self) {
+        self.ai.hide_input();
         self.sort_dd.close();
         self.show_dd.close();
         self.more_dd.close();
@@ -2927,12 +2987,28 @@ impl Body for AdvisorPage {
         self.act(&Hit::Rail(Entry::Growth));
     }
 
+    fn show_ai_proposals(&mut self) {
+        self.act(&Hit::Rail(Entry::Remembered));
+        self.list_scroll = 0.0;
+    }
+
+    fn clear_ai_conversation(&mut self) {
+        self.ai.clear();
+        self.ai_finding_keys.clear();
+        self.touch();
+    }
+
+    fn ai_settings_changed(&mut self) {
+        self.ai.cancel();
+        self.touch();
+    }
+
     fn menu_open(&self) -> bool {
-        self.dropdown_open()
+        self.dropdown_open() || self.ai.input.menu_open()
     }
 
     fn menu_bounds(&self) -> Option<Rect> {
-        self.dropdown_bounds()
+        self.ai.input.edit_menu_bounds().or_else(|| self.dropdown_bounds())
     }
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
@@ -2940,6 +3016,7 @@ impl Body for AdvisorPage {
         mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.sort_dd, area);
         mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.show_dd, area);
         mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.more_dd, area);
+        self.ai.input.draw_menu(p, &pal, area);
     }
 
     fn take_said(&mut self) -> Option<String> {
@@ -3004,6 +3081,27 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn ai_settings_changed(&mut self) {
+        self.0.borrow_mut().ai_settings_changed();
+    }
+    fn ai_notes(&mut self) -> Option<usize> {
+        let mut cl = self.0.borrow_mut();
+        cl.memory_ready().then(|| cl.memory.model_notes())
+    }
+
+    fn forget_ai_notes(&mut self) -> Option<Result<usize, String>> {
+        Some(self.0.borrow_mut().forget_ai_notes())
+    }
+
+    fn clear_ai_conversation(&mut self) {
+        self.0.borrow_mut().clear_ai_conversation();
+    }
+    fn show_ai_proposals(&mut self) {
+        let mut cl = self.0.borrow_mut();
+        cl.act(&crate::cleaners_page::Hit::Rail(crate::cleaners_page::Entry::Proposed));
+        cl.list_scroll = 0.0;
+    }
+
     fn community_status(&mut self) -> Option<String> {
         self.0.borrow_mut().community_status()
     }
@@ -3171,6 +3269,7 @@ impl Body for CleanersTab {
 
 mod more;
 mod remembered;
+mod ai;
 pub use more::{more_dropdown, show_dropdown, sort_dropdown, DupeRun, Extra, Extras, MoreAct, PlansMemo, GOAL_CHANGED};
 
 #[cfg(test)]

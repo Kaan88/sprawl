@@ -728,7 +728,18 @@ fn driven(args: &[String], tree_file: PathBuf, out_path: Option<PathBuf>, mode: 
     };
     let mut facts = Facts::gather();
     facts.attach_usage(&tree);
-    let out = out_path.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    // Keep the parent pinned and open or create the effects file through that handle.
+    // The in-app worker already creates its file. A separate invocation can name a new file.
+    let local_out = out_path.as_deref().and_then(|p| sprawl_core::local::lexical(p).ok());
+    let held = local_out.as_deref().and_then(|p| p.parent()).and_then(|p| sprawl_core::local::directory(p).ok());
+    let out = held.as_ref().zip(local_out.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str())).and_then(|(parent, name)| {
+        use sprawl_core::local::{APPEND_DATA, Disposition, Kind, READ_ATTRIBUTES, SHARE_READ, SHARE_WRITE};
+        parent.open_in(name, APPEND_DATA | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, Disposition::OpenOrCreate, Kind::File, true).ok()
+    });
+    if out_path.is_some() && out.is_none() {
+        for call in recv { let _ = call.reply.send(Err("Sprawl couldn't open the scan's effects file.".into())); }
+        return;
+    }
     let model = arg(args, "--model").unwrap_or_else(|| "claude-code".into());
     // read only: this process never renames or rewrites the user's memory
     let memory = Memory::load_readonly();

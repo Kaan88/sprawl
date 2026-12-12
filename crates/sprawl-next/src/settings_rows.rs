@@ -42,6 +42,7 @@ pub enum Act {
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
     RestoreDefaults,
     Ai(AiAction),
+    AiData(crate::settings_ai_data::Action),
     /// Copy the command that adds Sprawl to Claude Code.
     CopyMcpSetup,
     /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
@@ -52,7 +53,6 @@ pub enum Act {
 /// What the row of a button that is not wired says, by the WinUI function it waits for.
 pub fn unwired_reason(why: &str) -> &'static str {
     match why.split(':').next().unwrap_or(why) {
-        "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
         "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
         _ => crate::settings_data::RETURNS_IN_2_1,
     }
@@ -625,9 +625,15 @@ impl<'a> Rows<'a> {
             }
             "ai" => self.ai(),
             "aiLog" => {
-                self.action(Act::NotWired("PfB_logOpen: open the request log"), p.label, "Open", &env.log);
-                self.action(Act::NotWired("PfB_logClear: clear the request log"), "Clear the request log", "Clear", "");
-                self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
+                use crate::settings_ai_data::Action;
+                let open = self.action(Act::AiData(Action::OpenLog), p.label, "Open", &env.log);
+                let clear = self.action(Act::AiData(Action::ClearLog), "Clear the request log", "Clear", "");
+                let forget = self.action(Act::AiData(Action::Forget), "Folder labels and pending proposals", "Forget what the AI said", &env.labels);
+                if env.ai_log.is_none() || self.d.store == crate::settings_data::Store::Never {
+                    for id in [open, clear, forget] {
+                        self.mark(id, Mark::Disabled(crate::settings_ai_data::UNAVAILABLE.into()));
+                    }
+                }
             }
             "mcp" => {
                 self.action(Act::CopyMcpSetup, p.label, "Copy setup command", p.help);

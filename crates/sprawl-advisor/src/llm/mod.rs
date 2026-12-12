@@ -176,13 +176,38 @@ impl Chat for Metered {
     }
 }
 
+thread_local! {
+    static REQUEST_STOP: std::cell::RefCell<Option<Stop>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_request_stop<T>(stop: Stop, request: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Stop>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REQUEST_STOP.with(|flag| flag.replace(self.0.take()));
+        }
+    }
+    let _reset = Reset(REQUEST_STOP.with(|flag| flag.replace(Some(stop))));
+    request()
+}
+
+fn request_gate() -> Result<(), String> {
+    if REQUEST_STOP.with(|flag| flag.borrow().as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))) {
+        return Err(STOPPED.into());
+    }
+    if crate::offline() { return Err(crate::OFFLINE_MSG.into()); }
+    Ok(())
+}
+
 /// POST JSON and read the answer as server-sent events, each `data:` payload going to
 /// `event` as it arrives. Retried like [`post_json`] while nothing has arrived yet.
 pub(crate) fn post_events(url: &str, headers: &[(&str, String)], body: &Value, timeout: Duration, event: &mut dyn FnMut(&str)) -> Result<(), String> {
+    request_gate()?;
     let text = body.to_string();
     log_request(&format!("POST {url} (streamed)"), &text);
     let mut wait = 4;
     for attempt in 0..3 {
+        request_gate()?;
         let mut sse = http::Sse::default();
         let mut got = false;
         let r = http::post_stream(url, headers, text.as_bytes(), timeout, &mut |bytes| {
@@ -241,6 +266,17 @@ pub trait Chat {
 pub type Sink = Box<dyn FnMut(&str)>;
 
 static MCP_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SAVED_KEYS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sprawl Next uses the credentials saved by its provider editor.
+pub fn use_saved_api_keys_only() {
+    SAVED_KEYS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn env_api_key(name: &str) -> Option<String> {
+    if SAVED_KEYS_ONLY.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    std::env::var(name).ok()
+}
 
 /// The program that serves `--mcp` (the app sets it to itself), so Claude Code can be given
 /// Sprawl's tools.
@@ -262,12 +298,15 @@ pub fn request_log_path() -> Option<PathBuf> {
     advisor_dir().map(|d| d.join("requests.log"))
 }
 
+static LOG_EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Append one outgoing request to the log (kept under 20 MB: the old half moves to `.old`).
 /// Through checked handles, also when elevated: the folders on the way are held, the log is
 /// opened as itself (a link at its name is refused, never followed) with one name only, and
 /// it is renamed through its handle.
 pub(crate) fn log_request(what: &str, body: &str) {
-    if crate::read_only() { return; }
+    let _edit = LOG_EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    if request_gate().is_err() { return; }
     let Some(d) = advisor_dir() else { return };
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let _ = crate::store::append_checked(&d, "requests.log", 20 << 20, "requests.log.old", |f| {
@@ -279,19 +318,41 @@ pub(crate) fn log_request(what: &str, body: &str) {
 pub fn clear_request_log() -> std::io::Result<()> {
     crate::require_write()?;
     let Some(d) = advisor_dir() else { return Ok(()) };
+    clear_request_log_in(&d)
+}
+
+fn clear_request_log_in(d: &std::path::Path) -> std::io::Result<()> {
+    let _edit = LOG_EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = Ok(());
     for name in ["requests.log", "requests.log.old", "requests.old"] {
-        if let Err(e) = crate::store::remove_checked(&d, name) { result = Err(e); }
+        if let Err(e) = crate::store::remove_checked(d, name) { result = Err(e); }
     }
     result
 }
 
+#[cfg(test)]
+#[test]
+fn clear_request_log_removes_the_current_and_rotated_files_only() {
+    let parent = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-ai-log").unwrap();
+    let dir = sprawl_core::local::OwnedDir::create_in(parent.path(), "advisor").unwrap();
+    let logs = ["requests.log", "requests.log.old", "requests.old"];
+    for name in logs.into_iter().chain(["memory.toml"]) {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    clear_request_log_in(dir.path()).unwrap();
+    assert!(logs.iter().all(|name| !dir.path().join(name).exists()));
+    assert_eq!(std::fs::read_to_string(dir.path().join("memory.toml")).unwrap(), "memory.toml");
+    clear_request_log_in(dir.path()).unwrap();
+}
+
 /// POST JSON and parse the JSON answer. Retries twice on rate limits and server errors.
 pub(crate) fn post_json(url: &str, headers: &[(&str, String)], body: &Value, timeout: Duration) -> Result<Value, String> {
+    request_gate()?;
     let text = body.to_string();
     log_request(&format!("POST {url}"), &text);
     let mut wait = 4;
     for attempt in 0..3 {
+        request_gate()?;
         match http::post(url, headers, text.as_bytes(), timeout) {
             Ok(r) if (200..300).contains(&r.status) => {
                 return serde_json::from_str(&r.body).map_err(|e| format!("the answer isn't JSON ({e}): {}", short(&r.body)));

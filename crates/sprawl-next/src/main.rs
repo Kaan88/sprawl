@@ -94,6 +94,9 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod advisor_draw;
+mod ask_ai;
+mod ask_ai_draw;
+mod ai_proposals;
 mod advisor_more_draw;
 mod advisor_remembered_draw;
 mod advisor_page;
@@ -152,6 +155,7 @@ pub(crate) mod views_body;
 pub(crate) mod settings_data;
 mod settings_host;
 mod settings_ai;
+mod settings_ai_data;
 mod setup;
 #[allow(dead_code)]
 pub(crate) mod settings_page;
@@ -4899,6 +4903,33 @@ impl Next {
                 cx.request_redraw_all();
                 true
             }
+            Took::AiSetup => {
+                self.open_settings(cx, sprawl_shell::prefs::Sec::Ai);
+                true
+            }
+            Took::AiReview { cleaners } => {
+                let tab = if cleaners { page::CLEANERS_TAB } else { page::ADVISOR_TAB };
+                self.show_tab(cx, tab);
+                if let Some(body) = self.page.slots[tab].body() { body.show_ai_proposals(); }
+                cx.request_redraw_all();
+                true
+            }
+            Took::AiFilter(filter) => {
+                if self.page.tree.is_none() || self.page.header.job.is_some() {
+                    self.page.said = Some("Scan a drive or folder before applying a map filter.".into());
+                } else {
+                    match if filter.is_empty() { Ok(filter) } else { sprawl_shell::search_logic::filter_word(&filter) } {
+                        Ok(pattern) => {
+                            self.page.filter.field_mut().set_text(&pattern);
+                            self.apply_filter(false);
+                            self.show_tab(cx, page::TREE_TAB);
+                        }
+                        Err(why) => self.page.said = Some(why),
+                    }
+                }
+                cx.request_redraw_all();
+                true
+            }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
                 self.open_row_menu(self.view_target(surface, paths, picked, on_scan), x, y, by_key);
@@ -7154,6 +7185,7 @@ fn main() {
     if policy.profile {
         sprawl_advisor::use_offline_check(|| Settings::load().offline());
         sprawl_advisor::config::record_key_host();
+        sprawl_advisor::llm::use_saved_api_keys_only();
         app.ai_io = Some(settings_ai::Io::SYSTEM);
         if let Ok(exe) = std::env::current_exe() {
             sprawl_advisor::llm::set_mcp_exe(exe);

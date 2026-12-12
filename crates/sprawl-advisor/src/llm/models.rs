@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::http;
-use crate::config::{self, AiConfig, Detected, Provider};
+use crate::config::{AiConfig, Detected, Provider};
 
 /// The current Claude models, for Claude Code: its CLI has no way to list them.
 pub const CLAUDE: [&str; 4] = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"];
@@ -56,9 +56,8 @@ pub fn list(provider: Provider, base_url: &str, typed: Option<&str>) -> Result<V
         Provider::Anthropic => {
             let key = match typed {
                 Some(_) => typed,
-                None => config::read_key(provider).map_err(|_| "Couldn't read the saved API key from Windows Credential Manager.")?,
-            }.or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty()).ok_or("enter an API key first")?;
+                None => super::agent::anthropic_key()?,
+            }.ok_or("enter an API key first")?;
             ("https://api.anthropic.com/v1/models?limit=1000".to_string(), vec![("x-api-key", key), ("anthropic-version", super::anthropic::VERSION.to_string())], false)
         }
         Provider::OpenAi => {

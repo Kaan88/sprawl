@@ -76,6 +76,12 @@ fn wizard_config(settings: &Settings) -> AiConfig {
     }
 }
 
+pub(crate) fn saved_config() -> Result<AiConfig, String> {
+    AiConfig::load_existing()
+        .map(|cfg| cfg.unwrap_or_else(|| wizard_config(&Settings::load())))
+        .map_err(|e| format!("Couldn't read the saved AI settings ({e})."))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Field { Provider, Saved, Name, Service, Address, Key, Model, ModelList, Effort }
 
