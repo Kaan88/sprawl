@@ -856,6 +856,17 @@ pub fn treemap(tree: &Tree, start: usize, bounds: Rect, min_side: f64, max_tiles
 }
 
 #[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1066,15 +1077,4 @@ pub fn local_time(t: SystemTime) -> String {
 /// A time as local [year, month, day, hour, minute, second].
 pub fn local_parts(t: SystemTime) -> Option<[u16; 6]> {
     csv::local_parts(system_to_filetime(t))
-}
-
-#[cfg(test)]
-pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
-
-#[cfg(test)]
-impl Drop for TestCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
