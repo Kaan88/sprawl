@@ -944,6 +944,7 @@ mod tests {
     #[test]
     fn scan_totals_and_stats() {
         let dir = std::env::temp_dir().join(format!("sprawl-core-test-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(dir.clone());
         let sub = dir.join("sub");
         fs::create_dir_all(&sub).unwrap();
         fs::write(dir.join("a.txt"), vec![0u8; 100]).unwrap();
@@ -979,7 +980,6 @@ mod tests {
         let area: f64 = tiles.iter().map(|t| t.rect.area()).sum();
         assert!(close(area, 4500.0));
 
-        // Leaves the temp folder in place: deleting is left to the system's temp cleanup.
     }
 
     #[test]
@@ -1008,6 +1008,7 @@ mod tests {
     #[test]
     fn scan_many_and_subtree() {
         let base = std::env::temp_dir().join(format!("sprawl-core-many-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(base.clone());
         let (a, b) = (base.join("a"), base.join("b"));
         fs::create_dir_all(a.join("inner")).unwrap();
         fs::create_dir_all(&b).unwrap();
@@ -1065,4 +1066,15 @@ pub fn local_time(t: SystemTime) -> String {
 /// A time as local [year, month, day, hour, minute, second].
 pub fn local_parts(t: SystemTime) -> Option<[u16; 6]> {
     csv::local_parts(system_to_filetime(t))
+}
+
+#[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

@@ -646,6 +646,7 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with(r#""C:\Program Files\readme.txt",1234,4096,"#) && l.ends_with(",32,0,0")));
 
         let path = temp("rt.csv");
+        let _cleanup = crate::TestCleanup(path.clone());
         std::fs::write(&path, &out).unwrap();
         let p = Progress::new();
         let back = load_csv(&path, &p).unwrap();
@@ -670,6 +671,7 @@ mod tests {
             D:\\a\\two.dat,150,4096,,32,0,0\r\n\
             \"\\\\?\\D:\\c\\three.txt\",50,0,2026/01/02 03:04:05,32,0,0\r\n";
         let path = temp("wt.csv");
+        let _cleanup = crate::TestCleanup(path.clone());
         std::fs::write(&path, csv).unwrap();
         let t = load_csv(&path, &Progress::new()).unwrap();
         assert_eq!(t.root_path, PathBuf::from(r"D:\"));
@@ -718,6 +720,7 @@ mod tests {
     fn an_overlong_line_stops_the_import() {
         // review P3-6: a planted file with no newline must not be read into memory whole
         let path = temp("long.csv");
+        let _cleanup = crate::TestCleanup(path.clone());
         let long = format!("\"C:\\{}.txt\",2\r\n", "b".repeat(MAX_LINE));
         std::fs::write(&path, format!("File Name,Size\r\n\"C:\\a.txt\",1\r\n{long}")).unwrap();
         let e = load_csv(&path, &Progress::new()).unwrap_err();
@@ -748,6 +751,7 @@ mod tests {
 
         // and such a row is skipped on the way back in, as an implausible path
         let path = temp("control.csv");
+        let _cleanup = crate::TestCleanup(path.clone());
         std::fs::write(&path, &out).unwrap();
         let back = load_csv(&path, &Progress::new()).unwrap();
         assert_eq!(back.nodes[ROOT].files, t.nodes[ROOT].files - 1);

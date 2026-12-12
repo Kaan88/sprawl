@@ -999,6 +999,7 @@ mod tests {
     #[test]
     fn a_file_is_measured_on_itself_compressed_or_not() {
         let dir = std::env::temp_dir().join(format!("sprawl-on-disk-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("plain.bin");
@@ -1036,6 +1037,7 @@ mod tests {
             assert!(remote_spelling(bad).is_none(), "{bad}");
         }
         let root = std::env::temp_dir().join(format!("sprawl-local-pin-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(root.clone());
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("manifest"), b"bounded").unwrap();
         let pinned = file(&root.join("manifest"), 100).unwrap();

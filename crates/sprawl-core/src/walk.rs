@@ -738,13 +738,14 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
+    fn temp_dir(tag: &str) -> (std::path::PathBuf, crate::TestCleanup) {
         let dir = std::env::temp_dir().join(format!("sprawl-walk-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let cleanup = crate::TestCleanup(dir.clone());
         fs::create_dir_all(&dir).unwrap();
         // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
         // the long way: the test's own paths must say it the same way
-        crate::canonical_root(&dir)
+        (crate::canonical_root(&dir), cleanup)
     }
 
     #[test]
@@ -761,7 +762,7 @@ mod tests {
 
     #[test]
     fn interactive_inventory_does_not_probe_every_plain_file() {
-        let dir = temp_dir("inventory-probes");
+        let (dir, _cleanup) = temp_dir("inventory-probes");
         let path = dir.join("busy.bin");
         fs::write(&path, vec![7u8; 8192]).unwrap();
         let progress = Progress::new();
@@ -784,7 +785,7 @@ mod tests {
 
     #[test]
     fn pinned_inventory_for_mcp_does_not_probe_plain_files() {
-        let dir = temp_dir("mcp-inventory-probes");
+        let (dir, _cleanup) = temp_dir("mcp-inventory-probes");
         fs::create_dir(dir.join("nested")).unwrap();
         fs::write(dir.join(r"nested\plain.bin"), [7; 8192]).unwrap();
         let progress = Progress::new();
@@ -800,7 +801,7 @@ mod tests {
     fn an_inventory_knows_which_file_each_entry_is() {
         // Astra 1.0.2 round 3, S1 #3: the clean-up tells the item scanned from another one put
         // at its path by the id the scan saw there
-        let dir = temp_dir("ids");
+        let (dir, _cleanup) = temp_dir("ids");
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("a.bin"), b"a").unwrap();
         let t = inventory(&dir, &Progress::new()).unwrap();
@@ -859,6 +860,7 @@ mod tests {
     #[test]
     fn a_folder_reached_through_a_junction_is_not_listed() {
         let base = std::env::temp_dir().join(format!("sprawl-walk-swap-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(base.clone());
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real").join("inner")).unwrap();
         std::fs::write(base.join("real").join("inner").join("secret.txt"), b"x").unwrap();
@@ -888,7 +890,7 @@ mod tests {
 
     #[test]
     fn excluded_scopes_are_not_enumerated_or_counted() {
-        let dir = temp_dir("excluded");
+        let (dir, _cleanup) = temp_dir("excluded");
         fs::create_dir_all(dir.join("skip/deep")).unwrap();
         fs::create_dir_all(dir.join("skip-other")).unwrap();
         fs::write(dir.join("skip/deep/secret"), vec![0u8; 100]).unwrap();
@@ -917,7 +919,7 @@ mod tests {
 
     #[test]
     fn walk_matches_std_scan() {
-        let dir = temp_dir("agree");
+        let (dir, _cleanup) = temp_dir("agree");
         // A few levels, many files, some empty folders.
         for a in 0..5 {
             let da = dir.join(format!("dir{a}"));
@@ -983,7 +985,7 @@ mod tests {
 
     #[test]
     fn junctions_are_not_followed() {
-        let dir = temp_dir("junction");
+        let (dir, _cleanup) = temp_dir("junction");
         let target = dir.join("target");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("big.bin"), vec![0u8; 5000]).unwrap();
@@ -1013,7 +1015,7 @@ mod tests {
 
     #[test]
     fn deep_paths_beyond_max_path() {
-        let dir = temp_dir("deep");
+        let (dir, _cleanup) = temp_dir("deep");
         let mut p = long_path(&dir);
         let seg: Vec<u16> = "\\abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz".encode_utf16().collect();
         for _ in 0..6 {
@@ -1043,7 +1045,7 @@ mod tests {
     #[test]
     fn allocated_comes_from_the_listing_when_it_has_one() {
         // review P3-4: a sparse file takes far less than its length rounded up to a cluster
-        let dir = temp_dir("allocated");
+        let (dir, _cleanup) = temp_dir("allocated");
         let sparse = dir.join("sparse.bin");
         fs::write(&sparse, b"").unwrap();
         let made = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&sparse).output().is_ok_and(|o| o.status.success());
@@ -1083,7 +1085,7 @@ mod tests {
 
     #[test]
     fn listing_by_name_has_no_allocation_size() {
-        let dir = temp_dir("by-name");
+        let (dir, _cleanup) = temp_dir("by-name");
         fs::write(dir.join("a.bin"), vec![0u8; 9000]).unwrap();
         // SAFETY: WIN32_FIND_DATAW is plain old data; all-zero is a valid value.
         let mut find: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
@@ -1129,7 +1131,7 @@ mod tests {
 
     #[test]
     fn single_file_and_cancel() {
-        let dir = temp_dir("single");
+        let (dir, _cleanup) = temp_dir("single");
         let f = dir.join("one.txt");
         fs::write(&f, b"abc").unwrap();
         let t = walk(&f, &Progress::new()).unwrap();

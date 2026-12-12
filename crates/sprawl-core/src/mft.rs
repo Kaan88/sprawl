@@ -1813,6 +1813,7 @@ mod tests {
         place(&mut img, 60, simple(60, 1, 0, 20, 1, "deleted.txt", 0).finish(12));
 
         let path = std::env::temp_dir().join(format!("sprawl-mft-image-{}.img", std::process::id()));
+        let _cleanup = crate::TestCleanup(path.clone());
         std::fs::write(&path, &img).unwrap();
         let p = Progress::new();
         let res = read_mft_device(&wide(path.as_os_str()), "X:", &p, Some(ROOT_FRN), 4 * CL);
@@ -1845,6 +1846,7 @@ mod tests {
         // with a skipped file: its type and size never reach the live table (Astra's case),
         // the tree leaves it out, and a skipped root comes back empty
         let path = std::env::temp_dir().join(format!("sprawl-mft-image-x-{}.img", std::process::id()));
+        let _cleanup = crate::TestCleanup(path.clone());
         std::fs::write(&path, &img).unwrap();
         let p = Progress::with_exclusions(&[PathBuf::from(r"X:\Users\big.bin")]);
         let res = read_mft_device(&wide(path.as_os_str()), "X:", &p, None, 4 * CL);
@@ -1881,6 +1883,7 @@ mod tests {
         b.data_nonresident("", 8, 0, 0, 0, &[0x11, 0x08, 0x28]);
         place(&mut img2, 2, b.finish(14));
         let path = std::env::temp_dir().join(format!("sprawl-mft-image-frag-{}.img", std::process::id()));
+        let _cleanup = crate::TestCleanup(path.clone());
         std::fs::write(&path, &img2).unwrap();
         let p = Progress::new();
         let res = read_mft_device(&wide(path.as_os_str()), "X:", &p, None, 4 * CL);
