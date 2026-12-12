@@ -64,6 +64,7 @@ use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Remedy, Risk};
 use sprawl_core::{Progress, Tree};
 use sprawl_shell::advisor_logic::{Only, Sort};
+use crate::advisor_uninstall::{self, Handoff};
 use sprawl_shell::advisor_report::{analyse, analyse_sealed, Report};
 use sprawl_shell::cleaners_rows::goal_may_pick;
 use sprawl_shell::cleanup_logic::{enough_ticks, key, needs_admin, safe_ticks, still_tickable, untickable};
@@ -207,6 +208,7 @@ pub enum Hit {
     CleanOne,
     ShowCommand,
     Explorer,
+    Uninstall(Pick, Handoff),
     /// The "As administrator" group's Restart as administrator.
     RestartAdmin,
     /// The details' direct "Delete..." (a finding with no runnable remedy).
@@ -566,6 +568,8 @@ pub struct AdvisorPage {
     /// The direct "Delete..." of the picked finding was pressed: (its row's node, its path), for
     /// the window's manual Delete (1.0.16's "AdvDelete").
     want_delete: Option<(usize, PathBuf)>,
+    uninstaller: String,
+    uninstall_io: advisor_uninstall::Io,
     /// A report arrived under a Cleaners run or its result: its ticks are set once that is gone
     /// (the result's held privacy ticks are the Cleaners read's, for Check again).
     ticks_owed: bool,
@@ -674,6 +678,8 @@ impl AdvisorPage {
             want_tab: None,
             want_restart: false,
             want_delete: None,
+            uninstaller: String::new(),
+            uninstall_io: advisor_uninstall::Io::SYSTEM,
             ticks_owed: false,
             question: ask_dialog,
             owner: None,
@@ -1534,6 +1540,14 @@ impl AdvisorPage {
                 }
                 return false;
             }
+            Hit::Uninstall(pick, handoff) => {
+                if self.ask || self.sealed() || self.sel.as_ref() != Some(&pick) || self.uninstall_action().as_ref() != Some(&handoff) {
+                    return false;
+                }
+                if let Some(report) = &self.report {
+                    self.note = handoff.run(report, self.owner, self.question, self.uninstall_io);
+                }
+            }
             Hit::Delete => {
                 // only while the picked finding offers it, by the report on show
                 self.want_delete = self.direct_delete_target();
@@ -1972,6 +1986,14 @@ impl AdvisorPage {
             Row::Finding(i) => r.findings.get(i).map(|f| (f, None)),
             Row::Held(i) => r.held.get(i).map(|(f, why)| (f, Some(why.as_str()))),
         }
+    }
+
+    pub fn uninstall_action(&self) -> Option<Handoff> {
+        let (finding, held) = self.sel_finding()?;
+        if held.is_some() {
+            return None;
+        }
+        Handoff::for_finding(finding, self.report.as_ref()?, &self.uninstaller)
     }
 
     /// The clean-up's progress and end (whichever page started it), the report's arrival (on
@@ -2856,6 +2878,7 @@ impl Body for AdvisorPage {
     fn apply_settings(&mut self, settings: &Settings) {
         // Settings > Cleaning, "Send my own files to the Recycle Bin", is the Cleaners page's
         self.cl.borrow_mut().recycle_on = settings.bool("recycleOwn") != Some(false);
+        self.uninstaller = settings.get("uninstaller").unwrap_or_default().to_owned();
         self.touch();
     }
 

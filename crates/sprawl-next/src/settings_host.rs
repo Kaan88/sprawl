@@ -522,6 +522,14 @@ impl Next {
                 let next = self.theme_io_effect(out, owner);
                 return self.settings_effect(cx, next);
             }
+            Outcome::BrowseUninstaller => {
+                self.let_go(cx);
+                let owner = crate::winicon::hwnd(cx.window()).unwrap_or(0);
+                let path = sprawl_shell::dialogs::pick_uninstaller(owner);
+                if let Some(sp) = &mut self.settings_open {
+                    sp.uninstaller_browsed(path);
+                }
+            }
             Outcome::AskPutBack(_) | Outcome::PutBack(_) | Outcome::ClearRecent => unreachable!("handled by route_settings_outcome"),
             Outcome::Open(Act::OpenBrowserBackups) => {
                 let said = browser_backups_said(sprawl_shell::reg_backups::browser_backup_folder(), |dir| std::process::Command::new(explorer()).arg(dir).spawn().map(|_| ()));

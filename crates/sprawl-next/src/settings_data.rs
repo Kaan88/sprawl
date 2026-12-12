@@ -172,12 +172,10 @@ impl Default for AdminIo {
 }
 
 /// Permissions changed in Settings only while Sprawl runs as administrator.
-pub const ADMIN_LIVE: [&str; 3] = ["adminShellMenu", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
+pub const ADMIN_LIVE: [&str; 4] = ["adminShellMenu", crate::advisor_uninstall::PERMISSION, "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
-/// The permissions whose features return in Sprawl 2.1 (handing an application to the
-/// uninstaller, Claude Code and Codex): their saved value is shown
-/// and kept, and nothing here grants them.
-pub const ADMIN_LATER: [&str; 2] = ["adminHandOff", "adminClaudeCode"];
+/// The permission for Claude Code and Codex. Settings shows its saved value.
+pub const ADMIN_LATER: [&str; 1] = ["adminClaudeCode"];
 
 /// Why a permission whose feature returns in 2.1 is fixed.
 pub const RETURNS_IN_2_1: &str = sprawl_shell::later::PERMISSIONS;
@@ -565,7 +563,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
 /// The five permissions: kept in the store only an administrator can write
 /// (`sprawl_shell::admin_store`), not in the settings file. (Always run as administrator is an
 /// ordinary setting of the file.)
-pub const ADMIN: [&str; 5] = ["adminShellMenu", "adminHandOff", "adminClaudeCode", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
+pub const ADMIN: [&str; 5] = ["adminShellMenu", crate::advisor_uninstall::PERMISSION, "adminClaudeCode", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
 pub fn is_admin(key: &str) -> bool {
     ADMIN.contains(&key)
@@ -579,7 +577,7 @@ pub fn is_admin(key: &str) -> bool {
 ///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "uninstaller")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai")
         || key == "searchColumns"
 }
 
@@ -596,7 +594,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
-        "uninstaller" => sprawl_shell::later::UNINSTALLER,
         "ai" => sprawl_shell::later::AI,
         _ => RETURNS_IN_2_1,
     }
@@ -987,8 +984,8 @@ impl Draft {
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
     /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: community
-    /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
-    /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
+    /// cleaners, Search's columns, the AI's web lookup, and the permission for Claude Code and
+    /// Codex) keep their saved values. Save writes the draft; Cancel keeps the preferences. What is not a preference
     /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
     /// remembers, and every key of the settings file this page does not know. The AI provider
     /// stays too: its rows return in 2.1, and Save does not write it.
@@ -1389,16 +1386,18 @@ pub(crate) mod tests {
         d.set("oAlwaysAdmin", "1");
         d.set("adminUserTools", "1");
         d.set("adminShellMenu", "1");
+        d.set("adminHandOff", "1");
         d.set("adminClaudeCode", "0");
         d.set("adminMcpDisk", "1");
         let mut saved = d.save().unwrap();
         saved.sort();
-        assert_eq!(saved, ["adminMcpDisk", "adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
-        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminUserTools".to_string(), true), ("adminMcpDisk".to_string(), true)]);
+        assert_eq!(saved, ["adminHandOff", "adminMcpDisk", "adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
+        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminHandOff".to_string(), true), ("adminUserTools".to_string(), true), ("adminMcpDisk".to_string(), true)]);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("oAlwaysAdmin=1") && !text.contains("admin"), "{text}");
         assert!(d.unapplied.is_empty());
         assert_eq!((d.get("adminUserTools"), d.get("adminShellMenu")), ("1", "1"));
+        assert_eq!(d.get("adminHandOff"), "1");
         // the store refuses: said in 1.0.16's words, and the switch shows what it holds
         admin_fake::REFUSE.with(|r| *r.borrow_mut() = Some("only Sprawl running as administrator can change this".into()));
         d.set("adminUserTools", "0");
@@ -1495,13 +1494,13 @@ pub(crate) mod tests {
         // not elevated: a permission this build acts on keeps its value (1.0.16's `reset_draft`)
         d.reset(&["decimal", "oAlwaysAdmin", "adminHandOff", "adminUserTools"]);
         assert_eq!(d.get("adminUserTools"), "1");
+        assert_eq!(d.get("adminHandOff"), "1");
         d.env.elevated = true;
         d.reset(&["decimal", "oAlwaysAdmin", "adminHandOff", "adminUserTools"]);
         assert_eq!(d.get("decimal"), "0");
         assert_eq!(d.get("tuneLaterDays"), "45", "another group is left alone");
         assert_eq!((d.get("oAlwaysAdmin"), d.get("adminUserTools")), ("0", "0"), "live settings go back to their defaults");
-        // a permission whose feature returns in 2.1 keeps the value it shows, even elevated
-        assert_eq!(d.get("adminHandOff"), "1");
+        assert_eq!(d.get("adminHandOff"), "0");
     }
 
     /// The settings a window holds may have writes waiting (a menu's tick, the table's columns):
@@ -1614,10 +1613,10 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["adminClaudeCode", "adminHandOff", "searchColumns"] {
+        for k in ["adminClaudeCode", "searchColumns"] {
             assert!(not_wired(k), "{k}");
         }
-        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "adminMcpDisk", "oExplorer", "oTreemap", "searchDrivesOn"] {
+        for k in ["oAlwaysAdmin", "adminShellMenu", "adminHandOff", "adminUserTools", "adminMcpDisk", "oExplorer", "oTreemap", "searchDrivesOn", "uninstaller"] {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
         assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");

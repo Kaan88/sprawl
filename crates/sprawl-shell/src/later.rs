@@ -27,11 +27,7 @@ pub const OTHER_PLACE_DELETE: &str = concat!(returns_in!("Deleting results from 
 pub const THEME: &str = returns_in!("This theme option", "returns");
 pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 
-/// Choosing the program that uninstalls an application (its Browse button in Settings).
-pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
-
-/// The administrator permissions whose features return in 2.1 (handing an application to the
-/// uninstaller, Claude Code and Codex), under their switches.
+/// The administrator permission for Claude Code and Codex, under its switch.
 pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
 
 /// Settings > Scanning's Add folder (the system's folder dialog): the program folders already
@@ -50,7 +46,6 @@ mod tests {
         assert_eq!(SEARCH_ROWS, "Overwrite returns in Sprawl 2.1.");
         assert_eq!(OTHER_PLACE_DELETE, "Deleting results from other drives or saved scans returns in Sprawl 2.1. Nothing was deleted.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
-        assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
         assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");
         assert_eq!(THEME_REST, "The other theme options return in Sprawl 2.1.");
     }

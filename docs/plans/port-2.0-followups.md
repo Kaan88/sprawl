@@ -12,6 +12,7 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - Batch 12 native Explorer hand check. Use disposable files in Tree View, File View and Search. Open the row menu with Menu and Shift+F10, then try direct Shift+right-click. Cancel once, then try Rename, Delete and a Properties change. Check the totals and Search after each read, including with a filter on. Exercise the administrator permission switch and a Cut followed by a late paste.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
 - MCP (batch 21): check a mixed-integrity session on Windows with one elevated Sprawl window and an unelevated Claude Code client. With the switch off, check the published scan and refuse a fresh read with Sprawl's rights. Enable and save the switch in Settings, retry without restarting, then turn it off again. Check that Setup hands the pipe to the replacement window, and that the original reclaims it if Setup fails.
+- Advisor uninstall handoff (batch 23): on Windows, check that Installed apps opens and the clipboard contains the app name. On a Steam test account, verify that Steam opens its uninstall prompt and dismiss it. Use a harmless argument-recording executable to check Settings Browse, the default No button, and the HKLM switch in an elevated window.
 
 ## Release checks (batch 24)
 
@@ -91,7 +92,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - PR 52 (2.0 blockers), for 2.1:
   - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`), Options > Setup Wizard... (`menus.rs:244`), and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
-  - Restore preference defaults leaves the settings still due in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup` and the remaining `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
+  - Restore preference defaults leaves the settings still due in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `searchColsHidden`, `aiWebLookup` and `adminClaudeCode`) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
