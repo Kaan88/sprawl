@@ -184,6 +184,10 @@ impl Next {
 
     /// Update and restart (the bar's button, or a handed-over update going on).
     pub(crate) fn update_now(&mut self) -> Effect {
+        self.update_now_with_policy(false, false)
+    }
+
+    fn update_now_with_policy(&mut self, others_confirmed: bool, policy_checked: bool) -> Effect {
         if self.updater.applying || self.updater.running || self.updater.working {
             return Effect::None;
         }
@@ -195,15 +199,34 @@ impl Next {
             return Effect::None;
         }
         let Some(a) = self.updater.avail.clone() else { return Effect::None };
-        if self.update_dispatch_offline() {
+        if self.update_offline() {
             self.update_say(sprawl_advisor::OFFLINE_MSG);
             return Effect::None;
+        }
+        if !policy_checked {
+            if let (Some(read), Some(post)) = (self.updater.network_settings.clone(), self.post.clone()) {
+                self.updater.working = true;
+                std::thread::spawn(move || {
+                    let answer = if read().offline() {
+                        Answer::ApplyFailed(sprawl_advisor::OFFLINE_MSG.into())
+                    } else {
+                        Answer::ApplyAllowed { others_confirmed }
+                    };
+                    post.send(Msg::Update(answer));
+                });
+                return Effect::None;
+            }
         }
         let m = self.updater.machine.clone();
         match (m.elevation)() {
             // nothing is written while elevated: a copy as the user takes it over
             Some(true) => {
                 self.update_progress(apply::REOPENING);
+                if !self.pause_mcp() {
+                    self.resume_mcp();
+                    self.update_say(crate::mcp_bridge::PIPE_BUSY);
+                    return Effect::None;
+                }
                 let handed = match &m.exe {
                     Some(exe) => (m.hand_off)(exe, &a.version),
                     None => Err("Sprawl's own file is unknown".into()),
@@ -211,6 +234,7 @@ impl Next {
                 return match handed {
                     Ok(()) => Effect::Quit,
                     Err(e) => {
+                        self.resume_mcp();
                         self.update_say(&apply::hand_off_failed_words(&e));
                         Effect::None
                     }
@@ -236,11 +260,10 @@ impl Next {
         // the other Sprawl processes are closed for the swap: asked first, since one may be mid
         // clean-up or serving an AI app
         let others = (m.count_others)().unwrap_or(0);
-        if others > 0 && !self.updater.others_ok {
+        if others > 0 && !others_confirmed {
             let (title, text, button) = apply::others_question(others);
             if (m.ask)(self.updater.owner, title, &text, button) {
-                self.updater.others_ok = true;
-                return self.update_now();
+                return self.update_now_with_policy(true, false);
             }
             return Effect::None;
         }
@@ -262,7 +285,12 @@ impl Next {
                 }
                 (m.fetch)(url, max)
             };
-            let r = logic::guarded(|| apply::stage(&a, &dir, &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
+            let r = logic::guarded(|| {
+                if network_settings.as_ref().is_some_and(|read| read().offline()) {
+                    return Err(sprawl_advisor::OFFLINE_MSG.into());
+                }
+                apply::stage(&a, &dir, &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s))))
+            });
             post.send(Msg::Update(match r {
                 Ok(staged) => Answer::Staged(a.version.clone(), staged),
                 Err(e) => Answer::ApplyFailed(e),
@@ -273,7 +301,7 @@ impl Next {
 
     /// Download and check Setup on a worker.
     pub(crate) fn update_start_setup(&mut self, a: Avail) {
-        if self.update_dispatch_offline() {
+        if self.update_offline() {
             self.update_say(sprawl_advisor::OFFLINE_MSG);
             self.updater.all_users = false;
             return;
@@ -296,7 +324,12 @@ impl Next {
                 }
                 (m.fetch)(url, max)
             };
-            let r = logic::guarded(|| apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
+            let r = logic::guarded(|| {
+                if network_settings.as_ref().is_some_and(|read| read().offline()) {
+                    return Err(sprawl_advisor::OFFLINE_MSG.into());
+                }
+                apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s))))
+            });
             post.send(Msg::Update(match r {
                 Ok(held) => Answer::SetupReady(held),
                 Err(e) => Answer::ApplyFailed(e),
@@ -336,7 +369,6 @@ impl Next {
             Answer::ApplyFailed(why) => {
                 self.updater.working = false;
                 self.updater.applying = false;
-                self.updater.others_ok = false;
                 if self.updater.all_users {
                     self.update_say(&crate::updates::all_users_failed(&why));
                     self.updater.all_users = false;
@@ -344,6 +376,10 @@ impl Next {
                     self.update_say(&apply::failed_words(&why));
                 }
                 Effect::None
+            }
+            Answer::ApplyAllowed { others_confirmed } => {
+                self.updater.working = false;
+                self.update_now_with_policy(others_confirmed, true)
             }
             Answer::Resume => {
                 self.updater.working = false;
@@ -363,7 +399,7 @@ impl Next {
                     }
                 }
             }
-            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::ForAllUsers(_) => Effect::None,
+            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::Deferred | Answer::ForAllUsers(_) => Effect::None,
         }
     }
 
@@ -372,7 +408,6 @@ impl Next {
     fn update_swap(&mut self, version: &str, staged: &Staged) -> Effect {
         let fail = |n: &mut Next, why: &str| {
             n.updater.applying = false;
-            n.updater.others_ok = false;
             n.update_say(why);
             Effect::None
         };
@@ -397,9 +432,15 @@ impl Next {
             Ok(held) => held,
             Err(e) => return fail(self, &e),
         };
+        // Give the restarted window the pipe before it tries to claim the name.
+        if !self.pause_mcp() {
+            self.resume_mcp();
+            return fail(self, crate::mcp_bridge::PIPE_BUSY);
+        }
         if (m.restart)(&exe, &apply::restart_args(self.page.tree.as_deref())) {
             return Effect::Quit;
         }
+        self.resume_mcp();
         // the files are in: Update and restart stays idle in this copy (1.0.16 keeps `applying`)
         self.update_say(apply::REOPEN_BY_HAND);
         Effect::None
@@ -415,8 +456,16 @@ impl Next {
             return Effect::None;
         }
         self.update_progress(apply::STARTING_SETUP);
+        if !self.pause_mcp() {
+            self.resume_mcp();
+            self.updater.applying = false;
+            self.updater.all_users = false;
+            self.update_say(crate::mcp_bridge::PIPE_BUSY);
+            return Effect::None;
+        }
         let m = self.updater.machine.clone();
         let Some(process) = (m.run_setup)(self.updater.owner.unwrap_or(0), held.path(), apply::SETUP_ARGS) else {
+            self.resume_mcp();
             // a Setup that never ran is let go, so it can be cleaned up and downloaded again
             drop(held);
             self.updater.applying = false;

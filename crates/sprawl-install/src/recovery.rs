@@ -163,17 +163,18 @@ fn cleanup_for(dir: &Path, version: &str) {
 mod tests {
     use super::*;
 
-    fn fixture(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("sprawl-recovery-{}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn fixture(tag: &str) -> (std::path::PathBuf, sprawl_core::local::OwnedDir) {
+        let cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), &format!("sprawl-recovery-{tag}")).unwrap();
+        let dir = cleanup.path().join("fixture");
+        std::fs::create_dir(&dir).unwrap();
         for name in crate::FILES { std::fs::write(dir.join(name), format!("old {name}")).unwrap(); }
-        dir
+        (dir, cleanup)
     }
 
     #[test]
     fn only_a_matching_running_bundle_can_retire_recovery() {
         if setup::per_user_only().is_err() { return; }
-        let dir = fixture("retire");
+        let (dir, _cleanup) = fixture("retire");
         let replacements: Vec<_> = crate::FILES.iter().map(|name| FileEntry { name: name.to_string(), size: 3, sha256: crate::sha256_hex(b"new") }).collect();
         let prepared = prepare(&dir, "99.0.0", replacements).unwrap();
         let backup = dir.join(DIRECTORY);
@@ -195,7 +196,7 @@ mod tests {
     #[test]
     fn invalid_record_cannot_authorise_deletion() {
         if setup::per_user_only().is_err() { return; }
-        let dir = fixture("invalid");
+        let (dir, _cleanup) = fixture("invalid");
         let prepared = prepare(&dir, "99.0.0", Vec::new()).unwrap();
         drop(prepared);
         let path = dir.join(DIRECTORY);

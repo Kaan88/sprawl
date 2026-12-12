@@ -359,7 +359,8 @@ mod tests {
 
     #[test]
     fn sees_a_new_file_and_finds_its_folder() {
-        let dir = std::env::temp_dir().join(format!("dt-watch-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("dt-watch-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let w = Watcher::start(&dir).expect("watch");
@@ -379,7 +380,8 @@ mod tests {
 
     #[test]
     fn the_wake_is_called_after_a_batch_and_the_watcher_writes_nothing() {
-        let dir = std::env::temp_dir().join(format!("dt-watch-wake-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("dt-watch-wake-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -444,7 +446,8 @@ mod tests {
 
     #[test]
     fn a_flood_nobody_takes_is_bounded_and_counted() {
-        let dir = std::env::temp_dir().join(format!("dt-watch-flood-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("dt-watch-flood-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let w = Watcher::start(&dir).expect("watch");
@@ -474,7 +477,8 @@ mod tests {
     #[test]
     fn dropping_ends_the_thread_and_lets_the_folder_go_at_once() {
         for round in 0..20 {
-            let dir = std::env::temp_dir().join(format!("dt-watch-drop-{}-{round}", std::process::id()));
+            let mut dir = std::env::temp_dir().join(format!("dt-watch-drop-{}-{round}", std::process::id()));
+            let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("a")).unwrap();
             let w = Watcher::start(&dir).expect("watch");
@@ -496,7 +500,8 @@ mod tests {
 
     #[test]
     fn a_folder_that_goes_away_ends_the_thread_and_the_drop_still_closes_once() {
-        let dir = std::env::temp_dir().join(format!("dt-watch-gone-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("dt-watch-gone-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let w = Watcher::start(&dir).expect("watch");
@@ -509,7 +514,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         // a handle of its own for as long as the Watcher lives: a new one opened now is not it
-        let other = std::env::temp_dir().join(format!("dt-watch-gone2-{}", std::process::id()));
+        let mut other = std::env::temp_dir().join(format!("dt-watch-gone2-{}", std::process::id()));
+        let _cleanup_other = crate::TestCleanup::isolate(&mut other);
         std::fs::create_dir_all(&other).unwrap();
         let w2 = Watcher::start(&other).expect("watch");
         std::thread::sleep(Duration::from_millis(100));
@@ -583,10 +589,9 @@ mod tests {
 
     #[test]
     fn long_form_writes_short_names_out_and_keeps_what_is_gone() {
-        let base = long_form(&std::env::temp_dir().display().to_string());
-        let dir = PathBuf::from(&base).join(format!("dt-long-name-folder-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "dt-long-name-folder").unwrap();
+        let dir = PathBuf::from(long_form(&owned.path().display().to_string())).join("fixture");
+        std::fs::create_dir(&dir).unwrap();
         let wide: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         let mut buf = vec![0u16; 1024];
         let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;

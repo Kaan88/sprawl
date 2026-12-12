@@ -356,7 +356,7 @@ fn a_stale_window_checks_the_other_windows_network_choices_before_releasing_setu
         let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-update-consent").unwrap();
         let file = dir.path().join("Sprawl/settings.ini");
         std::fs::create_dir(file.parent().unwrap()).unwrap();
-        let (mut second, looks, _, _) = window(Ok(None));
+        let (mut second, looks, _, messages) = window(Ok(None));
         let fixture = file.clone();
         second.updater.network_settings = Some(Arc::new(move || Settings::load_from(&fixture)));
         second.page.settings.forget("wizard_done");
@@ -372,10 +372,34 @@ fn a_stale_window_checks_the_other_windows_network_choices_before_releasing_setu
         second_save.save_unstamped_to(&file).unwrap();
         second.page.settings = second_save;
         assert!(second.update_auto(), "this window's stale in-memory choices still allow updates");
-        second.update_tick(now, |_| {});
+        let mut retry = None;
+        second.update_tick(now, |at| retry = Some(at));
+        let Msg::Update(Answer::Deferred) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected saved policy veto") };
+        second.update_answer(Answer::Deferred);
         assert!(nothing_was_asked(&looks), "the saved {key} vetoes the held check");
         assert!(!second.updater.running);
+        assert!(second.updater.schedule.held(), "a veto cannot consume the held check");
+        let mut settings = Settings::load_from(&file);
+        settings.set(key, if key == "offline" { "0" } else { "1" });
+        settings.save_unstamped_to(&file).unwrap();
+        second.update_tick(retry.expect("a held check retries"), |_| {});
+        deliver(&mut second, &messages);
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        assert!(!second.updater.schedule.held());
     }
+}
+
+#[test]
+fn update_dispatch_reads_the_saved_policy_on_its_worker() {
+    let (mut n, looks, _, messages) = window(Ok(None));
+    let window_thread = std::thread::current().id();
+    n.updater.network_settings = Some(Arc::new(move || {
+        assert_ne!(std::thread::current().id(), window_thread);
+        Settings::default()
+    }));
+    n.update_look(true);
+    deliver(&mut n, &messages);
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
 }
 
 #[test]

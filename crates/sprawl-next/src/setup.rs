@@ -103,7 +103,7 @@ pub(crate) struct Wizard {
     save_failed: bool,
     loading: Option<u64>,
     /// If the settings writer is still busy, only its reply may finish this attempt.
-    saving: Option<Completion>,
+    saving: Option<(u64, Completion)>,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +129,13 @@ impl Wizard {
 
     fn rebuild(&mut self) {
         self.rows = settings_rows::build_setup(&self.draft, self.step, self.drive_page);
+    }
+
+    pub(crate) fn refresh_explorer_menu(&mut self, installed: bool) {
+        if self.draft.env.explorer_busy {
+            self.draft.take_explorer_snapshot(Some(installed));
+            self.rows.refresh(&self.draft, true);
+        }
     }
 
     fn navigate(&mut self, action: Action) -> bool {
@@ -295,7 +302,7 @@ pub(crate) struct Offer {
     buttons: Buttons,
     card: Rect,
     pressed: Option<Button>,
-    saving: bool,
+    saving: Option<u64>,
     note: Option<String>,
     save_failed: bool,
 }
@@ -316,7 +323,7 @@ impl Offer {
         if self.save_failed {
             labels.insert(0, (Action::Dismiss, "Continue without saving"));
         }
-        self.buttons.paint(p, page, footer, &labels, !self.saving);
+        self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -326,7 +333,7 @@ impl Offer {
 
     fn event(&mut self, event: &Event) -> (bool, Option<Action>) {
         match event {
-            Event::Key(key) if !self.saving && !key.repeat && !key.mods.ctrl && !key.mods.alt => match key.name {
+            Event::Key(key) if self.saving.is_none() && !key.repeat && !key.mods.ctrl && !key.mods.alt => match key.name {
                 Some(KeyName::Tab) => return (self.buttons.tab(key.mods.shift), None),
                 Some(KeyName::Enter | KeyName::Space) if self.buttons.focus.is_some() => return (true, self.buttons.focus),
                 Some(KeyName::Escape) if self.buttons.focus.is_some() => {
@@ -342,7 +349,7 @@ impl Offer {
             Event::Release { button, .. } if self.pressed == Some(*button) => {
                 self.pressed = None;
                 let (_, action) = self.buttons.pointer(event);
-                return (true, action.filter(|_| !self.saving));
+                return (true, action.filter(|_| self.saving.is_none()));
             }
             _ => {}
         }
@@ -359,7 +366,7 @@ impl ProfileChoices {
     fn read() -> Self {
         Self {
             ai: sprawl_advisor::config::AiConfig::load_checked().unwrap_or_default(),
-            community: sprawl_advisor::memory::Memory::load_app().ok().map(|memory| !memory.community_off),
+            community: crate::settings_data::read_community_choice(),
         }
     }
 }
@@ -371,7 +378,7 @@ impl Next {
 
     fn setup_save_pending(&self) -> bool {
         self.setup_wizard.as_ref().is_some_and(|wizard| wizard.saving.is_some())
-            || self.setup_offer.as_ref().is_some_and(|offer| offer.saving)
+            || self.setup_offer.as_ref().is_some_and(|offer| offer.saving.is_some())
     }
 
     pub(crate) fn hold_setup_close(&mut self) -> bool {
@@ -406,13 +413,15 @@ impl Next {
     }
 
     pub(crate) fn open_setup(&mut self) -> bool {
-        if !self.setup_available() || self.setup_wizard.is_some() || self.settings_open.is_some() || self.settings_refused().is_some() {
+        if !self.setup_available() || self.setup_save_pending() || self.setup_wizard.is_some() || self.settings_open.is_some() || self.settings_refused().is_some() {
             return false;
         }
+        let explorer = self.read_explorer_menu();
         let env = Env {
             drives: settings_host::fixed(&self.page),
             menu: self.explorer_menu,
-            explorer: (self.explorer_menu.installed)(),
+            explorer: explorer.unwrap_or(self.page.explorer_menu),
+            explorer_busy: explorer.is_none(),
             alert_task: self.alert_task.clone(),
             ..Env::default()
         };
@@ -502,6 +511,9 @@ impl Next {
     }
 
     fn commit_setup(&mut self, view: &View, finish: bool, from_offer: bool) {
+        if self.setup_save_pending() {
+            return;
+        }
         let Some(wizard) = &mut self.setup_wizard else { return };
         let completion = Completion { from_offer, explorer: finish.then(|| wizard.draft.explorer_change()).flatten() };
         match wizard.draft.save_setup(finish) {
@@ -511,7 +523,7 @@ impl Next {
                 self.setup_saved(view, &settings, &keys, sequence, completion);
             }
             Err(WriteError::Waiting(_)) => {
-                wizard.saving = Some(completion);
+                wizard.saving = Some((wizard.draft.save_sequence(), completion));
                 wizard.note = Some("Sprawl is still saving your settings.".into());
             }
             Err(WriteError::Failed(why)) => wizard.save_failed(why),
@@ -519,11 +531,14 @@ impl Next {
     }
 
     fn skip_offer(&mut self, view: &View, mut draft: Draft) {
+        if self.setup_save_pending() {
+            return;
+        }
         match draft.save_setup(false) {
             Ok(keys) => self.setup_saved(view, &draft.settings, &keys, draft.save_sequence(), Completion { from_offer: true, explorer: None }),
             Err(WriteError::Waiting(_)) => {
                 if let Some(offer) = &mut self.setup_offer {
-                    offer.saving = true;
+                    offer.saving = Some(draft.save_sequence());
                     offer.note = Some("Sprawl is still saving your settings.".into());
                 }
             }
@@ -534,7 +549,7 @@ impl Next {
     fn offer_save_failed(&mut self, why: String) {
         if let Some(offer) = &mut self.setup_offer {
             offer.save_failed = true;
-            offer.saving = false;
+            offer.saving = None;
             offer.note = Some(why);
         }
     }
@@ -560,10 +575,15 @@ impl Next {
         if let Some(wizard) = wizard.filter(|_| !completion.from_offer) {
             if completion.explorer.is_some() {
                 self.page.set_explorer_menu(wizard.draft.env.explorer);
+                self.explorer_menu_pending |= wizard.draft.env.explorer_busy;
             }
             let notes: Vec<_> = wizard.draft.unapplied.iter().map(String::as_str).chain(wizard.draft.alert_warning).collect();
             if !notes.is_empty() {
-                self.page.said = Some(notes.join(". "));
+                let warning = notes.join(". ");
+                if self.setup_close_requested {
+                    self.setup_close_warning = Some(warning.clone());
+                }
+                self.page.said = Some(warning);
             }
         }
         if completion.from_offer {
@@ -575,11 +595,12 @@ impl Next {
         if !attempt.keys().any(|key| key == WIZARD_DONE) {
             return false;
         }
-        if self.setup_offer.as_ref().is_some_and(|offer| offer.saving) {
+        if self.setup_offer.as_ref().is_some_and(|offer| offer.saving == Some(attempt.sequence)) {
             self.setup_saved(view, written, &[WIZARD_DONE], attempt.sequence, Completion { from_offer: true, explorer: None });
             return true;
         }
-        if let Some((wizard, completion)) = self.setup_wizard.as_mut().and_then(|wizard| wizard.saving.take().map(|completion| (wizard, completion))) {
+        if let Some(wizard) = self.setup_wizard.as_mut().filter(|wizard| wizard.saving.is_some_and(|(sequence, _)| sequence == attempt.sequence)) {
+            let (_, completion) = wizard.saving.take().expect("matching wizard save");
             wizard.draft.alert_warning = attempt.alert_warning;
             if let Some(want) = completion.explorer {
                 wizard.draft.apply_explorer(want);
@@ -597,11 +618,11 @@ impl Next {
         if !attempt.keys().any(|key| key == WIZARD_DONE) {
             return false;
         }
-        if let Some(wizard) = &mut self.setup_wizard {
+        if let Some(wizard) = self.setup_wizard.as_mut().filter(|wizard| wizard.saving.is_some_and(|(sequence, _)| sequence == attempt.sequence)) {
             wizard.draft.save_finished(attempt);
             wizard.saving = None;
             wizard.save_failed(why.into());
-        } else {
+        } else if self.setup_offer.as_ref().is_some_and(|offer| offer.saving == Some(attempt.sequence)) {
             self.offer_save_failed(why.into());
         }
         true
@@ -893,6 +914,112 @@ mod tests {
         assert!(window.take_setup_close());
         assert!(!window.take_setup_close());
         assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+    }
+
+    #[test]
+    fn delayed_not_now_and_finish_only_accept_their_own_success_or_failure() {
+        for not_now_saved in [false, true] {
+            for finish_saved in [false, true] {
+                let dir = temp();
+                let path = dir.path().join("Sprawl/settings.ini");
+                let mut n = window(Settings::default());
+                n.setup_after_scan();
+                let mut draft = Draft::for_setup(Settings::default(), Env::default(), Store::File(path.clone()));
+                let (tx, rx) = std::sync::mpsc::channel();
+                draft.writer = Some(Box::new(move |settings, attempt| {
+                    tx.send((settings, attempt)).unwrap();
+                    Err(WriteError::Waiting("Still saving.".into()))
+                }));
+                n.skip_offer(&VIEW, draft);
+                let (mut not_now, mut first) = rx.recv().unwrap();
+                assert!(!n.open_setup(), "Options cannot open a new wizard during Not now");
+                let first_sequence = first.sequence;
+                first.sequence += 1;
+                assert!(n.late_setup_saved(&VIEW, &first, &not_now, None));
+                assert!(n.late_setup_failed(&first, "unrelated failure"));
+                assert_eq!(n.setup_offer.as_ref().unwrap().saving, Some(first_sequence));
+                first.sequence = first_sequence;
+                if not_now_saved {
+                    not_now.save_to(&path).unwrap();
+                    n.late_setup_saved(&VIEW, &first, &not_now, None);
+                } else {
+                    n.late_setup_failed(&first, "Not now failed");
+                }
+                assert_eq!(n.setup_done(), not_now_saved);
+                assert!(n.open_setup());
+                let wizard = fixture(&mut n, &path);
+                wizard.draft.set("oExplorer", "1");
+                let (tx, rx) = std::sync::mpsc::channel();
+                wizard.draft.writer = Some(Box::new(move |settings, attempt| {
+                    tx.send((settings, attempt)).unwrap();
+                    Err(WriteError::Waiting("Still saving.".into()))
+                }));
+                n.commit_setup(&VIEW, true, false);
+                let (mut finish, second) = rx.recv().unwrap();
+                n.late_setup_saved(&VIEW, &first, &not_now, None);
+                n.late_setup_failed(&first, "old failure");
+                assert_eq!(n.setup_wizard.as_ref().unwrap().saving.unwrap().0, second.sequence);
+                assert!(menu_fake::calls().is_empty());
+                if finish_saved {
+                    finish.save_to(&path).unwrap();
+                    n.late_setup_saved(&VIEW, &second, &finish, None);
+                    assert!(n.setup_wizard.is_none() && n.setup_done());
+                    assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+                } else {
+                    n.late_setup_failed(&second, "Finish failed");
+                    let wizard = n.setup_wizard.as_ref().unwrap();
+                    assert_eq!(wizard.note.as_deref(), Some("Finish failed"));
+                    assert!(wizard.saving.is_none() && wizard.draft.on("oExplorer"));
+                    assert!(menu_fake::calls().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_queued_close_carries_late_alert_and_explorer_warnings_into_the_exit_note() {
+        let dir = temp();
+        let path = dir.path().join("Sprawl/settings.ini");
+        let mut n = window(Settings::default());
+        let wizard = fixture(&mut n, &path);
+        wizard.draft.set("oExplorer", "1");
+        let (tx, rx) = std::sync::mpsc::channel();
+        wizard.draft.writer = Some(Box::new(move |settings, attempt| {
+            tx.send((settings, attempt)).unwrap();
+            Err(WriteError::Waiting("Still saving.".into()))
+        }));
+        n.commit_setup(&VIEW, true, false);
+        assert!(n.hold_setup_close());
+        menu_fake::works(false);
+        let (mut written, mut attempt) = rx.recv().unwrap();
+        written.save_to(&path).unwrap();
+        attempt.alert_warning = Some("Windows couldn't schedule the alert task.");
+        n.late_setup_saved(&VIEW, &attempt, &written, None);
+        assert!(n.take_setup_close());
+        let note = n.finish_quit(std::time::Duration::from_secs(1)).unwrap();
+        assert!(note.contains("couldn't change Explorer's menu") && note.contains("couldn't schedule the alert task"));
+    }
+
+    #[test]
+    fn explorer_keeps_its_stable_tick_and_unlocks_the_wizard_row_after_cleanup() {
+        let mut n = window(Settings::default());
+        n.explorer_menu = menu_fake::IO;
+        menu_fake::reset(true, true);
+        n.read_explorer_menu();
+        menu_fake::busy(true);
+        assert!(n.open_setup());
+        let wizard = n.setup_wizard.as_mut().unwrap();
+        wizard.step = 3;
+        wizard.rebuild();
+        assert!(wizard.draft.on("oExplorer"));
+        let id = wizard.rows.id_of("oExplorer").unwrap();
+        assert_eq!(wizard.rows.form.disabled_reason(id), Some(crate::settings_data::MENU_BUSY));
+        assert!(n.page.explorer_menu);
+        menu_fake::busy(false);
+        n.read_explorer_menu();
+        let wizard = n.setup_wizard.as_ref().unwrap();
+        assert_eq!(wizard.rows.form.disabled_reason(id), None);
+        assert!(wizard.draft.on("oExplorer"));
     }
 
     #[test]

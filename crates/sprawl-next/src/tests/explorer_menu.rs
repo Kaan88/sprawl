@@ -50,11 +50,11 @@ fn the_options_row_adds_and_removes_it_and_says_so_in_1_0_16_s_words() {
     let mut n = next();
     n.explorer_menu = menu_fake::IO;
     n.toggle_explorer_menu();
-    assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+    assert_eq!(menu_fake::calls(), ["installed", "set true", "installed"]);
     assert_eq!(n.page.said.as_deref(), Some("Added \"Scan with Sprawl\" to the right-click menu of folders and drives."));
     assert!(n.page.explorer_menu && options_tick(&mut n));
     n.toggle_explorer_menu();
-    assert_eq!(menu_fake::calls(), ["set false", "installed"]);
+    assert_eq!(menu_fake::calls(), ["installed", "set false", "installed"]);
     assert_eq!(n.page.said.as_deref(), Some("Removed \"Scan with Sprawl\" from Explorer."));
     assert!(!n.page.explorer_menu);
     // it cannot be added: said, and the tick stays what the registry has

@@ -1290,7 +1290,7 @@ mod keep_store_tests {
         let mut seen = Vec::new();
         refresh_keeps_with(&mut seen, || Ok(saved), |p| Err(std::io::Error::other(sprawl_core::local::NonLocalDrive(p.to_path_buf())))).unwrap();
         assert_eq!(seen, vec![away.to_path_buf()]);
-        let base = crate::fixtures::dir("sprawl-keep-gone");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-keep-gone");
         let gone = base.join("~backup");
         assert_eq!(checked_keep_path(&gone, true, |_| Err(std::io::ErrorKind::NotFound.into())).unwrap(), sprawl_core::local::lexical(&gone).unwrap());
         let _ = std::fs::remove_dir_all(&base);
@@ -1925,7 +1925,8 @@ mod tests {
 
     #[test]
     fn concurrent_approvals_merge_and_leave_preoccupied_temporary_names_untouched() {
-        let root = std::env::temp_dir().join(format!("sprawl-concurrent-approval-{}", std::process::id()));
+        let mut root = std::env::temp_dir().join(format!("sprawl-concurrent-approval-{}", std::process::id()));
+        let _cleanup_root = crate::fixtures::Cleanup::isolate(&mut root);
         let dir = root.join("new/rules");
         let path = dir.join("local.toml");
         // Normal folder creation is itself performed under pinned existing ancestors.
@@ -1934,17 +1935,20 @@ mod tests {
         let occupied = path.with_extension("toml.tmp");
         std::fs::hard_link(root.join("sentinel"), &occupied).unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let workers: Vec<_> = (0..2).map(|i| {
-            let (path, barrier) = (path.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                let mut memory = Memory::default();
-                memory.proposals.push(Proposal { id: format!("local.concurrent{i}"), title: "Concurrent".into(), paths: vec![r"C:\SprawlFixtures\Product\cache".into()], risk: Risk::Orange, remedy: Remedy::Info, why: "Evidence".into(), min_bytes: None });
-                barrier.wait();
-                memory.approve_at(0, &path).unwrap();
-                assert!(memory.proposals.is_empty());
-            })
-        }).collect();
-        for worker in workers { worker.join().unwrap(); }
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..2).map(|i| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                scope.spawn(move || {
+                    let mut memory = Memory::default();
+                    memory.proposals.push(Proposal { id: format!("local.concurrent{i}"), title: "Concurrent".into(), paths: vec![r"C:\SprawlFixtures\Product\cache".into()], risk: Risk::Orange, remedy: Remedy::Info, why: "Evidence".into(), min_bytes: None });
+                    barrier.wait();
+                    memory.approve_at(0, &path).unwrap();
+                    assert!(memory.proposals.is_empty());
+                })
+            }).collect();
+            let joined: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            for result in joined { result.unwrap(); }
+        });
         let pack = RulePack::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(pack.rules.len(), 2, "neither concurrent approval can silently replace the other");
         assert_eq!(std::fs::read_to_string(&occupied).unwrap(), "untouched");
@@ -1963,7 +1967,8 @@ mod tests {
     #[test]
     fn failed_approval_preserves_rules_and_proposal() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("sprawl-approval-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-approval-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("local.toml");
         let old = pack_with("remedy = 'info'\npaths = ['C:\\SprawlFixtures\\Product\\cache']");

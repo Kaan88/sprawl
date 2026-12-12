@@ -9,8 +9,10 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - HAND CHECK before release: delete preview-build (rounds 3-6) registry backups on test machines.
 - `--from-setup` de-elevation: done in code (`main.rs` `installed_copy_steps` calls `lifecycle::drop_admin_after_setup`); still needs the hand check after a real Setup-driven update (the copy Setup starts must reopen as the user). `oUpdates` is wired (batch 22).
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
+- Batch 12 native Explorer hand check. Use disposable files in Tree View, File View and Search. Open the row menu with Menu and Shift+F10, then try direct Shift+right-click. Cancel once, then try Rename, Delete and a Properties change. Check the totals and Search after each read, including with a filter on. Exercise the administrator permission switch and a Cut followed by a late paste.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
 - Batch 10 hand checks: walk the wizard on a fresh profile, then test an upgrade with `wizard_done=1`. Verify Explorer's verb after Finish, the all-users elevation prompt on the next launch, and the update check after Finish or Skip with automatic checks enabled. The tests use fixture settings and fake registry and update actions.
+- MCP (batch 21): check a mixed-integrity session on Windows with one elevated Sprawl window and an unelevated Claude Code client. With the switch off, check the published scan and refuse a fresh read with Sprawl's rights. Enable and save the switch in Settings, retry without restarting, then turn it off again. Check that Setup hands the pipe to the replacement window, and that the original reclaims it if Setup fails.
 
 ## Setup wizard follow-ups
 
@@ -50,6 +52,8 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 
 ## Follow-ups and notes (mostly 2.1)
 
+- Batches 14–16 can call `Next::reread_after_mutation` in `crates/sprawl-next/src/mutation_reread.rs` after a mutation. Pass the original scan ID, scan branches with their original `RowPath` volume identities, every known affected area, and whether the scan coverage leaves an uncertain outcome. Pass an empty branch list for an operation on an other-place Search result. Capture `Page::search_selection` before an asynchronous check or prompt and use `Page::search_mutation_refusal` before preparing and committing the mutation. For scan-only routes use `Rereads::scan_refusal` along with the route's own scan identity check. The window owns both read rounds, filter publication, Search indexing, and scan replacement. A scan or overlapping drive Refresh that started before the final round can miss a delayed shell effect and remains stale. Saved or startup search indexes can be replaced for mutation purposes by scanning the folder. Mixed scan methods and standalone file rereads can make totals approximate. Explorer extensions and a later paste can affect paths outside the bounded branch.
+- PR 57 follow-up. Real reread patches restore surviving Tree View and File View selections, expanded folders and scroll anchors. Repeated branch replacements still accumulate detached nodes in the scan's backing storage. Measure that growth and compact when warranted, preserving node references held by the index, treemap and asynchronous readers.
 - Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
 - Sprawl 25: headless map tests bypass outer App callbacks/native routing; default page reads reduced-motion; CI runs WinUI tests that spawn cmd/children without CREATE_NO_WINDOW.
 - Sprawl 26: dc: test reader reads real exclusions; fixture walks query backing volume; --seconds picker check.
@@ -94,7 +98,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - PR 52 (2.0 blockers), for 2.1:
   - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`) and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
-  - Restore preference defaults leaves the settings that return in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup`, the three `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Its bar says so. Reset them too once they are wired again.
+  - Restore preference defaults leaves the settings still due in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup` and the remaining `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.

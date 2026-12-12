@@ -102,6 +102,15 @@ impl Task {
     pub(crate) fn status(&self) -> Option<&'static str> {
         let scheduler = self.0.as_ref()?;
         let Ok(on) = (scheduler.read)() else { return Some("Sprawl couldn't read the saved alert settings.") };
+        self.status_for_switches(on)
+    }
+
+    pub(crate) fn status_from_settings(&self, settings: &Settings) -> Option<&'static str> {
+        self.status_for_switches(wanted(settings))
+    }
+
+    fn status_for_switches(&self, on: bool) -> Option<&'static str> {
+        let scheduler = self.0.as_ref()?;
         let result = scheduler.last.lock().unwrap().filter(|result| result.on == on);
         Some(match (on, result) {
             (_, Some(UpdateResult { warning: Some(warning), .. })) => warning,
@@ -329,6 +338,18 @@ mod tests {
         disk.store(false, Relaxed);
         assert!(wanted(&window), "the open window still holds its older snapshot");
         assert_eq!(task.status(), Some("Both saved alerts are off."));
+    }
+
+    #[test]
+    fn building_history_choices_uses_the_saved_snapshot_without_reading_the_profile() {
+        use crate::settings_data::{Draft, Env, Store};
+        let task = Task::new(|| panic!("History navigation must not read the profile"), |_, on| Some(UpdateResult::finished(on, true)));
+        let mut settings = Settings::default();
+        settings.set_bool("alertLow", true);
+        let draft = Draft::for_setup(settings.clone(), Env { alert_task: task.clone(), ..Env::default() }, Store::Never);
+        crate::settings_rows::build_setup(&draft, 4, 0);
+        let draft = Draft::new(settings, Env { alert_task: task, ..Env::default() }, Store::Never);
+        crate::settings_rows::build(&draft, sprawl_shell::prefs::Sec::History, None, 0);
     }
 
     #[test]

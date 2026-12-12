@@ -38,18 +38,19 @@ pub enum Act {
     ClearRecent,
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
     RestoreDefaults,
+    /// Copy the command that adds Sprawl to Claude Code.
+    CopyMcpSetup,
     /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
     /// the row says.
     NotWired(&'static str),
 }
 
 /// What the row of a button that is not wired says, by the WinUI function it waits for: the AI
-/// rows and MCP's Copy return in 2.1, and so does adding a program folder.
+/// rows and adding a program folder return in 2.1.
 pub fn unwired_reason(why: &str) -> &'static str {
     match why.split(':').next().unwrap_or(why) {
         w if w.starts_with("Wiz") => sprawl_shell::later::AI,
         "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
-        "PfB_mcpCopy" => sprawl_shell::later::MCP,
         "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
         _ => crate::settings_data::RETURNS_IN_2_1,
     }
@@ -164,6 +165,7 @@ fn help_of(p: &Pref) -> String {
         "alertGrowth" => "Uses recent scans in History. Keep scan history to include new scans.".into(),
         "alertDailyScan" => "Saves folder sizes from your user folder at low priority.".into(),
         "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
+        crate::mcp_bridge::DISK_PERMISSION => "Lets programs on your account ask Sprawl to read folders that only an administrator can read.".into(),
         _ => String::new(),
     }
 }
@@ -539,9 +541,8 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
             }
             "mcp" => {
-                // `--mcp` answers an MCP client with the error that says when MCP returns, so there
-                // is no line to copy yet
-                self.action(Act::NotWired("PfB_mcpCopy: MCP returns in Sprawl 2.1"), p.label, "Copy", sprawl_shell::later::MCP);
+                self.action(Act::CopyMcpSetup, p.label, "Copy setup command", p.help);
+                self.paragraph(&crate::mcp_setup::setup_command());
             }
             "dataFolder" => {
                 self.header("Your data");
@@ -580,7 +581,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
-                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
+                    r.note("These permissions let other programs act with administrator rights or ask Sprawl to read folders with those rights. Leave them off unless you trust everything installed for your account.");
                     r.key = Some(key);
                     r.pref(p);
                 }
@@ -608,7 +609,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
-            if let Some(status) = d.env.alert_task.status() {
+            if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
                 r.describe(name, status);
             }
         }
@@ -663,7 +664,7 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
     }
     if keys.contains(&"snapshots") {
         rows.header("Disk space alerts");
-        if let Some(status) = d.env.alert_task.status() {
+        if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
             rows.paragraph(status);
         }
         for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
@@ -813,7 +814,7 @@ impl Built {
             }
             let Slot::Pref(key) = slot else {
                 // the AI rows (shown as the draft of a provider that is saved by the AI step),
-                // MCP's Copy and Add folder: each says when it returns
+                // and Add folder: each says when it returns
                 if let Slot::Act(Act::NotWired(why)) = slot {
                     self.form.set_disabled(id, Some(unwired_reason(why).into()));
                 }
@@ -832,7 +833,9 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if not_wired(key) && !(d.setup && crate::settings_data::setup_only(key)) {
+            let reason = if *key == "oExplorer" && d.env.explorer_busy {
+                Some(crate::settings_data::MENU_BUSY)
+            } else if not_wired(key) && !(d.setup && crate::settings_data::setup_only(key)) {
                 Some(not_wired_reason(key))
             } else if crate::settings_data::is_admin(key) && !d.env.elevated {
                 // greyed unless elevated: the store they are kept in takes no other writer

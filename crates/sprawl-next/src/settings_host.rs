@@ -108,9 +108,14 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
 /// by the caller, through the window's [`MenuIo`](settings_data::MenuIo). A picture uses
 /// [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
+    env_of_with_community(page, settings_data::read_community_choice)
+}
+
+fn env_of_with_community(page: &Page, read: impl FnOnce() -> Option<bool>) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
     env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
     env.ai = sprawl_advisor::config::AiConfig::load();
+    env.community = read();
     // read only: `has_key` would move a key kept under the app's old name
     env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
     // the registry backups, read once here as 1.0.16 reads them when the page shows them (never
@@ -347,7 +352,27 @@ impl Next {
         if opened {
             cx.set_title("Settings - Sprawl");
         }
+        self.refresh_settings_alert_status();
         cx.request_redraw_all();
+    }
+
+    fn refresh_settings_alert_status(&mut self) {
+        let Some(sp) = self.settings_open.as_ref().filter(|sp| sp.section_of() == Sec::History) else { return };
+        let Some(post) = self.post.clone() else { return };
+        let task = sp.draft.env.alert_task.clone();
+        self.settings_alert_read_id += 1;
+        let id = self.settings_alert_read_id;
+        std::thread::spawn(move || {
+            if let Some(status) = task.status() {
+                post.send(Msg::AlertStatus(id, status));
+            }
+        });
+    }
+
+    pub(crate) fn take_settings_alert_status(&mut self, id: u64, status: &str) {
+        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_alert_read_id) {
+            sp.take_alert_status(status);
+        }
     }
 
     /// [`open_settings`](Self::open_settings) but the window's title and redraw: true when the
@@ -392,7 +417,9 @@ impl Next {
         // "Scan with Sprawl" is read, and Save adds or removes it, through the window's own seam
         // (the registry's only in the window `main` makes)
         env.menu = self.explorer_menu;
-        env.explorer = (self.explorer_menu.installed)();
+        let explorer = self.read_explorer_menu();
+        env.explorer = explorer.unwrap_or(self.page.explorer_menu);
+        env.explorer_busy = explorer.is_none();
         env.alert_task = self.alert_task.clone();
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
@@ -570,7 +597,7 @@ impl Next {
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
-            Outcome::CopyTheme(_) | Outcome::PasteTheme | Outcome::PickColour(_) => {
+            Outcome::CopyTheme(_) | Outcome::CopyMcpSetup | Outcome::PasteTheme | Outcome::PickColour(_) => {
                 if matches!(out, Outcome::PickColour(_)) {
                     // the dialog runs its own loop until it closes: no press of this window is held after it
                     self.let_go(cx);
@@ -620,6 +647,13 @@ impl Next {
                 sp.say(if ok { sprawl_shell::theme_options::NOTE_COPIED } else { "Couldn't put the theme on the clipboard." }, !ok);
                 Outcome::Redraw
             }
+            Outcome::CopyMcpSetup => {
+                match crate::mcp_setup::copy(io.copy) {
+                    Ok(()) => sp.say("Copied the Claude Code setup command.", false),
+                    Err(why) => sp.say(why, true),
+                }
+                Outcome::Redraw
+            }
             Outcome::PasteTheme => sp.paste_theme((io.paste)().as_deref()),
             Outcome::PickColour(from) => match (io.colour)(owner, from) {
                 Some(rgb) => sp.set_accent_colour(rgb),
@@ -654,6 +688,7 @@ impl Next {
         // Explorer's menu is not in the file: Options ticks what the Save left in the registry
         if keys.contains(&"oExplorer") {
             let there = sp.draft.env.explorer;
+            self.explorer_menu_pending |= sp.draft.env.explorer_busy;
             self.page.set_explorer_menu(there);
         }
         let sp = self.settings_open.as_ref()?;
@@ -674,6 +709,9 @@ impl Next {
             self.scope_applied = scope;
         }
         let theme = keys.contains(&settings_data::MODE_KEY);
+        if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
+            sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(sp) = self.settings_open.as_mut() {
             sp.late_saved(attempt, written, theme);
         }
@@ -765,9 +803,7 @@ impl Next {
                 return false;
             }
             Event::Focus(true) => {
-                if let Some(sp) = self.settings_open.as_mut() {
-                    sp.refresh_alert_status();
-                }
+                self.refresh_settings_alert_status();
                 return false;
             }
             Event::CloseRequested => {
@@ -781,7 +817,11 @@ impl Next {
             return false;
         }
         let Some(sp) = self.settings_open.as_mut() else { return false };
+        let before = sp.section_of();
         let out = sp.event(cx, event);
+        if before != sp.section_of() {
+            self.refresh_settings_alert_status();
+        }
         self.settings_outcome(cx, out);
         cx.request_redraw_all();
         true
@@ -816,6 +856,18 @@ mod tests {
     use crate::settings_data::tests::scratch;
     use crate::settings_page::Outcome;
     use crate::Args;
+
+    #[test]
+    fn settings_uses_the_legacy_community_choice_until_the_wizard_choice_is_saved() {
+        let settings = Settings::default();
+        let page = Page::new(true, false, &settings, false);
+        let draft = settings_data::Draft::new(settings.clone(), env_of_with_community(&page, || Some(true)), settings_data::Store::Never);
+        assert!(draft.on("communityFetch"));
+        let mut saved = settings;
+        saved.remember("communityFetch", "0");
+        let draft = settings_data::Draft::new(saved, env_of_with_community(&page, || Some(true)), settings_data::Store::Never);
+        assert!(!draft.on("communityFetch"));
+    }
     use mdshared_ui::gfx::Gfx;
 
     #[test]
@@ -826,7 +878,7 @@ mod tests {
 
     #[test]
     fn a_picture_run_of_settings_writes_nothing() {
-        let (root, ini) = scratch("host-picture");
+        let (root, ini, _cleanup) = scratch("host-picture");
         let png = root.join("settings.png");
         let mut gfx = Gfx::new();
         let mut page = Page::new(true, false, &Settings::default(), false);
@@ -848,7 +900,7 @@ mod tests {
 
     #[test]
     fn a_page_over_a_file_saves_to_that_file_and_the_window_takes_the_keys() {
-        let (root, ini) = scratch("host-file");
+        let (root, ini, _cleanup) = scratch("host-file");
         std::fs::write(&ini, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         let page = Page::new(true, false, &Settings::default(), false);
         let mut sp = build(Settings::load_from(&ini), Env::demo(), Store::File(ini.clone()), 0, &page, true);

@@ -2326,7 +2326,7 @@ mod tests {
 
     fn test_dir() -> TestDir {
         let d = std::env::temp_dir().join(format!("sprawl-regbackup-{}", crate::store::nonce()));
-        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir(&d).unwrap();
         TestDir(d)
     }
 

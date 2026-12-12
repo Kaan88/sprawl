@@ -883,20 +883,20 @@ mod tests {
     use sprawl_core::ROOT;
     use super::*;
 
-    fn tree_with(tag: &str, dirs: &[&str]) -> (PathBuf, Tree) {
-        let base = crate::fixtures::dir(&format!("sprawl-versions-{tag}"));
+    fn tree_with(tag: &str, dirs: &[&str]) -> (PathBuf, Tree, crate::fixtures::Cleanup) {
+        let (base, cleanup) = crate::fixtures::dir(&format!("sprawl-versions-{tag}"));
         for d in dirs {
             let p = base.join(d);
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(p.join("f.bin"), vec![0u8; 1000]).unwrap();
         }
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
-        (base, tree)
+        (base, tree, cleanup)
     }
 
     #[test]
     fn rust_keeps_the_default_channels_overrides_and_pins() {
-        let (base, tree) = tree_with("rust", &[
+        let (base, tree, _cleanup) = tree_with("rust", &[
             "stable-x86_64-pc-windows-msvc",
             "1.99.1-x86_64-pc-windows-msvc",
             "1.100.0-x86_64-pc-windows-msvc",
@@ -922,7 +922,7 @@ mod tests {
         }
         let unknown_pins = Pins { rust_unknown: true, ..Default::default() };
         assert!(rust_from(&tree, ROOT, settings, &unknown_pins).is_empty());
-        let (sole, only) = tree_with("rust-sole", &["1.70.0-x86_64-pc-windows-msvc"]);
+        let (sole, only, _cleanup) = tree_with("rust-sole", &["1.70.0-x86_64-pc-windows-msvc"]);
         assert!(rust_from(&only, ROOT, "default_toolchain = '1.70.0-x86_64-pc-windows-msvc'", &Pins::default()).is_empty());
         std::fs::remove_dir_all(sole).unwrap();
         let _ = std::fs::remove_dir_all(&base);
@@ -930,7 +930,7 @@ mod tests {
 
     #[test]
     fn node_keeps_the_newest_the_active_and_pins() {
-        let (base, tree) = tree_with("node", &["v16.20.0", "v18.17.0", "v18.19.1", "v20.11.0", "v14.0.0", "not-a-version"]);
+        let (base, tree, _cleanup) = tree_with("node", &["v16.20.0", "v18.17.0", "v18.19.1", "v20.11.0", "v14.0.0", "not-a-version"]);
         let active = base.join("v14.0.0");
         let pins = Pins { node: vec![(PathBuf::from(r"C:\p"), "18".into())], ..Default::default() };
         let f = node_from(&tree, ROOT, Some(&active), &pins, "nvm", "nvm for Windows");
@@ -986,7 +986,7 @@ mod tests {
     #[test]
     fn avd_references_are_complete_bounded_and_support_relocated_data() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-avd-completeness");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-avd-completeness");
         let root = base.join("avd");
         let relocated = base.join("elsewhere/Pixel.avd");
         std::fs::create_dir_all(&root).unwrap();
@@ -1013,7 +1013,7 @@ mod tests {
 
     #[test]
     fn android_keeps_the_newest_what_gradle_wants_and_emulator_images() {
-        let (base, tree) = tree_with(
+        let (base, tree, _cleanup) = tree_with(
             "android",
             &[
                 r"build-tools\34.0.0",
@@ -1059,7 +1059,7 @@ mod tests {
 
     #[test]
     fn python_keeps_the_newest_pins_and_venv_bases() {
-        let (base, tree) = tree_with("py", &["Python311", "Python312", "Python313", "Python310"]);
+        let (base, tree, _cleanup) = tree_with("py", &["Python311", "Python312", "Python313", "Python310"]);
         let apps = vec![
             app("Python 3.13.1 (64-bit)", Some(base.join("Python313"))),
             // no folder in its entry, as python.org's installer leaves it: found by its registration
@@ -1080,7 +1080,7 @@ mod tests {
 
     #[test]
     fn dotnet_offers_older_patches_and_sdks_never_another_major() {
-        let (base, tree) = tree_with(
+        let (base, tree, _cleanup) = tree_with(
             "dotnet",
             &[
                 r"sdk\8.0.100",

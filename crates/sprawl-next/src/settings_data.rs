@@ -75,6 +75,7 @@ pub struct Env {
     /// "Scan with Sprawl" is in Explorer's menu now (as read when the page opened, and after a
     /// Save changed it).
     pub explorer: bool,
+    pub explorer_busy: bool,
     /// What adds, removes and reads that entry: [`MenuIo::NONE`] (touches nothing) but in the
     /// window `main` makes.
     pub menu: MenuIo,
@@ -133,6 +134,7 @@ impl Env {
             admin: Vec::new(),
             admin_io: AdminIo::NONE,
             explorer: false,
+            explorer_busy: false,
             menu: MenuIo::NONE,
             alert_task: crate::alert_task::Task::default(),
             community: Some(false),
@@ -171,14 +173,13 @@ impl Default for AdminIo {
     }
 }
 
-/// The permissions this build acts on: the Windows menu and clean-up commands from the user's
-/// own folders. Changed in Settings only while Sprawl runs as administrator.
-pub const ADMIN_LIVE: [&str; 2] = ["adminShellMenu", "adminUserTools"];
+/// Permissions changed in Settings only while Sprawl runs as administrator.
+pub const ADMIN_LIVE: [&str; 3] = ["adminShellMenu", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
 /// The permissions whose features return in Sprawl 2.1 (handing an application to the
-/// uninstaller, Claude Code and Codex, MCP tools reading the disk): their saved value is shown
+/// uninstaller, Claude Code and Codex): their saved value is shown
 /// and kept, and nothing here grants them.
-pub const ADMIN_LATER: [&str; 3] = ["adminHandOff", "adminClaudeCode", "adminMcpDisk"];
+pub const ADMIN_LATER: [&str; 2] = ["adminHandOff", "adminClaudeCode"];
 
 /// Why a permission whose feature returns in 2.1 is fixed.
 pub const RETURNS_IN_2_1: &str = sprawl_shell::later::PERMISSIONS;
@@ -196,7 +197,7 @@ pub struct MenuIo {
     /// The start's move of the old name's entry over to Sprawl's.
     pub migrate: fn(),
     /// Whether the entry is there.
-    pub installed: fn() -> bool,
+    pub installed: fn() -> Option<bool>,
 }
 
 fn changes_nothing(_: bool) -> bool {
@@ -205,15 +206,15 @@ fn changes_nothing(_: bool) -> bool {
 
 fn moves_nothing() {}
 
-fn not_there() -> bool {
-    false
+fn not_there() -> Option<bool> {
+    Some(false)
 }
 
 impl MenuIo {
     pub const SYSTEM: MenuIo = MenuIo {
         set: sprawl_shell::explorer_menu::set,
         migrate: sprawl_shell::explorer_menu::migrate,
-        installed: sprawl_shell::explorer_menu::installed,
+        installed: sprawl_shell::explorer_menu::try_installed,
     };
     pub const NONE: MenuIo = MenuIo { set: changes_nothing, migrate: moves_nothing, installed: not_there };
 }
@@ -229,6 +230,7 @@ const NEVER_SAVES: &str = "This run does not save settings.";
 
 /// What a Save says when the menu could not be changed (1.0.16's words).
 pub const MENU_NOT_CHANGED: &str = "couldn't change Explorer's menu";
+pub(crate) const MENU_BUSY: &str = "Explorer's menu is being updated. Try again when it finishes.";
 
 /// A setting that cannot be saved as it stands: the section and group to show it in, and why.
 #[derive(Clone, Debug, PartialEq)]
@@ -248,6 +250,14 @@ pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<WrittenSettings
 pub struct WrittenSettings {
     pub settings: Settings,
     pub alert_warning: Option<&'static str>,
+    pub admin: Vec<AdminSaved>,
+}
+
+pub struct AdminSaved {
+    key: &'static str,
+    submitted: bool,
+    actual: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -259,6 +269,10 @@ pub enum WriteError {
 pub(crate) const WIZARD_DONE: &str = "wizard_done";
 pub(crate) const WIZARD_PROVIDER: &str = "wizardAiProvider";
 const PROVIDER_IDS: [&str; 5] = ["off", "anthropic", "claude-code", "codex", "open-ai"];
+
+pub(crate) fn read_community_choice() -> Option<bool> {
+    sprawl_advisor::memory::Memory::load_app().ok().map(|memory| !memory.community_off)
+}
 
 fn saved_provider(settings: &Settings) -> Option<Provider> {
     let id = settings.get(WIZARD_PROVIDER)?;
@@ -297,6 +311,9 @@ pub struct SaveAttempt {
     draft: Arc<SaveDraft>,
     pub sequence: u64,
     pub alert_warning: Option<&'static str>,
+    pub admin_saved: Vec<AdminSaved>,
+    admin: Vec<(&'static Pref, bool)>,
+    admin_io: AdminIo,
     values: Vec<(&'static str, String)>,
     retries: Vec<&'static str>,
     history: Option<HistoryChoice>,
@@ -304,7 +321,19 @@ pub struct SaveAttempt {
 
 impl SaveAttempt {
     pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.values.iter().map(|&(key, _)| key)
+        self.values.iter().map(|&(key, _)| key).chain(self.admin.iter().map(|(p, _)| p.key))
+    }
+
+    pub fn has_file_edits(&self) -> bool {
+        !self.values.is_empty()
+    }
+
+    pub fn apply_admin(&self) -> Vec<AdminSaved> {
+        self.admin.iter().map(|&(p, submitted)| {
+            let error = (self.admin_io.set)(p.key, submitted).err()
+                .map(|why| format!("{} is unchanged ({why})", p.label.to_lowercase()));
+            AdminSaved { key: p.key, submitted, actual: (self.admin_io.get)(p.key), error }
+        }).collect()
     }
 
     pub fn write(&self, staged: &mut Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> std::io::Result<()> {
@@ -480,6 +509,7 @@ pub fn snapshot(store: &Store, fallback: &Settings) -> Settings {
 
 /// The keys of the settings file a change of setting `key` writes (`stage_pref`).
 pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
+    if is_admin(key) { return &[]; }
     match key {
         WIZARD_DONE => &[WIZARD_DONE],
         WIZARD_PROVIDER => &[WIZARD_PROVIDER],
@@ -555,7 +585,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
 /// The five permissions: kept in the store only an administrator can write
 /// (`sprawl_shell::admin_store`), not in the settings file. (Always run as administrator is an
 /// ordinary setting of the file.)
-pub const ADMIN: [&str; 5] = ["adminShellMenu", "adminHandOff", "adminClaudeCode", "adminUserTools", "adminMcpDisk"];
+pub const ADMIN: [&str; 5] = ["adminShellMenu", "adminHandOff", "adminClaudeCode", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
 pub fn is_admin(key: &str) -> bool {
     ADMIN.contains(&key)
@@ -564,12 +594,12 @@ pub fn is_admin(key: &str) -> bool {
 /// Settings the draft holds but Save does not write, shown fixed with their saved state:
 /// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
 ///   the Advisor's memory;
-/// - the three administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
+/// - the administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
 /// - the results table's columns: the table keeps its own (`page::TABLE_KEY`), shown and hidden
 ///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "uninstaller")
         || key == "searchColumns"
 }
 
@@ -592,7 +622,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
         "ai" => sprawl_shell::later::AI,
-        "mcp" => sprawl_shell::later::MCP,
         _ => RETURNS_IN_2_1,
     }
 }
@@ -765,10 +794,17 @@ impl Draft {
         if !(self.env.menu.set)(want) {
             self.unapplied.push(MENU_NOT_CHANGED.into());
         }
-        self.env.explorer = (self.env.menu.installed)();
-        let shown = on(self.env.explorer);
-        self.values.insert("oExplorer", shown.clone());
-        self.orig.insert("oExplorer", shown);
+        self.take_explorer_snapshot((self.env.menu.installed)());
+    }
+
+    pub(crate) fn take_explorer_snapshot(&mut self, installed: Option<bool>) {
+        self.env.explorer_busy = installed.is_none();
+        if let Some(installed) = installed {
+            self.env.explorer = installed;
+            let shown = on(installed);
+            self.values.insert("oExplorer", shown.clone());
+            self.orig.insert("oExplorer", shown);
+        }
     }
 
     fn save_changes(&mut self, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
@@ -791,21 +827,8 @@ impl Draft {
         }
         // what the draft asks of each, before the file's write reads the draft again
         let admin: Vec<(&'static Pref, bool)> = admin.into_iter().map(|p| (p, self.on(p.key))).collect();
-        let mut saved = if changed.is_empty() && !looks && setup.is_none() { Vec::new() } else { self.save_file(changed, looks, setup)? };
-        for (p, want) in admin {
-            if let Err(e) = (self.env.admin_io.set)(p.key, want) {
-                self.unapplied.push(format!("{} is unchanged ({e})", p.label.to_lowercase()));
-            }
-            let now = (self.env.admin_io.get)(p.key);
-            match self.env.admin.iter_mut().find(|(k, _)| *k == p.key) {
-                Some(slot) => slot.1 = now,
-                None => self.env.admin.push((p.key, now)),
-            }
-            let shown = on(now);
-            self.values.insert(p.key, shown.clone());
-            self.orig.insert(p.key, shown);
-            saved.push(p.key);
-        }
+        let mut saved = if changed.is_empty() && !looks && admin.is_empty() && setup.is_none() { Vec::new() }
+            else { self.save_file(changed, looks, admin, setup)? };
         if let Some(want) = menu {
             self.apply_explorer(want);
             saved.push("oExplorer");
@@ -815,7 +838,7 @@ impl Draft {
 
     /// The file's part of [`save`](Self::save): the settings `changed` (and the Theme page's
     /// picks when `looks`) staged and written through the store.
-    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
+    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool, admin: Vec<(&'static Pref, bool)>, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
         let mut staged = self.settings.clone();
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
@@ -868,10 +891,12 @@ impl Draft {
         }
         self.sequence = next_save_sequence();
         let setup_keys: Vec<_> = setup_values.iter().map(|(key, _)| *key).collect();
+        let admin_keys: Vec<_> = admin.iter().map(|(p, _)| p.key).collect();
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
             alert_warning: None,
+            admin_saved: Vec::new(), admin, admin_io: self.env.admin_io,
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).chain(setup_values).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
             history,
@@ -885,16 +910,20 @@ impl Draft {
                 Err(WriteError::Failed(why)) => return Err(WriteError::Failed(why)),
                 Err(WriteError::Waiting(why)) => {
                     self.outstanding.extend(changed.iter().filter(|p| p.key != "searchHistory").map(|p| (p.key, self.sequence)));
+                    self.outstanding.extend(admin_keys.iter().map(|&key| (key, self.sequence)));
                     return Err(WriteError::Waiting(why));
                 }
             },
             (Store::Real, None) => return Err(WriteError::Failed("Couldn't save the settings: this window has no settings writer.".into())),
             (Store::File(path), None) => {
                 // a refusal by the save's own checks is a sentence of its own, said as it is
-                staged.save_to(path).map_err(|e| WriteError::Failed(sprawl_shell::settings::save_error_words("Couldn't save the settings", &e)))?;
-                WrittenSettings { settings: staged, alert_warning: None }
+                if attempt.has_file_edits() {
+                    staged.save_to(path).map_err(|e| WriteError::Failed(sprawl_shell::settings::save_error_words("Couldn't save the settings", &e)))?;
+                }
+                WrittenSettings { settings: staged, alert_warning: None, admin: attempt.apply_admin() }
             }
         };
+        self.apply_admin_results(written.admin, self.sequence, true);
         self.settings = written.settings;
         self.alert_warning = written.alert_warning;
         self.values = Self::read(&self.settings, &self.env);
@@ -910,8 +939,29 @@ impl Draft {
         for p in &changed {
             self.outstanding.remove(p.key);
         }
+        for key in &admin_keys { self.outstanding.remove(key); }
         self.history_edit = None;
-        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).chain(setup_keys).collect())
+        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).chain(admin_keys).chain(setup_keys).collect())
+    }
+
+    fn apply_admin_results(&mut self, results: Vec<AdminSaved>, sequence: u64, same_draft: bool) -> bool {
+        let mut applied = false;
+        for result in results {
+            let key = result.key;
+            if self.saved_at(key) >= sequence { continue; }
+            let edited = if same_draft { self.on(key) != result.submitted } else { self.values.get(key) != self.orig.get(key) };
+            self.env.admin.retain(|(k, _)| *k != key);
+            self.env.admin.push((key, result.actual));
+            let actual = on(result.actual);
+            if !edited { self.values.insert(key, actual.clone()); }
+            self.orig.insert(key, actual);
+            self.saved_at.insert(key, sequence);
+            if sequence == self.sequence {
+                self.unapplied.extend(result.error);
+            }
+            applied = true;
+        }
+        applied
     }
 
     /// The picks that changed, and the user's own set if it did, put in the settings to write:
@@ -962,20 +1012,22 @@ impl Draft {
 
     /// Apply a late completion to its own draft. Keep edits made after submission and
     /// skip keys already confirmed by a newer Save. Returns whether this is the latest attempt.
-    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
-        if !Arc::ptr_eq(&self.identity, &attempt.draft) {
+    pub fn late_saved(&mut self, mut attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
+        let same = Arc::ptr_eq(&self.identity, &attempt.draft);
+        self.save_finished(&attempt);
+        let admin = self.apply_admin_results(std::mem::take(&mut attempt.admin_saved), attempt.sequence, same);
+        if !same {
             if follow_theme {
                 self.follow_saved_theme(written);
                 return Some(false);
             }
-            return None;
+            return admin.then_some(false);
         }
-        self.save_finished(&attempt);
         if attempt.history == self.history_edit {
             self.history_edit = None;
         }
         let mut saved = Self::read(written, &self.env);
-        let mut applied = false;
+        let mut applied = admin;
         for (key, submitted) in attempt.values {
             if self.saved_at.get(key).is_some_and(|&at| at >= attempt.sequence) {
                 continue;
@@ -1251,6 +1303,7 @@ pub(crate) mod menu_fake {
     thread_local! {
         static THERE: Cell<bool> = const { Cell::new(false) };
         static WORKS: Cell<bool> = const { Cell::new(true) };
+        static BUSY: Cell<bool> = const { Cell::new(false) };
         static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -1270,9 +1323,9 @@ pub(crate) mod menu_fake {
         call("migrate".into());
     }
 
-    fn installed() -> bool {
+    fn installed() -> Option<bool> {
         call("installed".into());
-        THERE.get()
+        (!BUSY.get()).then(|| THERE.get())
     }
 
     pub const IO: MenuIo = MenuIo { set, migrate, installed };
@@ -1281,11 +1334,16 @@ pub(crate) mod menu_fake {
     pub fn reset(there: bool, works: bool) {
         THERE.set(there);
         WORKS.set(works);
+        BUSY.set(false);
         CALLS.with(|c| c.borrow_mut().clear());
     }
 
     pub fn works(works: bool) {
         WORKS.set(works);
+    }
+
+    pub fn busy(busy: bool) {
+        BUSY.set(busy);
     }
 
     /// The calls made since the last look.
@@ -1299,11 +1357,12 @@ pub(crate) mod tests {
     use super::*;
 
     /// A settings file of its own in a folder of its own: never the user's.
-    pub(crate) fn scratch(name: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("sprawl-next-{name}-{}", std::process::id()));
+    pub(crate) fn scratch(name: &str) -> (PathBuf, PathBuf, crate::TestCleanup) {
+        let mut root = std::env::temp_dir().join(format!("sprawl-next-{name}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut root);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Sprawl")).unwrap();
-        (root.clone(), root.join("Sprawl").join("settings.ini"))
+        (root.clone(), root.join("Sprawl").join("settings.ini"), cleanup)
     }
 
     fn draft(store: Store) -> Draft {
@@ -1339,7 +1398,7 @@ pub(crate) mod tests {
 
     #[test]
     fn save_writes_the_changed_settings_through_the_store_and_keeps_every_other_key() {
-        let (root, file) = scratch("save");
+        let (root, file, _cleanup) = scratch("save");
         std::fs::write(&file, "keepMe=yes\r\nsettingsSchema=1\r\ndecimal=0\r\n").unwrap();
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("decimal", "1");
@@ -1372,7 +1431,7 @@ pub(crate) mod tests {
         d.set("decimal", "1");
         assert!(d.save().is_err());
         assert!(d.dirty(), "the draft is kept");
-        let (root, file) = scratch("bad");
+        let (root, file, _cleanup) = scratch("bad");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("tuneLaterDays", "9999");
         let bad = d.invalid().unwrap();
@@ -1389,7 +1448,7 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_the_page_is_not_wired_to_are_not_written() {
-        let (root, file) = scratch("unwired");
+        let (root, file, _cleanup) = scratch("unwired");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("adminClaudeCode", "1");
         d.set("aiWebLookup", "1");
@@ -1431,12 +1490,11 @@ pub(crate) mod tests {
 
     const ADMIN_FAKE: AdminIo = AdminIo { get: admin_fake::get, set: admin_fake::set };
 
-    /// Always run as administrator is an ordinary setting of the file; the two permissions this
-    /// build acts on are written to their store after the file, never into it, and the switch then
-    /// shows what the store holds; the three that return in 2.1 are never written.
+    /// Always run as administrator is an ordinary setting of the file. Live permissions are
+    /// written to their store after the file, and the switches show what the store holds.
     #[test]
     fn always_run_goes_to_the_file_and_the_live_permissions_to_their_store() {
-        let (root, file) = scratch("admin-save");
+        let (root, file, _cleanup) = scratch("admin-save");
         std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         let env = Env { elevated: true, admin_io: ADMIN_FAKE, admin: vec![("adminClaudeCode", true)], ..Env::demo() };
         let mut d = Draft::new(Settings::load_from(&file), env, Store::File(file.clone()));
@@ -1448,8 +1506,8 @@ pub(crate) mod tests {
         d.set("adminMcpDisk", "1");
         let mut saved = d.save().unwrap();
         saved.sort();
-        assert_eq!(saved, ["adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
-        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminUserTools".to_string(), true)], "in the settings' order; nothing of 2.1's");
+        assert_eq!(saved, ["adminMcpDisk", "adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
+        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminUserTools".to_string(), true), ("adminMcpDisk".to_string(), true)]);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("oAlwaysAdmin=1") && !text.contains("admin"), "{text}");
         assert!(d.unapplied.is_empty());
@@ -1483,7 +1541,7 @@ pub(crate) mod tests {
     /// was written, as 1.0.16's does, and the switch then shows what the registry has.
     #[test]
     fn the_explorer_switch_is_applied_after_the_file_and_never_written_into_it() {
-        let (root, file) = scratch("explorer-switch");
+        let (root, file, _cleanup) = scratch("explorer-switch");
         std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         menu_fake::reset(false, true);
         let env = Env { menu: menu_fake::IO, ..Env::demo() };
@@ -1528,7 +1586,7 @@ pub(crate) mod tests {
         d.set("oExplorer", "1");
         assert_eq!(d.save(), Err(NEVER_SAVES.to_string()));
         assert!(d.dirty());
-        let (root, file) = scratch("explorer-failed");
+        let (root, file, _cleanup) = scratch("explorer-failed");
         let mut d = Draft::new(Settings::default(), env, Store::File(file));
         d.writer = Some(Box::new(|_, _| Err(WriteError::Failed("Couldn't save the settings: the disk is full".into()))));
         d.set("decimal", "1");
@@ -1564,7 +1622,7 @@ pub(crate) mod tests {
     /// and a Save with none writes nothing at all.
     #[test]
     fn an_empty_save_after_a_menu_change_writes_nothing() {
-        let (root, file) = scratch("empty-save");
+        let (root, file, _cleanup) = scratch("empty-save");
         std::fs::write(&file, "settingsSchema=1\r\nunits=uMB\r\n").unwrap();
         let before = std::fs::read(&file).unwrap();
         let store = Store::File(file.clone());
@@ -1589,7 +1647,7 @@ pub(crate) mod tests {
     /// does not put its own older list back.
     #[test]
     fn two_drafts_then_a_second_save_keep_both_windows_list_items() {
-        let (root, file) = scratch("two-drafts");
+        let (root, file, _cleanup) = scratch("two-drafts");
         std::fs::write(&file, "settingsSchema=1\r\nscanExclude=D:\\Old\r\n").unwrap();
         let store = Store::File(file.clone());
         let open = || Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store.clone());
@@ -1617,7 +1675,7 @@ pub(crate) mod tests {
     /// draft keeps its change.
     #[test]
     fn two_drafts_adding_to_99_folders_to_skip_the_second_save_fails_and_writes_nothing() {
-        let (root, file) = scratch("exclude-limit");
+        let (root, file, _cleanup) = scratch("exclude-limit");
         let list: Vec<String> = (1..=99).map(|i| format!("D:\\Skip {i}")).collect();
         std::fs::write(&file, format!("settingsSchema=1\r\nscanExclude={}\r\n", list.join(";"))).unwrap();
         let store = Store::File(file.clone());
@@ -1640,7 +1698,7 @@ pub(crate) mod tests {
     /// read again.
     #[test]
     fn a_failed_write_keeps_the_draft_and_a_retry_saves_it() {
-        let (root, file) = scratch("retry");
+        let (root, file, _cleanup) = scratch("retry");
         std::fs::write(&file, "settingsSchema=1\r\nthis line is not a setting\r\n").unwrap();
         let store = Store::File(file.clone());
         let mut d = Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store);
@@ -1669,10 +1727,10 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "searchColumns"] {
+        for k in ["adminClaudeCode", "adminHandOff", "searchColumns"] {
             assert!(not_wired(k), "{k}");
         }
-        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "oExplorer", "oTreemap", "searchDrivesOn"] {
+        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "adminMcpDisk", "oExplorer", "oTreemap", "searchDrivesOn"] {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
         assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");
@@ -1687,7 +1745,7 @@ pub(crate) mod tests {
     /// (the changed ones, and the user's own set), and Cancel throws away.
     #[test]
     fn the_theme_picks_are_draft_edits_saved_as_the_winui_keys() {
-        let (root, file) = scratch("looks");
+        let (root, file, _cleanup) = scratch("looks");
         std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\nlook.corners=pills\r\n").unwrap();
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         assert!(!d.dirty() && !d.look_dirty());
@@ -1761,7 +1819,7 @@ pub(crate) mod tests {
     #[test]
     fn a_late_theme_save_resets_the_look_baseline() {
         for picked_since in [false, true] {
-            let (root, file) = scratch(&format!("late-look-{picked_since}"));
+            let (root, file, _cleanup) = scratch(&format!("late-look-{picked_since}"));
             std::fs::write(&file, "settingsSchema=1\r\n").unwrap();
             let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
             let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1787,7 +1845,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_save_writes_the_keys_the_shared_code_stages() {
-        let (root, file) = scratch("stored");
+        let (root, file, _cleanup) = scratch("stored");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("searchDrivesOn", "D:\\");
         d.set("searchMaxHits", "123457");

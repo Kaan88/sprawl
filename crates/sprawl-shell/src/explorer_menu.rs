@@ -185,7 +185,15 @@ pub fn installed() -> bool {
     if crate::settings::read_only() {
         return false;
     }
-    installed_in(&mut CurrentUser)
+    MenuTurn::account_name().and_then(|name| with_turn(&name, 3000, || installed_in(&mut CurrentUser))).unwrap_or(false)
+}
+
+/// A busy cleanup can temporarily remove the verb. A UI can retain its last stable state.
+pub fn try_installed() -> Option<bool> {
+    if crate::settings::read_only() {
+        return Some(false);
+    }
+    with_turn(&MenuTurn::account_name()?, 0, || installed_in(&mut CurrentUser))
 }
 
 /// The user's own keys (`HKEY_CURRENT_USER`), each opened for the one step and closed after.
