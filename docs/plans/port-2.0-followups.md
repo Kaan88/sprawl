@@ -154,3 +154,13 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - Batch 20 release verification. In a disposable Windows account, upgrade a 1.0.16 install that already has alerts enabled and verify that its existing task still launches `sprawl.exe --check`. Verify click, dismissal and timeout of the Windows notification, then turn off both alerts and confirm the task is removed. Automated tests inject task registration and notification display.
 - Batch 23 rule approvals. Wire the separate management of imported and approved rule definitions, including forgetting them. The community catalogue uses its existing per-definition enablement and its own pack switches.
 - PR 76 review (ChatGPT Pro, low): tick keys are now case-exact, so a lowercased key carried across an administrator restart by an older build no longer matches. It fails safe and selects nothing, but there is no notice that the selection could not be restored. Report unmatched carried keys, and never migrate one when case-only siblings exist. Also: the volume stamp is serial plus DOS device mapping, not a GUID (cloned volumes); ReFS ids with a nonzero upper half are refused by WOF and rename checks.
+- VM hand checks 2026-12-12/13 (main a1a3655d build), small items for 2.1:
+  - Swapped-stick refusal ("The drive U:\ has changed") comes only after Yes on the confirmation; refuse before asking.
+  - Free-space wipe Stop: "temporary files left" text shows even when EFSTMPWP holds 0 MB.
+  - Unsigned local builds show "unknown publisher" in UAC (expected; release is signed).
+  - Recycle Bin off refusal reads "turned off on T:; left as it is": stray ";".
+  - ReFS rename refusal says "Scan its folder before renaming it", but rescanning can't help when the file ID has a nonzero upper half; say it can't be renamed safely on this drive.
+  - MCP: elevated window's scan_report says "couldn't be read (no administrator rights)"; with the switch off, a refused scan_path says "isn't a plain local folder ... Access is denied" instead of naming the missing rights.
+  - Settings clipping (feedback: no clipped rows): Scanning > Administrator permissions intro "...ask Sp..." and MCP subtitle "...only an a..."; Cleaning > Idle applications labels "(da...", "unused...", "for (...".
+  - Options menu offers "Restart as Administrator" in an already elevated window.
+  - Sprawl's own row menu stays open behind the Windows menu while that is open.
