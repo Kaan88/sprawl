@@ -135,27 +135,22 @@ impl Rereads {
     }
 
     fn overlaps_change(&self, root: &str, read_since: Option<Instant>) -> bool {
-        self.overlaps_change_with_gaps(root, read_since, &[])
-    }
-
-    fn overlaps_change_with_gaps(&self, root: &str, read_since: Option<Instant>, gaps: &[String]) -> bool {
         let older = |when: Instant| read_since.is_none_or(|started| started <= when);
-        self.changed_anywhere.is_some_and(|when| older(when) || !gaps.is_empty())
+        self.changed_anywhere.is_some_and(older)
             || self.pending().any(|work| work.area.overlaps(root))
             || self.fences.iter().any(|(_, area)| area.overlaps(root))
-            || self.changed_areas.iter().any(|(area, when)| {
-                overlaps(area, root) && (older(*when) || gaps.iter().any(|gap| overlaps(area, gap)))
-            })
+            || self.changed_areas.iter().any(|(area, when)| older(*when) && overlaps(area, root))
     }
 
     fn stale_place(&self, place: &Place) -> bool {
         if place.scan { return false; }
         let root = search_places::norm(&place.root);
-        // An error with no known path can still hide a change anywhere in this read.
+        // Unknown gaps can hide changes anywhere. When all gaps are located, the selection
+        // check can reject just the rows they affect, even if an earlier change was in a gap.
         let read_since = place.read_since.filter(|_| place.saved.is_none()
             && place.errors == place.read_gaps.len() as u64
             && place.read_gaps.iter().all(|gap| search_places::within(gap, &root)));
-        self.overlaps_change_with_gaps(&root, read_since, &place.read_gaps) || self.index_was_renamed(place)
+        self.overlaps_change(&root, read_since) || self.index_was_renamed(place)
     }
 
     fn index_was_renamed(&self, place: &Place) -> bool {
@@ -1051,6 +1046,38 @@ mod tests {
         assert_eq!(n.page.rereads.scan_refusal(), Some(STALE_SCAN), "scan overlapped the verb");
         n.page.rereads.scan_replaced(&roots, newer);
         assert_eq!(n.page.rereads.scan_refusal(), None);
+    }
+
+    #[test]
+    fn a_known_read_gap_only_refuses_overlapping_rows_after_refresh() {
+        let (mut n, _) = crate::tests::dispatching();
+        let mut tree = tree_of(&[("picked.bin", 0, 1, false), ("picked-folder", 0, 0, true), ("unreadable", 2, 0, true)]);
+        tree.root_path = r"T:\".into();
+        let unreadable = tree.path_of(3);
+        let when = Instant::now();
+        n.record_mutation(when, Vec::new(), std::slice::from_ref(&unreadable), false);
+        assert!(n.page.rereads.finish_fences(when + FIRST + AGAIN));
+
+        let mut place = find::of_scan(Arc::new(tree));
+        place.scan = false;
+        place.read_since = Some(when + FIRST + AGAIN + POLL);
+        place.errors = 1;
+        place.read_gaps = Arc::from([search_places::norm(&unreadable)]);
+        n.page.places.push(Arc::new(place));
+        n.page.tab = crate::page::SEARCH_TAB;
+        n.set_launch_query(Some("picked"));
+        let hits = find::search(&n.page.places, "picked", Default::default(), n.page.sort(), 1, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(n.page.set_hits(hits, 1));
+        assert_eq!(n.page.hits.rows.len(), 2);
+        for &row in &n.page.hits.rows {
+            let (place, id) = n.page.hits.item(row).unwrap();
+            let refusal = n.page.search_mutation_refusal(&n.page.search_selection(vec![row]));
+            if place.ix.is_dir(id) {
+                assert!(refusal.is_some_and(|why| why.contains("could not be read")));
+            } else {
+                assert_eq!(refusal, None, "the earlier change in an unreadable sibling cannot hide this file");
+            }
+        }
     }
 
     #[test]
