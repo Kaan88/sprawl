@@ -188,22 +188,23 @@ impl State {
                     self.start_scan(path);
                 }
             }
-            "mSelectFolder" => {
-                if let Some(p) = dialogs::pick_folders(self.hwnd, false).pop() {
-                    self.start_scan(p);
+            "mSelectFolder" | "mSelectMultiple" => {
+                let multi = name == "mSelectMultiple";
+                match dialogs::pick_folders(self.hwnd, multi) {
+                    Ok(paths) if multi && !paths.is_empty() => self.start(Source::Folders(paths)),
+                    Ok(mut paths) => {
+                        if let Some(path) = paths.pop() {
+                            self.start_scan(path);
+                        }
+                    }
+                    Err(e) => self.tell("Select folders", &format!("Couldn't open the folder picker ({e}).")),
                 }
             }
-            "mSelectMultiple" => {
-                let v = dialogs::pick_folders(self.hwnd, true);
-                if !v.is_empty() {
-                    self.start(Source::Folders(v));
-                }
-            }
-            "mSelectCsv" => {
-                if let Some(p) = dialogs::pick_csv(self.hwnd) {
-                    self.start(Source::Csv(p));
-                }
-            }
+            "mSelectCsv" => match dialogs::pick_csv(self.hwnd) {
+                Ok(Some(p)) => self.start(Source::Csv(p)),
+                Ok(None) => {}
+                Err(e) => self.tell("Open CSV", &format!("Couldn't open the CSV picker ({e}).")),
+            },
             "mStop" => self.stop_scan(),
             "mReselectChild" if has_tree => {
                 if let Some(c) = self.child_stack.pop().filter(|&c| c < self.tree.as_ref().unwrap().nodes.len()) {

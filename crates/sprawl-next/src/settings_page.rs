@@ -1621,12 +1621,16 @@ impl SettingsPage {
         Outcome::Redraw
     }
 
-    /// The executable the file dialog selected goes into the draft.
-    pub fn uninstaller_browsed(&mut self, path: Option<std::path::PathBuf>) {
-        if let Some(path) = path {
-            self.draft.set("uninstaller", path.to_string_lossy().into_owned());
-            self.note = None;
-            self.edits += 1;
+    /// Stage the selected executable or show a warning if the picker failed.
+    pub fn uninstaller_browsed(&mut self, picked: Result<Option<std::path::PathBuf>, String>) {
+        match picked {
+            Ok(Some(path)) => {
+                self.draft.set("uninstaller", path.to_string_lossy().into_owned());
+                self.note = None;
+                self.edits += 1;
+            }
+            Ok(None) => {}
+            Err(why) => self.say(&format!("Couldn't open the uninstaller picker ({why})."), true),
         }
     }
 
@@ -3264,14 +3268,25 @@ mod tests {
     #[test]
     fn uninstaller_browse_stages_the_path_and_save_validates_it() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page.draft.env.elevated = true;
         open(&mut r, Sec::Cleaning);
         let row = r.page.row_rect("uninstaller").unwrap();
-        assert_eq!(r.click(Rect::new(row.right() - 66.0, row.y, 40.0, row.h)), Outcome::BrowseUninstaller);
-        r.page.uninstaller_browsed(None);
+        let (x, y) = (row.right() - 46.0, row.cy());
+        let now = Instant::now();
+        let scale = r.scale;
+        r.page.press_in(x, y, Mods::default(), 1, Some(Shaped { gfx: &mut r.gfx, now, scale }));
+        assert_eq!(r.page.release_in(x, y, Some(Shaped { gfx: &mut r.gfx, now, scale })), Outcome::BrowseUninstaller);
+        r.page.uninstaller_browsed(Ok(None));
+        assert_eq!(r.page.note(), None);
+        assert!(!r.page.draft.dirty());
+
+        r.page.uninstaller_browsed(Err("access denied".into()));
+        assert_eq!(r.page.note(), Some(("Couldn't open the uninstaller picker (access denied).", true)));
         assert!(!r.page.draft.dirty());
 
         let path = r.root.as_ref().unwrap().join("My uninstaller.EXE");
-        r.page.uninstaller_browsed(Some(path.clone()));
+        r.page.uninstaller_browsed(Ok(Some(path.clone())));
+        assert_eq!(r.page.note(), None);
         assert_eq!(r.page.save(), Outcome::Redraw, "a missing executable cannot be saved");
         assert_eq!(Settings::load_from(&r.file()).get("uninstaller"), None);
 

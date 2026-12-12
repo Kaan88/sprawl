@@ -45,7 +45,7 @@ use crate::page::{caption, Hover, Page, View};
 use crate::settings_data::{self, Env, Store};
 use crate::settings_page::{Outcome, SettingsPage, FIND_TIMER, SCROLL};
 use crate::settings_rows::Act;
-use super::{explorer, Msg, Next};
+use super::{explorer, Msg, Next, PickerAnswer, PickerClose};
 use mdshared_ui::chrome::WinButton;
 
 pub fn command_section(cmd: Cmd) -> Option<Sec> {
@@ -373,14 +373,29 @@ impl Next {
         if sp.draft.env.community.is_some() || crate::community_downloads::Preferences::read(&sp.draft.settings).choice.is_some() {
             return;
         }
-        let id = self.settings_community_read_id;
+        let id = self.settings_page_id;
         sp.draft.env.community_loading = true;
         std::thread::spawn(move || post.send(Msg::SettingsCommunityChoice(id, read())));
     }
 
     pub(crate) fn take_settings_community_choice(&mut self, id: u64, choice: Option<bool>) {
-        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_community_read_id) {
+        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_page_id) {
             sp.take_community_fallback(choice);
+        }
+    }
+
+    fn browse_uninstaller(&mut self, owner: Option<isize>) -> Result<(), String> {
+        let owner = owner.ok_or("the Settings window is unavailable")?;
+        let id = self.settings_page_id;
+        self.start_picker(|_| move || {
+            let picked = sprawl_shell::dialogs::pick_uninstaller(owner).map_err(|e| e.to_string());
+            PickerAnswer::Uninstaller(id, picked)
+        })
+    }
+
+    pub(crate) fn take_settings_uninstaller(&mut self, id: u64, picked: Result<Option<PathBuf>, String>) {
+        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_page_id) {
+            sp.uninstaller_browsed(picked);
         }
     }
 
@@ -458,7 +473,7 @@ impl Next {
         self.settings_open = Some(sp);
         self.load_settings_keep_list();
         self.settings_alert_read_id += 1;
-        self.settings_community_read_id += 1;
+        self.settings_page_id += 1;
         if self.saves {
             self.read_settings_community_choice(settings_data::read_community_choice);
         }
@@ -511,6 +526,9 @@ impl Next {
 
     pub(crate) fn close_after_operation(&mut self, requested: bool, effect: impl FnOnce(&mut Self, Outcome)) {
         if !requested {
+            return;
+        }
+        if self.defer_picker_close(PickerClose::Request) {
             return;
         }
         if self.page.deleting.defer_close_for_overwrite_report() {
@@ -711,10 +729,8 @@ impl Next {
             }
             Outcome::BrowseUninstaller => {
                 self.let_go(cx);
-                let owner = crate::winicon::hwnd(cx.window()).unwrap_or(0);
-                let path = sprawl_shell::dialogs::pick_uninstaller(owner);
-                if let Some(sp) = &mut self.settings_open {
-                    sp.uninstaller_browsed(path);
+                if let Err(why) = self.browse_uninstaller(crate::winicon::hwnd(cx.window())) {
+                    self.take_settings_uninstaller(self.settings_page_id, Err(why));
                 }
             }
             Outcome::AskPutBack(_) | Outcome::PutBack(_) | Outcome::ClearRecent => unreachable!("handled by route_settings_outcome"),

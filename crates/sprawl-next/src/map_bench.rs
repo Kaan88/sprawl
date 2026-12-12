@@ -204,7 +204,7 @@ impl Next {
                     capture(cx, &b.out.join("window-after-rescan.png"));
                     b.enter(Phase::Done);
                     b.finish();
-                    cx.exit();
+                    self.exit_window(cx);
                 } else {
                     cx.request_redraw(room);
                 }
@@ -225,7 +225,8 @@ impl Next {
                 let state = format!("a tree {}, a scan running {}, the map drawn {}, waiting {}, a layer {}", self.page.tree.is_some(), self.page.header.job.is_some(), m.drawn_once, m.waiting(), m.layer.is_some());
                 b.lines.push(format!("stopped: the run was still in {phase:?} after {} s ({state})", DEADLINE.as_secs()));
                 b.finish();
-                cx.exit();
+                b.phase = Phase::Done;
+                self.exit_window(cx);
             }
             return;
         }
