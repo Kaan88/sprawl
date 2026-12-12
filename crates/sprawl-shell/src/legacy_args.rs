@@ -4,8 +4,8 @@
 //! administrator" start copies with `--from-setup`, `--resume-update`, `--remove-per-user`,
 //! `--elevated-restart`, `--advisor`, `--tick` and `--ticks-left`. [`route`] sorts a command
 //! line the way 1.0.16's `main` and `args` did; [`run_headless`] answers the ones that must
-//! never open a window and do nothing (`--check`, `--mcp`'s 2.1 reply). Nothing here touches the
-//! profile, the registry, a task or the network.
+//! never open the main window. The caller supplies the alert check. Nothing here directly
+//! touches the profile, the registry, a task or the network.
 //!
 //! The installed copy's routes are sorted by the shared code (`sprawl_install::lifecycle::route`)
 //! and run by the caller: `--uninstall` is `setup::uninstall`, `--remove-per-user` is
@@ -20,7 +20,7 @@ use std::io::{BufRead, Read, Write};
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
-    /// `--check` (first): the scheduled alert task. Exits 0 with no window, no notice, no output.
+    /// `--check` (first): runs the scheduled alert check without opening the main window.
     Check,
     /// `--mcp` (first): an MCP client's stdio server. Answers with the 2.1 error and exits.
     Mcp,
@@ -61,14 +61,18 @@ pub fn route(args: &[OsString]) -> Route {
     Route::Open(args.to_vec())
 }
 
-/// Answers a route that never opens a window and does nothing, and says the exit code; `None` for
+/// Runs a headless route and returns its exit code. Returns `None` for
 /// [`Route::Open`] and for the two the caller runs ([`Route::Uninstall`], [`Route::RemovePerUser`]).
 /// `input` and `output` are stdin and stdout: only `--mcp` reads or writes them, and what it
 /// writes is protocol messages and nothing else.
-pub fn run_headless(route: &Route, input: impl BufRead, output: impl Write) -> Option<i32> {
+pub fn run_headless(route: &Route, check: impl FnOnce(), input: impl BufRead, output: impl Write) -> Option<i32> {
     match route {
         Route::Open(_) | Route::Uninstall { .. } | Route::RemovePerUser => None,
-        Route::Check | Route::MigrateAlertTask => Some(0),
+        Route::Check => {
+            check();
+            Some(0)
+        }
+        Route::MigrateAlertTask => Some(0),
         Route::Mcp => {
             serve_unavailable(input, output);
             Some(0)
@@ -150,7 +154,7 @@ mod tests {
     /// Runs `route` headless on `stdin`, and gives the exit code and what reached stdout.
     fn headless(route: &Route, stdin: &str) -> (Option<i32>, String) {
         let mut out = Vec::new();
-        let code = run_headless(route, stdin.as_bytes(), &mut out);
+        let code = run_headless(route, || {}, stdin.as_bytes(), &mut out);
         (code, String::from_utf8(out).unwrap())
     }
 
@@ -192,14 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn check_and_the_other_no_ops_exit_zero_and_write_nothing() {
-        for line in [&["--check"][..], &["--migrate-alert-task"]] {
-            let (code, out) = headless(&routed(line), "");
-            assert_eq!(code, Some(0), "{line:?}");
-            assert_eq!(out, "", "{line:?}");
-        }
-        // even handed a pipe full of input, `--check` never reads it
-        assert_eq!(headless(&Route::Check, "{\"id\":1,\"method\":\"initialize\"}\n"), (Some(0), String::new()));
+    fn check_runs_headlessly_and_migration_stays_a_quiet_no_op() {
+        let mut checked = false;
+        let mut out = Vec::new();
+        let code = run_headless(&routed(&["--check"]), || checked = true, b"unused input".as_slice(), &mut out);
+        assert_eq!(code, Some(0));
+        assert!(checked && out.is_empty());
+        assert_eq!(headless(&routed(&["--migrate-alert-task"]), ""), (Some(0), String::new()));
         // opening a window is not headless
         assert_eq!(headless(&Route::Open(Vec::new()), ""), (None, String::new()));
         // the uninstall and the per-user helper are the caller's to run, never answered here
