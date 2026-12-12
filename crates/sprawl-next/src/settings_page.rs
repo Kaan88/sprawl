@@ -2035,18 +2035,19 @@ mod tests {
         size: (f32, f32),
         scale: f32,
         root: Option<std::path::PathBuf>,
+        _cleanup: crate::TestCleanup,
     }
 
     impl Rig {
         fn new(size: (f32, f32), scale: f32, dark: bool) -> Rig {
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (root, file) = scratch(&format!("page-{n}-{}-{}-{}", size.0, scale, dark));
+            let (root, file, cleanup) = scratch(&format!("page-{n}-{}-{}-{}", size.0, scale, dark));
             std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
             let mut page = SettingsPage::new(Settings::load_from(&file), Env::demo(), Store::File(file), 0);
             page.system_dark = dark;
             let gfx = Gfx::new();
-            Rig { page, gfx, size, scale, root: Some(root) }
+            Rig { page, gfx, size, scale, root: Some(root), _cleanup: cleanup }
         }
 
         /// The window under its title row, as the window draws the page.

@@ -1200,11 +1200,12 @@ pub(crate) mod tests {
     use super::*;
 
     /// A settings file of its own in a folder of its own: never the user's.
-    pub(crate) fn scratch(name: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn scratch(name: &str) -> (PathBuf, PathBuf, crate::TestCleanup) {
         let root = std::env::temp_dir().join(format!("sprawl-next-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let cleanup = crate::TestCleanup(root.clone());
         std::fs::create_dir_all(root.join("Sprawl")).unwrap();
-        (root.clone(), root.join("Sprawl").join("settings.ini"))
+        (root.clone(), root.join("Sprawl").join("settings.ini"), cleanup)
     }
 
     fn draft(store: Store) -> Draft {
@@ -1240,7 +1241,7 @@ pub(crate) mod tests {
 
     #[test]
     fn save_writes_the_changed_settings_through_the_store_and_keeps_every_other_key() {
-        let (root, file) = scratch("save");
+        let (root, file, _cleanup) = scratch("save");
         std::fs::write(&file, "keepMe=yes\r\nsettingsSchema=1\r\ndecimal=0\r\n").unwrap();
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("decimal", "1");
@@ -1273,7 +1274,7 @@ pub(crate) mod tests {
         d.set("decimal", "1");
         assert!(d.save().is_err());
         assert!(d.dirty(), "the draft is kept");
-        let (root, file) = scratch("bad");
+        let (root, file, _cleanup) = scratch("bad");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("tuneLaterDays", "9999");
         let bad = d.invalid().unwrap();
@@ -1290,7 +1291,7 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_the_page_is_not_wired_to_are_not_written() {
-        let (root, file) = scratch("unwired");
+        let (root, file, _cleanup) = scratch("unwired");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("adminClaudeCode", "1");
         d.set("aiWebLookup", "1");
@@ -1337,7 +1338,7 @@ pub(crate) mod tests {
     /// shows what the store holds; the three that return in 2.1 are never written.
     #[test]
     fn always_run_goes_to_the_file_and_the_live_permissions_to_their_store() {
-        let (root, file) = scratch("admin-save");
+        let (root, file, _cleanup) = scratch("admin-save");
         std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         let env = Env { elevated: true, admin_io: ADMIN_FAKE, admin: vec![("adminClaudeCode", true)], ..Env::demo() };
         let mut d = Draft::new(Settings::load_from(&file), env, Store::File(file.clone()));
@@ -1384,7 +1385,7 @@ pub(crate) mod tests {
     /// was written, as 1.0.16's does, and the switch then shows what the registry has.
     #[test]
     fn the_explorer_switch_is_applied_after_the_file_and_never_written_into_it() {
-        let (root, file) = scratch("explorer-switch");
+        let (root, file, _cleanup) = scratch("explorer-switch");
         std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         menu_fake::reset(false, true);
         let env = Env { menu: menu_fake::IO, ..Env::demo() };
@@ -1429,7 +1430,7 @@ pub(crate) mod tests {
         d.set("oExplorer", "1");
         assert_eq!(d.save(), Err(NEVER_SAVES.to_string()));
         assert!(d.dirty());
-        let (root, file) = scratch("explorer-failed");
+        let (root, file, _cleanup) = scratch("explorer-failed");
         let mut d = Draft::new(Settings::default(), env, Store::File(file));
         d.writer = Some(Box::new(|_, _| Err(WriteError::Failed("Couldn't save the settings: the disk is full".into()))));
         d.set("decimal", "1");
@@ -1465,7 +1466,7 @@ pub(crate) mod tests {
     /// and a Save with none writes nothing at all.
     #[test]
     fn an_empty_save_after_a_menu_change_writes_nothing() {
-        let (root, file) = scratch("empty-save");
+        let (root, file, _cleanup) = scratch("empty-save");
         std::fs::write(&file, "settingsSchema=1\r\nunits=uMB\r\n").unwrap();
         let before = std::fs::read(&file).unwrap();
         let store = Store::File(file.clone());
@@ -1490,7 +1491,7 @@ pub(crate) mod tests {
     /// does not put its own older list back.
     #[test]
     fn two_drafts_then_a_second_save_keep_both_windows_list_items() {
-        let (root, file) = scratch("two-drafts");
+        let (root, file, _cleanup) = scratch("two-drafts");
         std::fs::write(&file, "settingsSchema=1\r\nscanExclude=D:\\Old\r\n").unwrap();
         let store = Store::File(file.clone());
         let open = || Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store.clone());
@@ -1518,7 +1519,7 @@ pub(crate) mod tests {
     /// draft keeps its change.
     #[test]
     fn two_drafts_adding_to_99_folders_to_skip_the_second_save_fails_and_writes_nothing() {
-        let (root, file) = scratch("exclude-limit");
+        let (root, file, _cleanup) = scratch("exclude-limit");
         let list: Vec<String> = (1..=99).map(|i| format!("D:\\Skip {i}")).collect();
         std::fs::write(&file, format!("settingsSchema=1\r\nscanExclude={}\r\n", list.join(";"))).unwrap();
         let store = Store::File(file.clone());
@@ -1541,7 +1542,7 @@ pub(crate) mod tests {
     /// read again.
     #[test]
     fn a_failed_write_keeps_the_draft_and_a_retry_saves_it() {
-        let (root, file) = scratch("retry");
+        let (root, file, _cleanup) = scratch("retry");
         std::fs::write(&file, "settingsSchema=1\r\nthis line is not a setting\r\n").unwrap();
         let store = Store::File(file.clone());
         let mut d = Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store);
@@ -1588,7 +1589,7 @@ pub(crate) mod tests {
     /// (the changed ones, and the user's own set), and Cancel throws away.
     #[test]
     fn the_theme_picks_are_draft_edits_saved_as_the_winui_keys() {
-        let (root, file) = scratch("looks");
+        let (root, file, _cleanup) = scratch("looks");
         std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\nlook.corners=pills\r\n").unwrap();
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         assert!(!d.dirty() && !d.look_dirty());
@@ -1662,7 +1663,7 @@ pub(crate) mod tests {
     #[test]
     fn a_late_theme_save_resets_the_look_baseline() {
         for picked_since in [false, true] {
-            let (root, file) = scratch(&format!("late-look-{picked_since}"));
+            let (root, file, _cleanup) = scratch(&format!("late-look-{picked_since}"));
             std::fs::write(&file, "settingsSchema=1\r\n").unwrap();
             let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
             let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1688,7 +1689,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_save_writes_the_keys_the_shared_code_stages() {
-        let (root, file) = scratch("stored");
+        let (root, file, _cleanup) = scratch("stored");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("searchDrivesOn", "D:\\");
         d.set("searchMaxHits", "123457");

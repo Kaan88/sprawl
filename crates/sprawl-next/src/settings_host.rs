@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn a_picture_run_of_settings_writes_nothing() {
-        let (root, ini) = scratch("host-picture");
+        let (root, ini, _cleanup) = scratch("host-picture");
         let png = root.join("settings.png");
         let mut gfx = Gfx::new();
         let mut page = Page::new(true, false, &Settings::default(), false);
@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_page_over_a_file_saves_to_that_file_and_the_window_takes_the_keys() {
-        let (root, ini) = scratch("host-file");
+        let (root, ini, _cleanup) = scratch("host-file");
         std::fs::write(&ini, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         let page = Page::new(true, false, &Settings::default(), false);
         let mut sp = build(Settings::load_from(&ini), Env::demo(), Store::File(ini.clone()), 0, &page, true);

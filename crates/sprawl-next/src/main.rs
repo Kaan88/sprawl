@@ -8128,6 +8128,7 @@ mod tests {
         release_clear.send(()).unwrap();
         // a slow count on the open Settings page is not waited for, and nothing is said
         let file = std::env::temp_dir().join(format!("sprawl-next-close-count-{}.ini", std::process::id()));
+        let _cleanup = crate::TestCleanup(file.clone());
         let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::File(file), 0, &n.page, true);
         let (release_count, count_waits) = channel::<()>();
         sp.draft.history.counts.push(std::thread::spawn(move || { let _ = count_waits.recv(); }));
@@ -12150,6 +12151,7 @@ mod tests {
     #[test]
     fn a_keep_added_in_settings_is_written_at_once_and_the_delete_keeps_it() {
         let d = std::env::temp_dir().join(format!("sprawl-next-keep-settings-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(d.clone());
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("Photos")).unwrap();
         let saved: std::sync::Arc<std::sync::Mutex<Vec<sprawl_advisor::memory::Memory>>> = Default::default();
@@ -12364,5 +12366,16 @@ mod tests {
         // it keeps its own reading
         assert_eq!(ran(&mut n, 6), 30);
         assert_eq!(ran(&mut n, 0), 30, "nor into no scan");
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

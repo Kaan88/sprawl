@@ -765,19 +765,20 @@ fn cancel_q(owner: Option<isize>, _: &str, _: &str, _: &str) -> bool {
 
 /// A folder of the session's fixtures (never under Documents), made fresh (one already there is
 /// never used, nor taken away), and the record of its compress.
-fn compressed_folder(name: &str) -> (std::path::PathBuf, Compressed) {
+fn compressed_folder(name: &str) -> (std::path::PathBuf, Compressed, crate::TestCleanup) {
     let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let base = crate::clean_flow::tests::fixture_base();
     std::fs::create_dir_all(&base).unwrap();
     let dir = base.join(format!("sprawl-uncompress-{}-{name}-{stamp}", std::process::id()));
     std::fs::create_dir(&dir).expect("a new folder");
+    let cleanup = crate::TestCleanup(dir.clone());
     let c = Compressed { path: dir.display().to_string(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
-    (dir, c)
+    (dir, c, cleanup)
 }
 
 #[test]
 fn uncompress_asks_first_and_cancel_runs_nothing() {
-    let (dir, c) = compressed_folder("cancel");
+    let (dir, c, _cleanup) = compressed_folder("cancel");
     let mut pg = page(vec![]);
     pg.question = cancel_q;
     // the window the host handed in on its last event
@@ -797,7 +798,7 @@ fn uncompress_asks_first_and_cancel_runs_nothing() {
 
 #[test]
 fn uncompress_is_not_asked_while_a_clean_up_runs() {
-    let (dir, c) = compressed_folder("busy");
+    let (dir, c, _cleanup) = compressed_folder("busy");
     let mut pg = page(vec![]);
     pg.question = cancel_q;
     pg.cl.borrow_mut().memory.compressed.push(c.clone());
@@ -811,7 +812,7 @@ fn uncompress_is_not_asked_while_a_clean_up_runs() {
 
 #[test]
 fn uncompress_runs_only_the_record_that_was_asked_about() {
-    let (dir, c) = compressed_folder("changed");
+    let (dir, c, _cleanup) = compressed_folder("changed");
     let mut pg = page(vec![]);
     let reviewed = sprawl_advisor::remedies::review_uncompress(&dir).unwrap();
     // the record is no longer the one on the list (another window changed it meanwhile)
@@ -1237,7 +1238,7 @@ fn a_timed_or_picture_run_refuses_the_red_button_uncompress_and_forget() {
     assert_eq!(said(&pg), None, "refused before any gate that says something");
     assert!(pg.cl.borrow().cleanup.running().is_none());
     // Uncompress isn't asked, Forget forgets nothing
-    let (dir, c) = compressed_folder("sealed");
+    let (dir, c, _cleanup) = compressed_folder("sealed");
     let gone = Compressed { path: crate::clean_flow::tests::fixture_base().join("sprawl-never-made-folder").display().to_string(), ..c.clone() };
     pg.question = cancel_q;
     pg.cl.borrow_mut().memory.compressed = vec![c.clone(), gone.clone()];
@@ -1855,9 +1856,11 @@ impl Scratch {
     fn new(tag: &str) -> Scratch {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!("sprawl-more-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut scratch = Scratch(dir);
+        std::fs::create_dir_all(&scratch.0).unwrap();
         // the long spelling a scan reports (a CI temp folder is 8.3: RUNNER~1)
-        Scratch(sprawl_core::canonical_root(&dir))
+        scratch.0 = sprawl_core::canonical_root(&scratch.0);
+        scratch
     }
     fn file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
         let p = self.0.join(rel);
@@ -2458,8 +2461,8 @@ fn the_advisors_ask_the_ai_pane_says_the_ai_returns_in_2_1() {
 /// A page over `names`, each a folder of the counted scan (4096 bytes each), with a test's world
 /// (no Keep list of the machine's), the Recycle Bin setting off: the fixture, the page, the
 /// findings.
-fn counted_page(tag: &str, names: &[&str]) -> (std::path::PathBuf, AdvisorPage, Vec<Finding>) {
-    let (dir, scanned, items) = crate::clean_flow::tests::counted_scan(tag, names);
+fn counted_page(tag: &str, names: &[&str]) -> (std::path::PathBuf, AdvisorPage, Vec<Finding>, crate::TestCleanup) {
+    let (dir, scanned, items, cleanup) = crate::clean_flow::tests::counted_scan(tag, names);
     let found: Vec<Finding> = items.iter().map(|p| {
         let mut f = green("x");
         f.path = p.clone();
@@ -2474,7 +2477,7 @@ fn counted_page(tag: &str, names: &[&str]) -> (std::path::PathBuf, AdvisorPage, 
         cl.recycle_on = false;
         cl.test_world = Some(Rc::new(crate::clean_flow::tests::Fake::default()));
     }
-    (dir, pg, found)
+    (dir, pg, found, cleanup)
 }
 
 /// What `f` shows on the Advisor now.
@@ -2490,7 +2493,7 @@ fn figure(pg: &AdvisorPage, f: &Finding) -> (u64, bool) {
 fn a_count_owed_for_the_advisors_report_is_kept_and_made_on_its_next_draw() {
     // in folders of their own: neither bears on what the other takes (each count holds when the
     // other is ticked)
-    let (dir, mut pg, f) = counted_page("owed", &["p\\a", "q\\b"]);
+    let (dir, mut pg, f, _cleanup) = counted_page("owed", &["p\\a", "q\\b"]);
     // drawn once: the ticks bound to the report (a picture's page: nothing counted by itself),
     // then a window's page (it counts)
     pg.bind_shown();
@@ -2544,7 +2547,7 @@ fn a_count_owed_for_the_advisors_report_is_kept_and_made_on_its_next_draw() {
 /// for its report isn't made, and is let go.
 #[test]
 fn a_pictures_advisor_makes_no_owed_count() {
-    let (dir, mut pg, _) = counted_page("owed-picture", &["a"]);
+    let (dir, mut pg, _, _cleanup) = counted_page("owed-picture", &["a"]);
     pg.bind_shown();
     pg.act(&Hit::Tick(k(&pg, 0)));
     pg.cl.borrow_mut().flow.recount_owed = true;
@@ -2558,7 +2561,7 @@ fn a_pictures_advisor_makes_no_owed_count() {
 /// the ticks), its counts come back with it, with no count. A picture's page counts nothing.
 #[test]
 fn the_advisor_takes_its_counts_back_when_its_ticks_come_back_from_cleaners() {
-    let (dir, mut pg, f) = counted_page("rebind", &["a"]);
+    let (dir, mut pg, f, _cleanup) = counted_page("rebind", &["a"]);
     let settle = |pg: &mut AdvisorPage| {
         for _ in 0..1000 {
             pg.cl.borrow_mut().poll_flow();
@@ -2598,15 +2601,16 @@ fn the_advisor_takes_its_counts_back_when_its_ticks_come_back_from_cleaners() {
 /// its long path, as a scan names it: temp_dir() can be an 8.3 short name (a CI runner's is
 /// `C:\Users\RUNNER~1\AppData\Local\Temp`), which a Keep (resolved the long way) never matches
 /// and which reads as another account's folder beside `C:\Users\runneradmin`.
-fn kept_dir(tag: &str, names: &[&str]) -> PathBuf {
+fn kept_dir(tag: &str, names: &[&str]) -> (PathBuf, crate::TestCleanup) {
     let d = std::env::temp_dir().join(format!("sprawl-adv-keep-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    let cleanup = crate::TestCleanup(d.clone());
     std::fs::create_dir_all(&d).unwrap();
     let d = sprawl_core::canonical_root(&d);
     for n in names {
         std::fs::create_dir_all(d.join(n)).unwrap();
     }
-    d
+    (d, cleanup)
 }
 
 /// A green finding at `path` (a folder that exists).
@@ -2656,7 +2660,7 @@ fn kept_keys(pg: &AdvisorPage) -> Vec<String> {
 /// its tick with it, and is listed as hidden by a choice.
 #[test]
 fn a_keep_is_saved_before_the_finding_leaves_and_its_tick_goes() {
-    let d = kept_dir("keep", &["a", "b"]);
+    let (d, _cleanup) = kept_dir("keep", &["a", "b"]);
     let (sink, saved) = recording(false);
     let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b"))], sink);
     let k0 = k(&pg, 0);
@@ -2684,7 +2688,7 @@ fn a_keep_is_saved_before_the_finding_leaves_and_its_tick_goes() {
 /// as if the user had ticked them.
 #[test]
 fn a_keep_on_one_of_sprawls_ticks_leaves_the_next_report_unticked() {
-    let d = kept_dir("auto", &["a", "b", "c"]);
+    let (d, _cleanup) = kept_dir("auto", &["a", "b", "c"]);
     let (sink, _) = recording(false);
     let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b")), at(&d.join("c"))], sink);
     pg.act(&Hit::TickSafe);
@@ -2705,7 +2709,7 @@ fn a_keep_on_one_of_sprawls_ticks_leaves_the_next_report_unticked() {
 /// and the page says why.
 #[test]
 fn a_keep_that_cant_be_saved_changes_nothing() {
-    let d = kept_dir("unsaved", &["a"]);
+    let (d, _cleanup) = kept_dir("unsaved", &["a"]);
     let (sink, _) = recording(true);
     let mut pg = deciding(vec![at(&d.join("a"))], sink);
     let k0 = k(&pg, 0);
@@ -2720,7 +2724,7 @@ fn a_keep_that_cant_be_saved_changes_nothing() {
 /// Not now hides the finding for 30 days and keeps nothing; I still use this is a Keep.
 #[test]
 fn not_now_hides_and_i_still_use_this_keeps() {
-    let d = kept_dir("later", &["a", "b"]);
+    let (d, _cleanup) = kept_dir("later", &["a", "b"]);
     let (sink, _) = recording(false);
     let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b"))], sink);
     pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
@@ -2738,7 +2742,7 @@ fn not_now_hides_and_i_still_use_this_keeps() {
 /// nothing of the user's: each says why.
 #[test]
 fn decisions_wait_for_a_clean_up_and_a_sealed_run_makes_none() {
-    let d = kept_dir("frozen", &["a"]);
+    let (d, _cleanup) = kept_dir("frozen", &["a"]);
     let (sink, saved) = recording(false);
     let mut pg = deciding(vec![at(&d.join("a"))], sink);
     pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
@@ -2762,7 +2766,7 @@ fn decisions_wait_for_a_clean_up_and_a_sealed_run_makes_none() {
 /// start a second one, and nothing opens.
 #[test]
 fn undo_owes_a_check_before_any_review() {
-    let d = kept_dir("undo", &["a", "b"]);
+    let (d, _cleanup) = kept_dir("undo", &["a", "b"]);
     let (sink, _) = recording(false);
     let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b"))], sink);
     let k0 = k(&pg, 0);
@@ -2798,7 +2802,7 @@ fn undo_owes_a_check_before_any_review() {
 /// rest of the double-click acts on nothing.
 #[test]
 fn a_double_click_on_undo_takes_the_rows_own_decision_only() {
-    let d = kept_dir("undo-parent", &["p\\x", "p\\y"]);
+    let (d, _cleanup) = kept_dir("undo-parent", &["p\\x", "p\\y"]);
     let (sink, _) = recording(false);
     let mut pg = deciding(vec![at(&d.join("p").join("x")), at(&d.join("p").join("y"))], sink);
     let (kx, ky) = (k(&pg, 0), k(&pg, 1));
@@ -2833,7 +2837,7 @@ fn a_double_click_on_undo_takes_the_rows_own_decision_only() {
 /// that Keep, as 1.0.16's does, once.
 #[test]
 fn undo_on_a_row_hidden_by_a_folders_keep_takes_that_keep() {
-    let d = kept_dir("undo-folder", &["p\\x"]);
+    let (d, _cleanup) = kept_dir("undo-folder", &["p\\x"]);
     let (sink, _) = recording(false);
     let mut pg = deciding(vec![at(&d.join("p").join("x"))], sink);
     let parent = sprawl_advisor::memory::keep_path(&d.join("p")).unwrap();
@@ -2864,7 +2868,7 @@ fn leaving_remembered_starts_the_check_owed() {
 /// the decisions.
 #[test]
 fn forget_learning_is_asked_first() {
-    let d = kept_dir("learn", &["a"]);
+    let (d, _cleanup) = kept_dir("learn", &["a"]);
     let (sink, saved) = recording(false);
     let mut pg = deciding(vec![at(&d.join("a"))], sink);
     pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
