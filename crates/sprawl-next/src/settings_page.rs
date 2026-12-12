@@ -232,6 +232,7 @@ pub struct SettingsPage {
     focus: Focus,
     /// The line in the bar: what a button not wired yet is waiting for, what was saved, or why not.
     note: Option<(String, bool)>,
+    alert_status: Option<String>,
     /// Windows' icon font can be drawn (the host asks its `Gfx`).
     pub icon_face: bool,
     pub high_contrast: bool,
@@ -301,6 +302,12 @@ fn is_save_key(key: &KeyName, mods: Mods) -> bool {
 }
 
 impl SettingsPage {
+    pub(crate) fn refresh_explorer_menu(&mut self, state: crate::settings_data::MenuRead) {
+        if self.draft.env.explorer_busy || self.draft.env.explorer_unavailable {
+            self.draft.take_explorer_snapshot(state, true);
+            self.remake();
+        }
+    }
     /// The page for `settings`, opened on `sec` (an index of `Sec::ALL`). `env` is what the page
     /// shows that the settings file does not hold, `store` where Save writes. `settings` are
     /// what Save writes over: a [`settings_data::snapshot`] of the store.
@@ -321,6 +328,7 @@ impl SettingsPage {
             pick: 0,
             focus: Focus::Page,
             note: None,
+            alert_status: None,
             icon_face: false,
             high_contrast: false,
             system_dark: true,
@@ -453,7 +461,6 @@ impl SettingsPage {
         self.group = 0;
         self.first_page();
         self.close_find();
-        self.refresh_alert_status();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
@@ -488,7 +495,7 @@ impl SettingsPage {
         }
     }
 
-    fn section_of(&self) -> Sec {
+    pub(crate) fn section_of(&self) -> Sec {
         Sec::ALL[self.sec]
     }
 
@@ -519,6 +526,11 @@ impl SettingsPage {
         let make = |d: &Draft, page: usize| {
             let mut b = settings_rows::build(d, Sec::ALL[sec], only, page);
             b.refresh(d, true);
+            if Sec::ALL[sec] == Sec::History {
+                if let Some(status) = self.alert_status.as_deref() {
+                    b.set_alert_status(status);
+                }
+            }
             b.synced = edits;
             b
         };
@@ -556,19 +568,22 @@ impl SettingsPage {
     }
 
     /// Another window may have saved alert switches since these forms were built.
-    pub(crate) fn refresh_alert_status(&mut self) {
-        if self.section_of() != Sec::History || self.built[self.sec].is_none() {
-            return;
-        }
-        let Some(status) = self.draft.env.alert_task.status() else { return };
-        if let Some(form) = self.built[self.sec].as_mut() {
+    pub(crate) fn take_alert_status(&mut self, status: &str) {
+        self.alert_status = Some(status.into());
+        let history = crate::settings_host::section_index(Sec::History);
+        if let Some(form) = self.built[history].as_mut() {
             form.set_alert_status(status);
         }
         for ((sec, _), form) in &mut self.one {
-            if *sec == self.sec {
+            if *sec == history {
                 form.set_alert_status(status);
             }
         }
+    }
+
+    pub(crate) fn saved_alert_settings(&mut self) {
+        self.alert_status = None;
+        self.remake();
     }
 
     pub(crate) fn refresh_community_status(&mut self, status: String) {
@@ -578,6 +593,20 @@ impl SettingsPage {
             }
             self.draft.env.community_status = status;
         }
+    }
+
+    pub(crate) fn take_community_fallback(&mut self, choice: Option<bool>) {
+        self.draft.take_community_fallback(choice);
+        let ai = crate::settings_host::section_index(Sec::Ai);
+        self.built[ai] = None;
+        self.one.retain(|(sec, _), _| *sec != ai);
+    }
+
+    pub(crate) fn take_keep_list(&mut self, kept: Vec<String>) {
+        self.draft.env.kept = Some(kept);
+        let cleaning = crate::settings_host::section_index(Sec::Cleaning);
+        self.built[cleaning] = None;
+        self.one.retain(|(sec, _), _| *sec != cleaning);
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -2074,6 +2103,24 @@ mod tests {
     use crate::settings_data::tests::scratch;
     use mdshared_ui::gfx::Gfx;
     use sprawl_shell::settings::Settings;
+
+    #[test]
+    fn live_alert_status_survives_opening_and_rebuilding_history_forms() {
+        let history = crate::settings_host::section_index(Sec::History);
+        let env = Env { alert_task: crate::alert_task::Task::fixture(|_| true), ..Env::demo() };
+        let mut page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+        page.take_alert_status("Windows couldn't schedule the alert task.");
+        page.open(history);
+        page.ensure(history, None);
+        assert_eq!(page.built[history].as_ref().unwrap().group_description("Low space"), Some("Windows couldn't schedule the alert task."));
+        page.open(0);
+        page.take_alert_status("The alert task is scheduled.");
+        page.remake();
+        page.open(history);
+        let group = crate::settings_data::place("alertLow").unwrap().1;
+        page.ensure(history, Some(group));
+        assert_eq!(page.one[&(history, group)].group_description("Low space"), Some("The alert task is scheduled."));
+    }
 
     /// The page, over a settings file of its own, drawn once into a bitmap of `size` at `scale`.
     struct Rig {

@@ -61,8 +61,7 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Deliberately not here, until 2.1: Wipe free space, the setup
-//! wizard, the AI, and Search's rename (F2). Their menu rows are greyed.
+//! Free-space wiping, AI, and Search's rename (F2) are pending for 2.1.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -149,6 +148,7 @@ pub(crate) mod views_body;
 #[allow(dead_code)]
 pub(crate) mod settings_data;
 mod settings_host;
+mod setup;
 #[allow(dead_code)]
 pub(crate) mod settings_page;
 #[allow(dead_code)]
@@ -316,6 +316,9 @@ pub(crate) enum Msg {
     HistoryRecovered(Result<(), String>),
     SettingsSaveFailed(settings_data::SaveAttempt, String),
     SettingsSavedLate(settings_data::SaveAttempt, Settings, Option<u64>),
+    SetupChoices(u64, setup::ProfileChoices),
+    AlertStatus(u64, &'static str),
+    SettingsCommunityChoice(u64, Option<bool>),
     SearchScopeLanded(u64, Result<ScopeWrite, String>),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
@@ -593,6 +596,14 @@ struct Next {
     /// The Settings page while it is open (built when opened, dropped when left), the title the
     /// window had, and the light or dark pick in force (an index of `THEME_CHOICES`).
     settings_open: Option<Box<settings_page::SettingsPage>>,
+    setup_offered: bool,
+    setup_offer: Option<setup::Offer>,
+    setup_wizard: Option<Box<setup::Wizard>>,
+    setup_read_id: u64,
+    setup_close_requested: bool,
+    setup_close_warning: Option<String>,
+    settings_alert_read_id: u64,
+    settings_community_read_id: u64,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
     /// Restart as Administrator's questions to the system and its launch: the system's only in the
@@ -607,6 +618,8 @@ struct Next {
     /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
     /// other `Next` (tests, pictures) has the one that touches nothing.
     explorer_menu: settings_data::MenuIo,
+    explorer_menu_pending: bool,
+    explorer_menu_retry_armed: bool,
     alert_task: alert_task::Task,
     title_before: Option<String>,
     mode: usize,
@@ -1328,6 +1341,14 @@ impl Next {
             #[cfg(test)]
             drive_fixtures: Default::default(),
             settings_open: None,
+            setup_offered: false,
+            setup_offer: None,
+            setup_wizard: None,
+            setup_read_id: 0,
+            setup_close_requested: false,
+            setup_close_warning: None,
+            settings_alert_read_id: 0,
+            settings_community_read_id: 0,
             theme_io: settings_host::ThemeIo::SYSTEM,
             mcp: None,
             filter_job: None,
@@ -1335,6 +1356,8 @@ impl Next {
             admin_io: settings_data::AdminIo::NONE,
             advisor_restart: None,
             explorer_menu: settings_data::MenuIo::NONE,
+            explorer_menu_pending: false,
+            explorer_menu_retry_armed: false,
             alert_task: alert_task::Task::default(),
             title_before: None,
             mode: 0,
@@ -1582,6 +1605,9 @@ impl Next {
         }
         if let Some(sp) = self.settings_open.as_mut() {
             sp.set_drives(settings_host::fixed(&self.page));
+        }
+        if let Some(wizard) = &mut self.setup_wizard {
+            wizard.set_drives(settings_host::fixed(&self.page));
         }
         if scan_replaced { self.tree_changed(); }
         let (on, _) = self.page.settings.search_drive_lists(&self.page.fixed_search_drives());
@@ -2255,6 +2281,12 @@ impl Next {
     /// [`let_go`](Self::let_go) without the redraw: the shown tab's body lets go of its own
     /// presses too (a scroll bar's drag, a title or an edge of its table held).
     fn let_go_presses(&mut self) {
+        if let Some(wizard) = &mut self.setup_wizard {
+            wizard.cancel_press();
+        }
+        if let Some(offer) = &mut self.setup_offer {
+            offer.cancel_press();
+        }
         let p = &mut self.page;
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
@@ -2498,7 +2530,7 @@ impl Next {
         let cleared = (!clear_done).then(|| "Clear History was still deleting snapshots; some may be left.".to_string());
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
-        let lines: Vec<_> = [close_note(flushed, export_done, save_done), cleared, memory].into_iter().flatten().collect();
+        let lines: Vec<_> = [close_note(flushed, export_done, save_done), cleared, memory, self.setup_close_warning.take()].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n\n"))
     }
 
@@ -2529,7 +2561,7 @@ impl Next {
         if close {
             self.quit_window(cx);
         } else if self.settings_open.is_some() {
-            let status = self.community_settings().map(|(_, status)| status);
+            let status = self.community_status();
             if let (Some(sp), Some(status)) = (&mut self.settings_open, status) {
                 sp.refresh_community_status(status);
             }
@@ -2629,7 +2661,7 @@ impl Next {
         self.page.apply_settings(settings);
         // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
         (self.explorer_menu.migrate)();
-        self.page.set_explorer_menu((self.explorer_menu.installed)());
+        self.read_explorer_menu();
         // "Always run as administrator" is on but this copy may not elevate: why, and the offer to
         // install for all users, at start (1.0.16's `ADMIN_REFUSED`)
         if settings.bool("oAlwaysAdmin") == Some(true) && !(self.elevate.is_elevated)() && !(self.elevate.may_elevate)() {
@@ -3062,7 +3094,7 @@ impl Next {
                 self.page.map.taken = taken;
                 self.page.tree = Some(tree);
                 self.page.rereads.scan_replaced(&search_places::current_roots(self.page.tree.as_deref()), job.started);
-                // The setup-wizard batch can offer first-scan setup here, after a scan lands.
+                self.setup_after_scan();
                 self.page.scan_id = gen;
                 self.page.filtered = None;
                 self.page.filtering = None;
@@ -3251,14 +3283,18 @@ impl Next {
             Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
             Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
             Msg::SettingsSaveFailed(attempt, why) => {
-                if let Some(sp) = self.settings_open.as_mut() {
-                    sp.draft.save_finished(&attempt);
+                if !self.late_setup_failed(&attempt, &why) {
+                    if let Some(sp) = self.settings_open.as_mut() {
+                        sp.draft.save_finished(&attempt);
+                    }
+                    self.settings_save_failed(why);
                 }
-                self.settings_save_failed(why);
             }
             Msg::SettingsSavedLate(attempt, written, scope) => {
-                if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written, scope) {
-                    mode(self, saved_mode);
+                if !self.late_setup_saved(view, &attempt, &written, scope) {
+                    if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written, scope) {
+                        mode(self, saved_mode);
+                    }
                 }
             }
             Msg::SearchScopeLanded(attempt, landed) => self.search_scope_landed(attempt, landed),
@@ -3632,9 +3668,34 @@ impl Next {
     /// Options > Add "Scan with Sprawl" to Explorer: the entry added or removed, and what 1.0.16
     /// said of it in the footer. The tick is then what the registry has.
     fn toggle_explorer_menu(&mut self) {
-        let on = !self.page.explorer_menu;
+        let installed = match self.read_explorer_menu() {
+            settings_data::MenuRead::Ready(installed) => installed,
+            state => {
+                let why = if state == settings_data::MenuRead::Busy { settings_data::MENU_BUSY } else { settings_data::MENU_UNAVAILABLE };
+                self.page.said = Some(why.into());
+                return;
+            }
+        };
+        let on = !installed;
         self.page.said = Some(explorer_menu_said((self.explorer_menu.set)(on), on).into());
-        self.page.set_explorer_menu((self.explorer_menu.installed)());
+        self.read_explorer_menu();
+    }
+
+    pub(crate) fn read_explorer_menu(&mut self) -> settings_data::MenuRead {
+        let installed = (self.explorer_menu.installed)();
+        self.explorer_menu_pending = installed == settings_data::MenuRead::Busy;
+        if let Some(on) = installed.value() {
+            self.page.set_explorer_menu(on);
+        }
+        if !self.explorer_menu_pending {
+            if let Some(wizard) = &mut self.setup_wizard {
+                wizard.refresh_explorer_menu(installed);
+            }
+            if let Some(settings) = &mut self.settings_open {
+                settings.refresh_explorer_menu(installed);
+            }
+        }
+        installed
     }
 
     fn choose_units(&mut self, name: &'static str) {
@@ -3704,6 +3765,7 @@ impl Next {
         }
         match cmd {
             Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
+            Cmd::SetupWizard => { self.open_setup(); }
             Cmd::CheckUpdates => self.update_look(true),
             Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
@@ -5092,6 +5154,7 @@ impl Next {
         self.page.welcome.focused = Some(action);
         match action {
             welcome::Action::Folder => self.run(cx, Cmd::SelectFolder),
+            welcome::Action::RestartAdmin => self.run(cx, Cmd::RestartAdmin),
             welcome::Action::Earlier | welcome::Action::More => {
                 self.page.welcome.scroll(pane, action == welcome::Action::More);
                 self.page.hover = None;
@@ -5139,6 +5202,9 @@ impl Next {
         }
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
+            return;
+        }
+        if self.setup_event(cx, &event) {
             return;
         }
         if self.page.help_card.is_some() {
@@ -5630,8 +5696,13 @@ impl App for Next {
         if let Some(message) = message {
             match message {
                 Msg::Theme => self.theme(cx, platform::system_is_dark()),
-                Msg::Welcome(observed, welcome) if self.inventory_at == Some(observed) => {
+                Msg::SetupChoices(id, choices) => self.take_setup_choices(id, choices),
+                Msg::AlertStatus(id, status) => self.take_settings_alert_status(id, status),
+                Msg::SettingsCommunityChoice(id, choice) => self.take_settings_community_choice(id, choice),
+                Msg::Welcome(observed, mut welcome) if self.inventory_at == Some(observed) => {
                     if matches!(self.page.armed.held(), Some(Hover::Welcome(_))) { self.page.armed.cancel(); }
+                    let can_restart = self.profile && self.saves && !self.time && self.bench.is_none();
+                    welcome.set_admin_prompt(can_restart, can_restart && (self.elevate.is_elevated)());
                     self.page.welcome = welcome;
                 }
                 Msg::Welcome(..) => return,
@@ -5659,6 +5730,10 @@ impl App for Next {
                 _ => unreachable!("handled by dispatch_search_message"),
             }
         }
+        if self.take_setup_close() {
+            self.close_window(cx);
+            return;
+        }
         self.watch_search_reads(cx);
         self.watch_sync();
         self.publish_mcp();
@@ -5666,6 +5741,12 @@ impl App for Next {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "explorer-menu" {
+            self.explorer_menu_retry_armed = false;
+            self.read_explorer_menu();
+            cx.request_redraw_all();
+            return;
+        }
         if name == "changes" {
             self.changes_asked.store(false, Ordering::SeqCst);
             let more = self.drain_changes(cx.now());
@@ -5734,6 +5815,10 @@ impl App for Next {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        if self.explorer_menu_pending && !self.explorer_menu_retry_armed {
+            self.explorer_menu_retry_armed = true;
+            cx.timer_at("explorer-menu", cx.now() + Duration::from_millis(300));
+        }
         if let Some(b) = &mut self.bench {
             b.draw_start = Some(Instant::now());
         }
@@ -5794,6 +5879,13 @@ impl App for Next {
         }
         self.map_paint(cx, p, &view, map);
         self.publish_mcp();
+        if let Some(wizard) = &mut self.setup_wizard {
+            wizard.paint(p, &self.page, &view);
+        } else if !popup && self.settings_refused().is_none() {
+            if let Some(offer) = &mut self.setup_offer {
+                offer.paint(p, &self.page, &view);
+            }
+        }
         let ime_rect = match self.page.focus {
             Focus::Filter => l.filter,
             _ => l.field,
@@ -5851,7 +5943,11 @@ impl App for Next {
                 self.create_map_layer(cx);
             }
         }
+        let drives_asked = self.drives_asked;
         Next::presented(self, FramePresentation::from(report), discover_search_drives, |next, at| next.finish_first_paint(cx, at));
+        if !drives_asked && self.drives_asked && self.setup_on_first_frame() {
+            cx.request_redraw_all();
+        }
     }
 }
 
@@ -5917,7 +6013,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        self.setup_wizard.is_some() || p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -6779,7 +6875,7 @@ fn always_admin_restart_first(elevated_restart: bool) -> bool {
     // installed for all users now: the per-user copy is removed by this copy, as the user, before
     // the restart (the elevated copy may run as another administrator account, whose profile
     // doesn't hold it)
-    sprawl_install::lifecycle::remove_per_user_before_restart(&mut machine());
+    sprawl_shell::explorer_menu::with_install_cleanup(|| sprawl_install::lifecycle::remove_per_user_before_restart(&mut machine()));
     sprawl_shell::elevate::restart_elevated_apart(line)
 }
 
@@ -6810,7 +6906,13 @@ fn legacy_command_line() -> Vec<std::ffi::OsString> {
 
     let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let route = sprawl_shell::legacy_args::route(&given);
-    if let Some(code) = run_install_route(&route, &mut machine(), sprawl_install::setup::uninstall) {
+    let run = || run_install_route(&route, &mut machine(), sprawl_install::setup::uninstall);
+    let exit = if matches!(route, sprawl_shell::legacy_args::Route::RemovePerUser) {
+        sprawl_shell::explorer_menu::with_install_cleanup(run).unwrap_or(Some(1))
+    } else {
+        run()
+    };
+    if let Some(code) = exit {
         std::process::exit(code);
     }
     match route {
@@ -6889,7 +6991,15 @@ fn main() {
         alert_task = alert_task::Task::system();
         let renew = alert_task.clone();
         removal = Some(std::thread::spawn(move || {
-            sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false);
+            if sprawl_core::is_elevated() {
+                // The unelevated helper takes the lock in the account whose menu it restores.
+                sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false);
+            } else {
+                sprawl_shell::explorer_menu::with_install_cleanup(|| {
+                    sprawl_shell::explorer_menu::migrate();
+                    sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false);
+                });
+            }
             // The old copy's uninstaller can remove the task. Renew it for this copy afterward.
             renew.renew(&Settings::load());
         }));
@@ -6916,6 +7026,7 @@ fn main() {
             sprawl_advisor::llm::set_mcp_exe(exe);
         }
         app.elevate = ElevateIo::SYSTEM;
+        app.updater.network_settings = Some(Arc::new(Settings::load));
         app.admin_io = settings_data::AdminIo::SYSTEM;
     }
     if a.advisor_restart {

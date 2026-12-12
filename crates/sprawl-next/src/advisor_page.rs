@@ -2981,8 +2981,8 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
-    fn community_settings(&mut self) -> Option<(bool, String)> {
-        self.0.borrow_mut().community_settings()
+    fn community_status(&mut self) -> Option<String> {
+        self.0.borrow_mut().community_status()
     }
 
     fn restart_refusal(&self) -> Option<&'static str> {
