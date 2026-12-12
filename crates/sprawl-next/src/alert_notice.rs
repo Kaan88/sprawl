@@ -55,19 +55,20 @@ fn copy(dst: &mut [u16], text: &str) {
     dst[used] = 0;
 }
 
-fn with_tray_icon(data: &mut NOTIFYICONDATAW, notify: impl Fn(u32, &NOTIFYICONDATAW) -> bool, wait: impl FnOnce() -> bool) -> bool {
+fn with_tray_icon(data: &mut NOTIFYICONDATAW, notify: impl Fn(u32, &NOTIFYICONDATAW) -> bool, posted: impl FnOnce(), wait: impl FnOnce() -> bool) -> bool {
     if !notify(NIM_ADD, data) {
         return false;
     }
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     notify(NIM_SETVERSION, data);
+    posted();
     let clicked = wait();
     notify(NIM_DELETE, data);
     clicked
 }
 
 /// Returns true only for a click on the notification. Removes the icon when the wait ends.
-pub(crate) fn show(title: &str, body: &str) -> bool {
+pub(crate) fn show(title: &str, body: &str, posted: &mut dyn FnMut()) -> bool {
     CLICKED.set(false);
     let class: Vec<_> = "SprawlAlert\0".encode_utf16().collect();
     let name: Vec<_> = "Sprawl\0".encode_utf16().collect();
@@ -99,7 +100,7 @@ pub(crate) fn show(title: &str, body: &str) -> bool {
             copy(&mut data.szTip, "Sprawl");
             copy(&mut data.szInfoTitle, title);
             copy(&mut data.szInfo, body);
-            let clicked = with_tray_icon(&mut data, |action, data| Shell_NotifyIconW(action, data) != 0, || {
+            let clicked = with_tray_icon(&mut data, |action, data| Shell_NotifyIconW(action, data) != 0, posted, || {
                 let mut message: MSG = std::mem::zeroed();
                 while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
                     TranslateMessage(&message);
@@ -144,14 +145,23 @@ mod tests {
             let clicked = with_tray_icon(&mut NOTIFYICONDATAW::default(), |action, _| {
                 actions.borrow_mut().push(action);
                 true
-            }, || end_notice(WM_TRAY, event as LPARAM).unwrap());
+            }, || {}, || end_notice(WM_TRAY, event as LPARAM).unwrap());
             assert_eq!(clicked, event == NIN_BALLOONUSERCLICK);
             assert_eq!(actions.into_inner(), [NIM_ADD, NIM_SETVERSION, NIM_DELETE]);
         }
         assert!(!with_tray_icon(&mut NOTIFYICONDATAW::default(), |action, _| {
             assert_eq!(action, NIM_ADD);
             false
-        }, || panic!("no icon to wait for")));
+        }, || panic!("no icon was posted"), || panic!("no icon to wait for")));
+    }
+
+    #[test]
+    fn receipt_is_given_before_waiting_for_a_click() {
+        let posted = Cell::new(false);
+        assert!(!with_tray_icon(&mut NOTIFYICONDATAW::default(), |_, _| true, || posted.set(true), || {
+            assert!(posted.get());
+            false
+        }));
     }
 
     #[test]

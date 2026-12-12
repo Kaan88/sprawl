@@ -1,10 +1,13 @@
 //! The check run by the user's alert task.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sprawl_advisor::{facts::Facts, history};
+use sprawl_core::local::{Disposition, Kind, READ_DATA};
 use sprawl_shell::{drives, format::plural, prefs, settings::Settings};
 
 const DAY: u64 = 24 * 3600;
@@ -13,7 +16,24 @@ const QUIET_SECS: u64 = 7 * DAY;
 const DAILY_SECS: u64 = 20 * 3600;
 const GB: u64 = 1 << 30;
 const STATE_FILE: &str = "alerts.ini";
+const MAX_LINES: usize = 4;
 type State = BTreeMap<String, u64>;
+
+#[derive(Default)]
+struct CheckState {
+    saved: State,
+    on_post: State,
+}
+
+impl CheckState {
+    fn settle(&mut self, posted: bool) {
+        if posted {
+            self.saved.append(&mut self.on_post);
+        } else {
+            self.on_post.clear();
+        }
+    }
+}
 
 #[derive(Default)]
 struct Notice {
@@ -52,45 +72,60 @@ fn enabled(settings: &Settings, test_as: Option<&str>) -> (bool, bool) {
     (low, growth)
 }
 
-fn low_space(roots: Vec<String>, space: impl Fn(&Path) -> Option<(u64, u64)>, limit: u64, state: &mut State, now: u64) -> Notice {
-    let mut notice = Notice::default();
-    let mut least_free = u64::MAX;
+fn low_space(roots: Vec<String>, space: impl Fn(&Path) -> Option<(u64, u64)>, limit: u64, state: &mut CheckState, now: u64) -> Notice {
+    let mut warnings = Vec::new();
     for root in roots {
         let Some((total, free)) = space(Path::new(&root)) else { continue };
         if free >= limit {
-            state.remove(&root);
+            state.saved.remove(&root);
             continue;
         }
-        if state.get(&root).is_some_and(|&last| now.saturating_sub(last) < QUIET_SECS) {
+        if state.saved.get(&root).is_some_and(|&last| now.saturating_sub(last) < QUIET_SECS) {
             continue;
         }
-        let drive = root.trim_end_matches('\\');
-        if notice.lines.is_empty() {
-            notice.title = format!("Drive {drive} is nearly full");
-        }
-        notice.lines.push(format!("{drive} has {} free of {}.", gb(free), gb(total)));
-        if free < least_free {
-            least_free = free;
-            notice.open = PathBuf::from(&root);
-        }
-        state.insert(root, now);
+        state.on_post.insert(root.clone(), now);
+        warnings.push((root, free, total));
     }
-    if notice.lines.len() > 1 {
-        notice.title = "Drives are nearly full".into();
-    }
-    notice
+    warnings.sort_by_key(|(_, free, _)| *free);
+    let Some((fullest, ..)) = warnings.first() else { return Notice::default() };
+    let title = if warnings.len() == 1 {
+        format!("Drive {} is nearly full", fullest.trim_end_matches('\\'))
+    } else {
+        "Drives are nearly full".into()
+    };
+    let lines = warnings.iter().take(MAX_LINES).map(|(root, free, total)| {
+        format!("{} has {} free of {}.", root.trim_end_matches('\\'), gb(*free), gb(*total))
+    }).collect();
+    Notice { title, lines, open: fullest.into() }
 }
 
-/// The real host and process launch are passed in so tests can exercise clicks safely.
-fn present(notice: Notice, notify: impl FnOnce(&str, &str) -> bool, open: impl FnOnce(&Path)) {
+/// Settle cooldowns as soon as the host registers the notice, before it waits for a click.
+/// A refused notice still saves observations such as a recovered drive or a daily scan attempt.
+fn present(notice: Notice, notify: impl FnOnce(&str, &str, &mut dyn FnMut()) -> bool, settle: impl FnOnce(bool), open: impl FnOnce(&Path)) {
     if notice.lines.is_empty() {
+        settle(false);
         return;
     }
-    let lines = &notice.lines[..notice.lines.len().min(4)];
+    let lines = &notice.lines[..notice.lines.len().min(MAX_LINES)];
     let body = format!("{}\nClick to see what takes the space.", lines.join("\n"));
-    if notify(&notice.title, &body) {
+    let mut settle = Some(settle);
+    let clicked = notify(&notice.title, &body, &mut || {
+        if let Some(settle) = settle.take() {
+            settle(true);
+        }
+    });
+    if let Some(settle) = settle {
+        settle(false);
+    }
+    if clicked {
         open(&notice.open);
     }
+}
+
+/// A second check can leave while this one holds the profile's state, even during a light scan.
+fn check_lock(local: &Path) -> io::Result<File> {
+    let dir = sprawl_advisor::held_dir(&local.join("Sprawl"))?;
+    dir.open_in(".alert-check.lock", READ_DATA, 0, Disposition::OpenOrCreate, Kind::File, true)
 }
 
 pub(crate) fn check() {
@@ -102,11 +137,18 @@ pub(crate) fn check() {
         return;
     }
     let test = test_as.is_some();
-    let local = if test { None } else { std::env::var_os("LOCALAPPDATA").map(PathBuf::from) };
-    let mut state = local.as_ref().and_then(|path| {
+    let profile_state = if test {
+        None
+    } else {
+        let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+        let Ok(turn) = check_lock(&local) else { return };
+        Some((local, turn))
+    };
+    let saved = profile_state.as_ref().and_then(|(path, _)| {
         let bytes = sprawl_core::local::read_checked(path, &["Sprawl"], STATE_FILE, 4 << 20).ok()??;
         String::from_utf8(bytes).ok().map(|text| parse_state(&text))
     }).unwrap_or_default();
+    let mut state = CheckState { saved, on_post: State::new() };
     let now = secs(SystemTime::now());
     let mut notice = Notice::default();
     if low_on {
@@ -114,26 +156,28 @@ pub(crate) fn check() {
         notice = low_space(drives::fixed_drives(), drives::disk_space, limit, &mut state, now);
     }
     if let Some(base) = growth_on.then(history::base_dir).flatten() {
-        daily_scan(&settings, &mut state, now, test, || {
+        daily_scan(&settings, &mut state.saved, now, test, || {
             if let Some(profile) = std::env::var_os("USERPROFILE") {
-                save_light_scan(&base, Path::new(&profile), scan_profile, history::Retention::read, SystemTime::now);
+                save_light_scan(&base, Path::new(&profile), BackgroundPriority::begin, scan_profile, history::Retention::read, SystemTime::now);
             }
         });
         let limit = if test { 0 } else { threshold(&settings, "alertGrowGb", &prefs::GROW_GB) };
         add_growth(&mut notice, recent_growth(&base, &mut state, now, limit, test));
     }
-    if let Some(local) = local {
-        let _ = sprawl_advisor::write_local(&local.join("Sprawl").join(STATE_FILE), state_text(&state).as_bytes(), true);
-    }
     if test && std::env::var_os("SPRAWL_ALERT_DRY").is_some() {
         let target = notice.open.clone();
-        present(notice, |title, body| {
+        present(notice, |title, body, _| {
             println!("{title}\n{body}\nopens: {}", target.display());
             false
-        }, |_| {});
+        }, |_| {}, |_| {});
         return;
     }
-    present(notice, crate::alert_notice::show, |target| {
+    present(notice, crate::alert_notice::show, move |posted| {
+        if let Some((local, _turn)) = profile_state {
+            state.settle(posted);
+            let _ = sprawl_advisor::write_local(&local.join("Sprawl").join(STATE_FILE), state_text(&state.saved).as_bytes(), true);
+        }
+    }, |target| {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg(target).spawn();
         }
@@ -151,22 +195,30 @@ fn daily_scan(settings: &Settings, state: &mut State, now: u64, test: bool, scan
     }
 }
 
-fn scan_profile(profile: &Path) -> std::io::Result<sprawl_core::Tree> {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, SetPriorityClass, PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_MODE_BACKGROUND_END,
-    };
+struct BackgroundPriority(bool);
 
-    let process = unsafe { GetCurrentProcess() };
-    let lowered = unsafe { SetPriorityClass(process, PROCESS_MODE_BACKGROUND_BEGIN) } != 0;
-    let progress = sprawl_advisor::exclusions::progress();
-    let result = sprawl_core::walk::inventory_with(profile, &progress, 2);
-    if lowered {
-        unsafe { SetPriorityClass(process, PROCESS_MODE_BACKGROUND_END) };
+impl BackgroundPriority {
+    fn begin() -> Self {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, PROCESS_MODE_BACKGROUND_BEGIN};
+        Self(unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN) } != 0)
     }
-    result
 }
 
-fn save_light_scan(base: &Path, profile: &Path, scan: impl FnOnce(&Path) -> std::io::Result<sprawl_core::Tree>, read_policy: impl Fn() -> std::io::Result<history::Retention>, taken: impl FnOnce() -> SystemTime) {
+impl Drop for BackgroundPriority {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, PROCESS_MODE_BACKGROUND_END};
+        if self.0 {
+            unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_END) };
+        }
+    }
+}
+
+fn scan_profile(profile: &Path) -> io::Result<sprawl_core::Tree> {
+    sprawl_core::walk::inventory_with(profile, &sprawl_advisor::exclusions::progress(), 2)
+}
+
+fn save_light_scan<G>(base: &Path, profile: &Path, background: impl FnOnce() -> G, scan: impl FnOnce(&Path) -> io::Result<sprawl_core::Tree>, read_policy: impl Fn() -> io::Result<history::Retention>, taken: impl FnOnce() -> SystemTime) {
+    let _priority = background();
     let Ok(tree) = scan(profile) else { return };
     let Ok(policy) = read_policy() else { return };
     if policy.enabled {
@@ -182,31 +234,43 @@ struct Growth {
     days: u64,
 }
 
-fn recent_growth(base: &Path, state: &mut State, now: u64, limit: u64, test: bool) -> Vec<Growth> {
-    let entries = history::list(base);
+fn recent_growth(base: &Path, state: &mut CheckState, now: u64, limit: u64, test: bool) -> Vec<Growth> {
+    growth_from(base, &history::list(base), state, now, limit, test)
+}
+
+fn growth_from(base: &Path, entries: &[history::Entry], state: &mut CheckState, now: u64, limit: u64, test: bool) -> Vec<Growth> {
     let facts = Facts::default();
     let mut result = Vec::new();
     for (root, when, _) in history::last_scans(base) {
         let time = secs(when);
         let seen = format!("seen|{}", root.display());
-        if !test && (state.get(&seen) == Some(&time) || now.saturating_sub(time) > 2 * DAY) {
+        if !test && (state.saved.get(&seen) == Some(&time) || now.saturating_sub(time) > 2 * DAY) {
             continue;
         }
-        state.insert(seen, time);
         let latest = entries.iter().filter(|e| e.root == root && secs(e.taken) == time).max_by_key(|e| e.full);
         let Some(entry) = latest else { continue };
         let Ok(tree) = history::load(entry) else { continue };
         let Some(growth) = sprawl_advisor::growth::growth(&tree, base, &facts, None, entry.taken) else { continue };
         let Some(since) = growth.since else { continue };
         let days = entry.taken.duration_since(since).map_or(1, |d| d.as_secs().div_ceil(DAY).max(1));
+        let mut needs_post = false;
         for folder in growth.grew.iter().filter(|g| g.delta > 0 && g.delta as u64 >= limit) {
             let path = tree.path_of(folder.node);
             let key = format!("grew|{}", path.display());
-            if !test && state.get(&key).is_some_and(|&last| now.saturating_sub(last) < QUIET_SECS) {
+            if !test && state.saved.get(&key).is_some_and(|&last| now.saturating_sub(last) < QUIET_SECS) {
                 continue;
             }
-            state.insert(key, now);
+            needs_post = true;
+            if state.on_post.insert(key, now).is_some() && !test {
+                continue;
+            }
             result.push(Growth { root: root.clone(), folder: path, bytes: folder.delta as u64, days });
+        }
+        // A missing or unreadable snapshot or baseline leaves the root eligible for a retry.
+        if needs_post {
+            state.on_post.insert(seen, time);
+        } else {
+            state.saved.insert(seen, time);
         }
     }
     result.sort_by_key(|g| std::cmp::Reverse(g.bytes));
@@ -233,39 +297,79 @@ mod tests {
 
     #[test]
     fn cooldown_survives_upgrade_and_clears_on_recovery() {
-        let mut state = parse_state("C:\\=1000\r\nseen|C:\\A=B=500\r\nbad=other\r\n");
+        let mut state = CheckState { saved: parse_state("C:\\=1000\r\nseen|C:\\A=B=500\r\nbad=other\r\n"), ..CheckState::default() };
         let roots = || vec![r"C:\".into()];
         let below = |_: &Path| Some((100 * GB, 3 * GB));
         assert!(low_space(roots(), below, 10 * GB, &mut state, 1000 + QUIET_SECS - 1).lines.is_empty());
         assert_eq!(low_space(roots(), below, 10 * GB, &mut state, 1000 + QUIET_SECS).lines.len(), 1);
+        state.settle(true);
         assert!(low_space(roots(), |_| None, 10 * GB, &mut state, 1000 + QUIET_SECS + 1).lines.is_empty());
-        assert!(state.contains_key(r"C:\"), "an unavailable drive is still on cooldown");
+        assert!(state.saved.contains_key(r"C:\"), "an unavailable drive is still on cooldown");
         low_space(roots(), |_| Some((100 * GB, 10 * GB)), 10 * GB, &mut state, 1000 + QUIET_SECS + 2);
         assert_eq!(low_space(roots(), below, 10 * GB, &mut state, 1000 + QUIET_SECS + 3).lines.len(), 1);
-        assert_eq!(parse_state(&state_text(&state)), state);
-        assert_eq!(state[r"seen|C:\A=B"], 500);
+        state.settle(true);
+        assert_eq!(parse_state(&state_text(&state.saved)), state.saved);
+        assert_eq!(state.saved[r"seen|C:\A=B"], 500);
     }
 
     #[test]
-    fn notice_lists_at_most_four_drives_and_only_a_click_opens_the_fullest() {
+    fn notice_shows_the_fullest_drive_first_even_when_it_was_fifth_and_click_opens_it() {
         for clicked in [false, true] {
             let roots = ('C'..='G').map(|drive| format!("{drive}:\\")).collect();
-            let mut state = State::new();
+            let mut state = CheckState::default();
             let notice = low_space(roots, |root| {
                 Some((100 * GB, if root == Path::new(r"G:\") { GB } else { 2 * GB }))
             }, 5 * GB, &mut state, 1000);
             let mut opened = None;
-            present(notice, |title, body| {
+            present(notice, |title, body, posted| {
                 assert_eq!(title, "Drives are nearly full");
-                assert!(body.starts_with("C: has 2.0 GiB free of 100 GiB."));
+                assert!(body.starts_with("G: has 1.0 GiB free of 100 GiB."));
                 assert_eq!(body.lines().count(), 5);
-                assert!(!body.contains("G:"));
+                assert!(!body.contains("F:"));
+                posted();
                 clicked
-            }, |target| opened = Some(target.to_owned()));
+            }, |posted| state.settle(posted), |target| opened = Some(target.to_owned()));
             assert_eq!(opened, clicked.then(|| PathBuf::from(r"G:\")));
-            assert_eq!(state.len(), 5);
+            assert_eq!(state.saved.len(), 5);
         }
-        present(Notice::default(), |_, _| panic!("no notice"), |_| panic!("no target"));
+        present(Notice::default(), |_, _, _| panic!("no notice"), |posted| assert!(!posted), |_| panic!("no target"));
+    }
+
+    #[test]
+    fn overlapping_checks_cannot_take_the_same_profile_state() {
+        let dir = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-check-lock").unwrap();
+        let first = check_lock(dir.path()).unwrap();
+        assert_eq!(check_lock(dir.path()).unwrap_err().raw_os_error(), Some(32));
+        drop(first);
+        assert!(check_lock(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn failed_notification_preserves_recoveries_but_leaves_drive_and_growth_alerts_retryable() {
+        let mut state = CheckState::default();
+        state.saved.insert(r"C:\".into(), 42);
+        state.saved.insert("scan".into(), 42);
+        let roots = || vec![r"C:\".into(), r"D:\".into()];
+        let space = |path: &Path| Some((100 * GB, if path == Path::new(r"C:\") { 20 * GB } else { GB }));
+        let mut notice = low_space(roots(), space, 10 * GB, &mut state, 100);
+        let seen = r"seen|C:\profile";
+        let grew = r"grew|C:\profile\Work";
+        state.on_post.extend([(seen.into(), 98), (grew.into(), 100)]);
+        notice.lines.push("Work grew.".into());
+        present(notice, |_, _, _| false, |posted| state.settle(posted), |_| panic!("no click"));
+        assert_eq!(state.saved, State::from([("scan".into(), 42)]));
+
+        let notice = low_space(roots(), space, 10 * GB, &mut state, 101);
+        assert_eq!(notice.lines.len(), 1);
+        state.on_post.extend([(seen.into(), 98), (grew.into(), 101)]);
+        present(notice, |_, _, posted| {
+            posted();
+            false
+        }, |posted| state.settle(posted), |_| panic!("no click"));
+        assert_eq!(state.saved[r"D:\"], 101);
+        assert_eq!(state.saved[seen], 98);
+        assert_eq!(state.saved[grew], 101);
+        assert!(low_space(roots(), space, 10 * GB, &mut state, 102).lines.is_empty());
     }
 
     #[test]
@@ -322,12 +426,12 @@ mod tests {
         };
         let off = || Ok(history::Retention::parse(|_| None));
         let on = || Ok(history::Retention::parse(|key| (key == "snapshots").then_some("1")));
-        save_light_scan(&base, &profile, scan, off, || taken);
+        save_light_scan(&base, &profile, || (), scan, off, || taken);
         assert!(history::list(&base).is_empty());
         let read = std::cell::Cell::new(false);
-        save_light_scan(&base, &profile, scan, || if read.replace(true) { off() } else { on() }, || taken);
+        save_light_scan(&base, &profile, || (), scan, || if read.replace(true) { off() } else { on() }, || taken);
         assert!(history::list(&base).is_empty(), "History turned off before publishing");
-        save_light_scan(&base, &profile, scan, on, || taken);
+        save_light_scan(&base, &profile, || (), scan, on, || taken);
         let saved = history::list(&base);
         assert_eq!(saved.len(), 1);
         assert!(!saved[0].full);
@@ -336,6 +440,30 @@ mod tests {
         assert_eq!(tree.nodes[1].name, "Work");
         assert_eq!(tree.nodes[1].size, 7);
         assert!(tree.nodes.iter().all(|node| node.is_dir || node.name == sprawl_advisor::snapshot::FILES_HERE));
+    }
+
+    #[test]
+    fn daily_scan_stays_at_background_priority_through_history_publication() {
+        struct Restore<'a>(&'a Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                assert_eq!(history::list(self.0).len(), 1, "priority restored after History is written");
+            }
+        }
+
+        let dir = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-background-scan").unwrap();
+        let base = dir.path().join("snapshots");
+        let profile = dir.path().join("profile");
+        let started = std::cell::Cell::new(false);
+        save_light_scan(&base, &profile, || {
+            started.set(true);
+            Restore(&base)
+        }, |path| {
+            assert!(started.get());
+            let mut tree = tree_of(&[]);
+            tree.root_path = path.to_owned();
+            Ok(tree)
+        }, || Ok(history::Retention::parse(|key| (key == "snapshots").then_some("1"))), SystemTime::now);
     }
 
     #[test]
@@ -350,17 +478,45 @@ mod tests {
         };
         save(taken - DAY, GB, GB);
         save(taken, 9 * GB, 4 * GB);
-        assert!(recent_growth(&base, &mut State::new(), taken + 2 * DAY + 1, GB, false).is_empty());
-        assert!(recent_growth(&base, &mut State::new(), taken, 9 * GB, false).is_empty());
-        let mut state = State::new();
+        assert!(recent_growth(&base, &mut CheckState::default(), taken + 2 * DAY + 1, GB, false).is_empty());
+        assert!(recent_growth(&base, &mut CheckState::default(), taken, 9 * GB, false).is_empty());
+        let mut state = CheckState::default();
         let growth = recent_growth(&base, &mut state, taken, 3 * GB, false);
         assert_eq!(growth.iter().map(|g| g.bytes).collect::<Vec<_>>(), [8 * GB, 3 * GB]);
         assert_eq!(growth[0].folder, Path::new(r"C:\fixture\Work"));
+        state.settle(true);
         assert!(recent_growth(&base, &mut state, taken, 3 * GB, false).is_empty(), "same scan");
         save(taken + DAY, 20 * GB, 10 * GB);
         assert!(recent_growth(&base, &mut state, taken + DAY, 3 * GB, false).is_empty(), "new scan, same folders");
         save(taken + QUIET_SECS, 33 * GB, 20 * GB);
         assert_eq!(recent_growth(&base, &mut state, taken + QUIET_SECS, 3 * GB, false).len(), 2);
+    }
+
+    #[test]
+    fn growth_retries_a_latest_snapshot_missing_from_the_list_or_temporarily_unreadable() {
+        let dir = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-growth-retry").unwrap();
+        let base = dir.path().join("snapshots");
+        let taken = 100 * DAY;
+        let save = |time, bytes| {
+            let tree = tree_of(&[("Work", 0, 0, true), ("file", 1, bytes, false)]);
+            history::prepare(&tree, UNIX_EPOCH + Duration::from_secs(time), true).save(&base, GB).unwrap();
+        };
+        save(taken - DAY, GB);
+        let stale = history::list(&base);
+        save(taken, 9 * GB);
+        let mut state = CheckState::default();
+        assert!(growth_from(&base, &stale, &mut state, taken, GB, false).is_empty());
+        assert!(state.saved.is_empty() && state.on_post.is_empty());
+
+        let latest = history::list(&base).into_iter().find(|e| e.full && secs(e.taken) == taken).unwrap();
+        let bytes = std::fs::read(&latest.file).unwrap();
+        std::fs::write(&latest.file, b"unreadable snapshot").unwrap();
+        assert!(recent_growth(&base, &mut state, taken, GB, false).is_empty());
+        assert!(state.saved.is_empty() && state.on_post.is_empty());
+        std::fs::write(&latest.file, bytes).unwrap();
+        assert_eq!(recent_growth(&base, &mut state, taken, GB, false).len(), 1);
+        state.settle(false);
+        assert_eq!(recent_growth(&base, &mut state, taken, GB, false).len(), 1, "failed post leaves this scan eligible");
     }
 
     #[test]
@@ -370,18 +526,20 @@ mod tests {
         }];
         let mut notice = Notice::default();
         add_growth(&mut notice, growth());
-        present(notice, |title, body| {
+        present(notice, |title, body, posted| {
             assert_eq!(title, "A folder grew fast");
             assert!(body.contains("Work grew 5.0 GiB in 1 day."));
+            posted();
             true
-        }, |target| assert_eq!(target, Path::new(r"C:\Users\me")));
-        let mut notice = low_space(vec![r"D:\".into()], |_| Some((100 * GB, GB)), 5 * GB, &mut State::new(), DAY);
+        }, |_| {}, |target| assert_eq!(target, Path::new(r"C:\Users\me")));
+        let mut notice = low_space(vec![r"D:\".into()], |_| Some((100 * GB, GB)), 5 * GB, &mut CheckState::default(), DAY);
         add_growth(&mut notice, growth());
-        present(notice, |title, body| {
+        present(notice, |title, body, posted| {
             assert_eq!(title, "Drive D: is nearly full");
             assert!(body.lines().next().unwrap().starts_with("D:"));
             assert!(body.contains("Work grew"));
+            posted();
             true
-        }, |target| assert_eq!(target, Path::new(r"D:\")));
+        }, |_| {}, |target| assert_eq!(target, Path::new(r"D:\")));
     }
 }
