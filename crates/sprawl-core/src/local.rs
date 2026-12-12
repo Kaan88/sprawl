@@ -395,6 +395,12 @@ impl Directory {
         self._handles.last().ok_or_else(|| io::Error::other("No pinned folder"))
     }
 
+    /// Open a rename's source as itself, even if it is a link. The relative open
+    /// never follows the leaf or recalls its data. Keep the handle for the move.
+    pub fn open_rename_source(&self, name: &str, access: u32, share: u32) -> io::Result<File> {
+        open_rel_with(self.handle()?, name, access | READ_ATTRIBUTES, share, Disposition::Open, Kind::Either, 0x0040_0000).map(|(file, _)| file)
+    }
+
     /// For the wipe mount only: identify/check a leaf's reparse point without traversing it.
     pub fn open_dir_itself(&self, name: &str, access: u32, share: u32) -> io::Result<File> {
         open_rel(self.handle()?, name, access | READ_ATTRIBUTES, share, Disposition::Open, Kind::Folder).map(|(f, _)| f)

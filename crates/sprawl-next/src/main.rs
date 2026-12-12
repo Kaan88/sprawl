@@ -62,7 +62,7 @@
 //! 1.0.16's did.
 //!
 //! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
-//! wizard, the AI and MCP, and Search's rename (F2). Their menu rows are greyed.
+//! wizard, the AI and MCP. Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -134,6 +134,7 @@ pub(crate) mod page;
 mod question;
 mod row_action;
 mod search_explorer;
+mod search_rename;
 pub(crate) mod rowmenu;
 pub(crate) mod search_ui;
 mod table_keys;
@@ -423,6 +424,8 @@ enum KeyAct {
     Open,
     /// Copy the results as files.
     CopyFiles,
+    /// Rename one Search result.
+    Rename,
     /// Reveal the focused result in Tree View or Explorer.
     Reveal,
 }
@@ -1141,7 +1144,7 @@ impl Next {
     fn shortcut(&self, event: &Event) -> Option<(Cmd, bool)> {
         // a box's edit menu, or the manual Delete's sheet (which takes every event first): the
         // keys are theirs
-        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() {
+        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() || self.page.rename.is_some() {
             return None;
         }
         // Delete and Shift+Delete are a box's own editing keys while it has the keyboard: the
@@ -1489,6 +1492,7 @@ impl Next {
             p.as_ref().map(|p| {
                 let mut place = Place::of_slot(k, p);
                 place.read_since = self.page.more.read_started(k);
+                place.omitted = self.page.more.gone_ranges().iter().filter(|(slot, _)| *slot == k).map(|(_, range)| range.clone()).collect();
                 Arc::new(place)
             })
         }));
@@ -2246,6 +2250,9 @@ impl Next {
         p.map.cancel_gesture();
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
+        }
+        if let Some(rename) = &mut p.rename {
+            rename.release_presses();
         }
         if let Some(m) = p.deleting.modals.front_mut() {
             m.ui().armed = None;
@@ -3741,6 +3748,9 @@ impl Next {
         if self.page.focus == Focus::Rows && action == Some(Action::CopyFiles) && !mods.shift && !mods.alt {
             return if repeat { KeyAct::Done } else { KeyAct::CopyFiles };
         }
+        if self.page.focus == Focus::Rows && action == Some(Action::Rename) {
+            return if repeat { KeyAct::Done } else { KeyAct::Rename };
+        }
         let rows = self.page.live() && !self.page.hits.rows.is_empty();
         if !rows && self.page.focus == Focus::Rows && name != KeyName::Escape {
             return KeyAct::Unused;
@@ -5069,6 +5079,9 @@ impl Next {
                 }
             }
         }
+        if self.rename_event(cx, &event) {
+            return;
+        }
         // the manual Delete's question or message takes every event; its card, the presses on it
         if self.delete_event(cx, &event) {
             return;
@@ -5415,6 +5428,7 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
+                    KeyAct::Rename => self.rename_command(),
                     KeyAct::CopyFiles => self.search_copy_files(drives::scan_stamp, |paths, recheck| {
                         let Some(owner) = winicon::hwnd(cx.window()) else { return Ok(false) };
                         sprawl_shell::clipboard::copy_files_checked(owner, paths, recheck)
@@ -5597,6 +5611,12 @@ impl App for Next {
         }
         match name {
             "close" => return self.close_window(cx),
+            search_rename::FIELD_TIMER => {
+                if let Some(rename) = &mut self.page.rename {
+                    rename.timer(cx);
+                }
+                return;
+            }
             mutation_reread::TIMER => {
                 self.poll_mutation_rereads(cx);
                 cx.request_redraw_all();
@@ -5820,7 +5840,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.rename.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -5843,6 +5863,9 @@ impl Next {
     fn main_ime_rect(&mut self, view: &View, l: &page::Lay, body_box: bool) -> Option<Rect> {
         if !view.active || self.page.help_card.is_some() {
             return None;
+        }
+        if let Some(rename) = &self.page.rename {
+            return rename.ime_rect();
         }
         if body_box { self.body_ime() } else { self.ime_rect(l) }
     }

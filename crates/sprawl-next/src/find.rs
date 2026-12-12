@@ -49,6 +49,7 @@ impl By {
 
 /// The scan on screen's tree and the node of each item of its index: what the index does not
 /// keep (the allocated size, the path to read a time from) is read from the node.
+#[derive(Clone)]
 pub struct Nodes {
     pub tree: Arc<Tree>,
     pub scan_roots: Vec<String>,
@@ -57,6 +58,7 @@ pub struct Nodes {
 }
 
 /// One searchable place: the scan on screen, a folder read now, a drive or a saved scan.
+#[derive(Clone)]
 pub struct Place {
     pub volume: Option<sprawl_shell::drives::VolumeStamp>,
     pub ix: Arc<CompactIndex>,
@@ -66,6 +68,10 @@ pub struct Place {
     pub saved: Option<SystemTime>,
     /// Start of a live read outside the displayed scan. A saved scan remains a snapshot.
     pub read_since: Option<Instant>,
+    /// When a live read finished, for checking an off-scan folder's modified time.
+    pub read_at: Option<SystemTime>,
+    /// Old rows whose paths Sprawl moved after this index was read.
+    pub omitted: Vec<std::ops::Range<u32>>,
     /// Folders the read could not open.
     pub errors: u64,
     /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
@@ -99,6 +105,8 @@ impl Place {
             root: p.ix.root_path().to_path_buf(),
             saved: p.as_of,
             read_since: None,
+            read_at: Some(p.read_at),
+            omitted: Vec::new(),
             errors: p.errors,
             scan: false,
             exts: Vec::new(),
@@ -123,7 +131,7 @@ pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let started = Instant::now();
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = super::scan_folder(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, read_since: Some(started), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
+    Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), omitted: Vec::new(), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.
@@ -142,7 +150,7 @@ pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place
 pub fn of_scan_with_roots(tree: Arc<Tree>, scan_roots: Vec<String>, wanted: impl Fn() -> bool) -> Option<Place> {
     let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
-    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }) })
+    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, read_at: None, omitted: Vec::new(), errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }) })
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
@@ -417,7 +425,7 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
         if cancel.stop("overlap") {
             return None;
         }
-        let mut covered = Vec::new();
+        let mut covered = p.omitted.clone();
         if !p.scan {
             for cur in cur {
                 covered.extend(sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))?);
@@ -523,6 +531,8 @@ mod tests {
             root: tree.root_path.clone(),
             saved: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
             read_since: None,
+            read_at: None,
+            omitted: Vec::new(),
             errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
         });
         for (a, b, expected) in [(1, 2, "new.bin"), (2, 1, "old.bin")] {
@@ -546,6 +556,8 @@ mod tests {
             volume: None, root: tree.root_path.clone(), ix: Arc::new(CompactIndex::build(&tree)),
             saved: time.map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)),
             read_since: None,
+            read_at: None,
+            omitted: Vec::new(),
             errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
         })
     }

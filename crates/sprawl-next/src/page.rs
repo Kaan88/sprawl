@@ -466,6 +466,7 @@ pub struct Page {
     /// The row menu, while it is open.
     pub row_menu: Option<RowMenu>,
     pub help_card: Option<crate::help::Card>,
+    pub(crate) rename: Option<crate::search_rename::Dialog>,
     /// The manual Delete of the scan's rows: its check, question, messages and run
     /// (`deleting.rs`), its card's buttons and its sheet's scroll bar as drawn.
     pub deleting: crate::deleting::Deleting,
@@ -566,6 +567,7 @@ impl Page {
             col_menu: None,
             help_card: None,
             deleting: crate::deleting::Deleting::default(),
+            rename: None,
             delete_card: crate::delete_draw::CardUi::default(),
             delete_bar: mdshared_ui::scroll::BarPointer::new(),
             update_bar: None,
@@ -1830,6 +1832,9 @@ impl Page {
         self.activity.paint_list(p, &mpal, self.high_contrast, window, row);
         // the manual Delete's card, and its question or message over everything
         crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &pal, &ink, self.high_contrast, std::time::Instant::now());
+        if let Some(rename) = &mut self.rename {
+            rename.paint(p, window, &pal, self.high_contrast, v);
+        }
     }
 
     /// The Search page inside the pane.
