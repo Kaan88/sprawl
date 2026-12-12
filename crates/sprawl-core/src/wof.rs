@@ -73,6 +73,7 @@ pub struct Plan {
     dirs: Vec<(File, PathBuf)>,
     /// (folder index, name, size, file id or 0) of each file to compress, as listed.
     files: Vec<(usize, String, u64, u64)>,
+    volume: Option<u64>,
     /// The root's chain from the drive down, held.
     _root: local::Directory,
     /// What the planned files hold, in bytes.
@@ -119,7 +120,8 @@ pub struct Done {
 pub fn plan(root: &Path, check: &dyn Fn(&Path, bool) -> Result<bool, String>, stop: &AtomicBool) -> Result<Plan, String> {
     let held = local::directory(root).map_err(|e| format!("{} couldn't be opened ({e})", root.display()))?;
     let first = held.handle().and_then(|h| h.try_clone()).map_err(|e| e.to_string())?;
-    let mut plan = Plan { dirs: vec![(first, held.path.clone())], files: Vec::new(), _root: held, bytes: 0, logical_bytes: 0, has_executable: false };
+    let volume = local::volume_id(&first);
+    let mut plan = Plan { dirs: vec![(first, held.path.clone())], files: Vec::new(), volume, _root: held, bytes: 0, logical_bytes: 0, has_executable: false };
     let mut buf = Vec::new();
     let mut at = 0;
     while at < plan.dirs.len() {
@@ -215,7 +217,7 @@ pub fn compress_on(plan: &Plan, alg: Alg, stop: &AtomicBool, setup: WorkerSetup,
                         }
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some((dir, name, size, id)) = plan.files.get(i) else { break };
-                        match one(&plan.dirs[*dir].0, name, *id, alg) {
+                        match one(&plan.dirs[*dir].0, name, plan.volume, *id, alg) {
                             Ok(Some(Some((before, after)))) => {
                                 d.compressed += 1;
                                 d.before += before;
@@ -281,7 +283,7 @@ enum Skip {
 /// Compress the file `name` (listed as file `id`; 0, when the listing gave none, is left alone
 /// as changed: nothing would show it is still the file planned) in the held folder `dir`: Some(on disk before and after, when both could be measured), or None when
 /// Windows says it wouldn't get smaller.
-fn one(dir: &File, name: &str, id: u64, alg: Alg) -> Result<Option<Option<(u64, u64)>>, Skip> {
+fn one(dir: &File, name: &str, volume: Option<u64>, id: u64, alg: Alg) -> Result<Option<Option<(u64, u64)>>, Skip> {
     // read access is all WOF needs; no other program may write it meanwhile
     let (f, _) = local::open_rel(dir, name, READ_DATA | READ_ATTRIBUTES, SHARE_READ, Disposition::Open, Kind::File).map_err(|e| match e.raw_os_error() {
         // a sharing or lock violation: a program has it open. Access denied is a failure, with its reason.
@@ -291,7 +293,8 @@ fn one(dir: &File, name: &str, id: u64, alg: Alg) -> Result<Option<Option<(u64, 
     })?;
     // the open file must be the one the plan listed, and still worth compressing
     let attrs = local::check_plain(&f, Kind::File).map_err(|_| Skip::Changed)?;
-    if id == 0 || local::identity(&f).map_err(Skip::Failed)?.1 != id {
+    let Some(volume) = volume else { return Err(Skip::Changed) };
+    if !local::matches_listed_identity(local::full_identity(&f).map_err(Skip::Failed)?, volume, id) {
         return Err(Skip::Changed);
     }
     let (size, links) = standard(&f).map_err(Skip::Failed)?;

@@ -401,6 +401,18 @@ pub struct View {
     pub bar_active: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ScanVolumes {
+    pub single: Option<sprawl_shell::drives::VolumeStamp>,
+    pub combined: Vec<sprawl_shell::drives::VolumeStamp>,
+}
+
+impl ScanVolumes {
+    pub fn as_slice(&self) -> &[sprawl_shell::drives::VolumeStamp] {
+        if self.combined.is_empty() { self.single.as_slice() } else { &self.combined }
+    }
+}
+
 pub struct Page {
     pub dark: bool,
     pub high_contrast: bool,
@@ -503,6 +515,7 @@ pub struct Page {
     /// When the scan on screen began to be read (for a CSV, when the file was written, if
     /// earlier): a clean-up leaves alone anything newer (the WinUI front end's `scan_began`).
     pub began: Option<std::time::SystemTime>,
+    pub(crate) scan_volumes: ScanVolumes,
     /// The scan on screen, by the window's scan generation (0: none yet): a clean-up's rescans
     /// go into the scan they were made for only. A clean-up's edit of it keeps it.
     pub scan_id: u64,
@@ -641,6 +654,7 @@ impl Page {
             tree: None,
             filtered: None,
             began: None,
+            scan_volumes: ScanVolumes::default(),
             scan_id: 0,
             held: false,
             filtering: None,
@@ -1791,7 +1805,7 @@ impl Page {
             let shown = self.shown_tree().cloned();
             let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active() && self.help_card.is_none()
                 && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered: self.filter_on() };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, volumes: self.scan_volumes.as_slice(), scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered: self.filter_on() };
             if let Some(slot) = self.slots.get_mut(self.tab) {
                 // with no footer, what the window said shows in the page's own bar
                 if slot.hides_footer() {
@@ -1877,7 +1891,7 @@ impl Page {
         let shown = self.shown_tree().cloned();
         let filtered = self.filter_on();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, volumes: self.scan_volumes.as_slice(), scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {

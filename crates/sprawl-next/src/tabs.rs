@@ -47,6 +47,8 @@ pub struct Frame<'a> {
     /// what the Advisor looks at and checks a clean-up against.
     pub whole: Option<&'a Arc<Tree>>,
     pub began: Option<std::time::SystemTime>,
+    /// The volume observations made when the whole scan was read.
+    pub volumes: &'a [sprawl_shell::drives::VolumeStamp],
     /// The scan on screen by the window's scan generation (0: none): what a clean-up's
     /// rescans are tagged with.
     pub scan_id: u64,

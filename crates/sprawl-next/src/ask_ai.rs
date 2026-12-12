@@ -379,14 +379,18 @@ fn worker_allowed(stop: &Stop) -> Result<(), String> {
 }
 
 fn ask_consent(tx: &mpsc::Sender<Message>, stop: &Stop, allowed: &AtomicBool, query: &str) -> bool {
-    if stop.load(Relaxed) || sprawl_advisor::offline() { return false; }
+    ask_consent_with(tx, stop, allowed, query, sprawl_advisor::offline)
+}
+
+fn ask_consent_with(tx: &mpsc::Sender<Message>, stop: &Stop, allowed: &AtomicBool, query: &str, offline: impl Fn() -> bool) -> bool {
+    if stop.load(Relaxed) || offline() { return false; }
     if allowed.load(Relaxed) { return true; }
     let (reply, rx) = mpsc::channel();
     send(tx, Message::Consent(query.into(), reply));
     let until = std::time::Instant::now() + Duration::from_secs(600);
-    while std::time::Instant::now() < until && !stop.load(Relaxed) {
+    while std::time::Instant::now() < until && !stop.load(Relaxed) && !offline() {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(answer) => return answer && !stop.load(Relaxed) && !sprawl_advisor::offline(),
+            Ok(answer) => return answer && !stop.load(Relaxed) && !offline(),
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -541,6 +545,27 @@ mod tests {
         pane.action(&Hit::Stop);
         assert!(!web.load(Relaxed));
         assert!(!ask_consent(&tx, &stop, &web, "Stopped query"));
+    }
+
+    #[test]
+    fn going_offline_ends_a_pending_consent_without_an_answer() {
+        let (requests, rx) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let offline = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let offline = offline.clone();
+            move || {
+                let result = ask_consent_with(&requests, &Stop::default(), &AtomicBool::new(false),
+                    "Fixture query", || offline.load(Relaxed));
+                finished.send(result).unwrap();
+            }
+        });
+        let Message::Consent(_, reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("expected consent") };
+        offline.store(true, Relaxed);
+        let result = done.recv_timeout(Duration::from_secs(2));
+        drop(reply);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(false));
     }
 
     #[test]

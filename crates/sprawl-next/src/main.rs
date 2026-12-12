@@ -602,8 +602,6 @@ struct Next {
     /// A completed scan can update its own letter without establishing anything about the rest.
     volume_observations: std::collections::BTreeMap<String, Instant>,
     awaiting_scan_volume: Option<(ScanAnswer, drives::VolumeStamp)>,
-    scan_volume: Option<drives::VolumeStamp>,
-    combined_volumes: Vec<drives::VolumeStamp>,
     #[cfg(test)]
     saved_fixture: Option<PathBuf>,
     #[cfg(test)]
@@ -1351,8 +1349,6 @@ impl Next {
             inventory_at: None,
             volume_observations: Default::default(),
             awaiting_scan_volume: None,
-            scan_volume: None,
-            combined_volumes: Vec::new(),
             #[cfg(test)]
             saved_fixture: None,
             #[cfg(test)]
@@ -1632,7 +1628,7 @@ impl Next {
         let old_count = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.network.is_some() || (p.scan && volume.identity.is_none()) || volume.matches(local)));
         let places_removed = old_count != self.page.places.len();
-        let scan_replaced = self.scan_volume.iter().chain(&self.combined_volumes).any(|volume| volume.identity.is_some() && !volume.matches(local));
+        let scan_replaced = self.page.scan_volumes.single.iter().chain(&self.page.scan_volumes.combined).any(|volume| volume.identity.is_some() && !volume.matches(local));
         if scan_replaced {
             self.clear_live_scan();
             self.page.header.status = "The drive changed. Scan it again to see its files.".into();
@@ -3123,8 +3119,8 @@ impl Next {
         } else { result };
         match result {
             Ok(tree) => {
-                self.scan_volume = volume;
-                self.combined_volumes = combined_volumes;
+                self.page.scan_volumes.single = volume;
+                self.page.scan_volumes.combined = combined_volumes;
                 let csv = tree.method == sprawl_core::ScanMethod::Csv;
                 let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
                 let line = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
@@ -3203,8 +3199,8 @@ impl Next {
     /// the old one, is not acted on from now.
     fn clear_live_scan(&mut self) {
         self.page.rereads.scan_replaced(&[], Instant::now());
-        self.scan_volume = None;
-        self.combined_volumes.clear();
+        self.page.scan_volumes.single = None;
+        self.page.scan_volumes.combined.clear();
         self.page.tree = None;
         self.page.filtered = None;
         self.page.held = false;
@@ -3249,7 +3245,7 @@ impl Next {
         let _ = self.page.more.drop_drive(&stamp.root);
         let before = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|old| old.root != stamp.root || (stamp.identity.is_some() && old == stamp)));
-        if self.scan_volume.iter().chain(&self.combined_volumes).any(|old| old.root == stamp.root && (old != stamp || stamp.identity.is_none())) {
+        if self.page.scan_volumes.single.iter().chain(&self.page.scan_volumes.combined).any(|old| old.root == stamp.root && (old != stamp || stamp.identity.is_none())) {
             self.clear_live_scan();
             self.tree_changed();
         } else {
@@ -3430,7 +3426,7 @@ impl Next {
         self.scan_pending = true;
         let (Some(post), seq) = (self.post.clone(), self.place_seq) else { return };
         let latest = self.place_latest.clone();
-        let volume = self.scan_volume.clone();
+        let volume = self.page.scan_volumes.single.clone();
         let roots = search_places::current_roots(self.page.tree.as_deref());
         std::thread::spawn(move || {
             // a reading that a newer one has overtaken is not made, nor finished
@@ -3603,10 +3599,10 @@ impl Next {
     }
 
     fn view_row_path(&self, path: PathBuf) -> RowPath {
-        let stamp = if self.combined_volumes.is_empty() {
-            self.scan_volume.clone()
+        let stamp = if self.page.scan_volumes.combined.is_empty() {
+            self.page.scan_volumes.single.clone()
         } else {
-            drives::drive_root(&path).and_then(|root| self.combined_volumes.iter().find(|stamp| stamp.root == root).cloned())
+            drives::drive_root(&path).and_then(|root| self.page.scan_volumes.combined.iter().find(|stamp| stamp.root == root).cloned())
         };
         // A combined scan's root is a label. It has no on-disk row to act on.
         let stamp = if path == Path::new(sprawl_core::MULTIPLE)
@@ -4185,7 +4181,7 @@ impl Next {
     fn search_row_path(&self, row: (u32, u32)) -> Option<RowPath> {
         let (place, id) = self.page.hits.item(row)?;
         let path = place.ix.path_of(id);
-        Some(if place.scan && !self.combined_volumes.is_empty() { self.view_row_path(path) } else { RowPath::new(path, place.volume.clone()) })
+        Some(if place.scan && !self.page.scan_volumes.combined.is_empty() { self.view_row_path(path) } else { RowPath::new(path, place.volume.clone()) })
     }
 
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
@@ -4615,7 +4611,7 @@ impl Next {
         let tree = page.shown_tree().cloned();
         let (whole, began, scan_id, scanning, filtered) = (page.tree.clone(), page.began, page.scan_id, page.header.job.is_some(), page.filter_on());
         let body = page.slots.get_mut(tab).and_then(|s| s.body())?;
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scan_id, scanning, filtered };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, volumes: page.scan_volumes.as_slice(), scan_id, scanning, filtered };
         Some(body.command(cmd, l.pane, &f))
     }
 
@@ -4744,7 +4740,7 @@ impl Next {
         let tree = page.shown_tree().cloned();
         let (whole, began, scan_id, scanning, filtered) = (page.tree.clone(), page.began, page.scan_id, page.header.job.is_some(), page.filter_on());
         let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return Done { refused: true, ..Done::default() } };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scan_id, scanning, filtered };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, volumes: page.scan_volumes.as_slice(), scan_id, scanning, filtered };
         body.carry(node, l.pane, &f)
     }
 
@@ -4890,7 +4886,7 @@ impl Next {
         let tree = page.shown_tree().cloned();
         let (whole, began, scan_id, scanning, filtered) = (page.tree.clone(), page.began, page.scan_id, page.header.job.is_some(), page.filter_on());
         let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, scan_id, scanning, filtered };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, volumes: page.scan_volumes.as_slice(), scan_id, scanning, filtered };
         match body.event(cx, event, l.pane, &f) {
             Took::Unused => false,
             Took::Used => {
@@ -6840,7 +6836,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
-        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, volumes: page.scan_volumes.as_slice(), scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
         let pic = Picture { advisor: a.advisor.clone(), history: a.history_root.clone(), ..Picture::default() };
         if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
             body.picture(&pic, l.pane, &f)?;
@@ -6860,7 +6856,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
-        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, volumes: page.scan_volumes.as_slice(), scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
         if let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) {
             view_row_menu = body.picture(&pic, l.pane, &f)?;
         }
@@ -6937,7 +6933,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.help_card = Some(help::Card::new(help::Content::Coverage(rows)));
     }
     if let Some(step) = &a.delete {
-        let scene = crate::deleting::Scene { shown: page.shown_tree().cloned(), whole: page.tree.clone(), filtered: page.filter_on(), began: page.began, kept: Vec::new(), busy: None, scan_id: page.scan_id };
+        let scene = crate::deleting::Scene { shown: page.shown_tree().cloned(), whole: page.tree.clone(), filtered: page.filter_on(), began: page.began, kept: Vec::new(), busy: None, scan_id: page.scan_id, volumes: page.scan_volumes.as_slice().to_vec() };
         page.deleting.picture(&scene, step)?;
         // the sheet is drawn once to lay itself out, then the picture
         page.paint(&mut p, &view, None);
@@ -8912,13 +8908,13 @@ mod tests {
             assert!(matches!(indexed, Msg::ScanPlace(..)));
             assert!(n.dispatch_search_message(&WINDOW, indexed, |_| {}).is_none());
             let place = n.page.places.iter().find(|p| p.scan).unwrap();
-            assert_eq!(place.volume.as_ref(), n.scan_volume.as_ref(), "the published index inherits the worker stamp");
+            assert_eq!(place.volume.as_ref(), n.page.scan_volumes.single.as_ref(), "the published index inherits the worker stamp");
         };
         publish(&mut n, 1, drive, "disk-a.bin", &mut effects);
         index(&mut n);
         let mut startup = find::of_scan(Arc::new(fixture_tree(r"D:\Startup", "old-startup.bin")));
         startup.scan = false;
-        startup.volume = n.scan_volume.clone();
+        startup.volume = n.page.scan_volumes.single.clone();
         assert!(n.dispatch_search_message(&WINDOW, Msg::Place("startup fixture".into(), Ok(startup)), |_| {}).is_none());
         n.set_box("ext:bin", 7);
         assert!(answer(&mut n, &answers));
@@ -8931,7 +8927,7 @@ mod tests {
         assert!(effects.iter().any(|e| matches!(e, SearchEffect::DiscoverDrives)));
         assert!(!n.page.live());
         assert!(matches!(n.resolve_row(RowCmd::Open, old), RowRun::Nothing));
-        assert_eq!(n.scan_volume.as_ref().and_then(|s| s.identity.as_ref()).map(|id| id.0), Some(2));
+        assert_eq!(n.page.scan_volumes.single.as_ref().and_then(|s| s.identity.as_ref()).map(|id| id.0), Some(2));
         assert!(!n.page.places.iter().any(|p| !p.scan && p.volume.is_some()), "the startup index belongs to disk A");
         index(&mut n);
         assert!(answer(&mut n, &answers));
@@ -11220,7 +11216,7 @@ mod tests {
         let tree = Arc::new(fixture_tree(r"D:\Work", "report.pdf"));
         n.page.tree = Some(tree);
         n.page.tree_changed();
-        n.scan_volume = Some(disk_stamp(1));
+        n.page.scan_volumes.single = Some(disk_stamp(1));
         let target = n.map_row_target(1).unwrap();
         let RowRun::OpenOne(tile) = n.resolve_row(RowCmd::Open, target) else { panic!("tile Open") };
         let unstamped = RowPath::new(tile.named_path().into(), None);
@@ -11404,7 +11400,7 @@ mod tests {
         for on_search in [true, false] {
             if !on_search {
                 n.page.tab = page::TREE_TAB;
-                n.scan_volume = Some(disk_stamp(1));
+                n.page.scan_volumes.single = Some(disk_stamp(1));
                 n.page.slots[page::TREE_TAB] = tabs::Slot::built(OnRow(Some(r"D:\Work\report.pdf".into())));
                 for cmd in [RowCmd::Open, RowCmd::Explore, RowCmd::CommandPrompt, RowCmd::Windows] {
                     let target = n.view_target(Surface::Tree, vec![r"D:\Work\report.pdf".into()], 1, true);
@@ -11487,7 +11483,7 @@ mod tests {
     fn delayed_removable_actions_refuse_a_replacement_after_a_failed_rescan() {
         let mut n = stamped_search();
         n.page.tree = Some(Arc::new(fixture_tree(r"D:\Work", "report.pdf")));
-        n.scan_volume = Some(disk_stamp(1));
+        n.page.scan_volumes.single = Some(disk_stamp(1));
         let (open, windows) = search_actions(&mut n);
         n.scan_gen += 1;
         let folder = PathBuf::from(r"D:\Work");
@@ -12382,7 +12378,7 @@ mod tests {
         let l = n.page.lay(WINDOW.w, WINDOW.h);
         let tree = n.page.shown_tree().cloned();
         let (pal, ink) = (n.page.pal, n.page.ink);
-        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, volumes: &[], scan_id: 0, scanning: false, filtered: false };
         let pic = Picture { picks: rows.to_vec(), ..Picture::default() };
         body(n, page::FILES_TAB).picture(&pic, l.pane, &f).unwrap();
     }

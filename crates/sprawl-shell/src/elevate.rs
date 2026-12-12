@@ -376,6 +376,7 @@ mod tests {
         let ticks: Vec<PathBuf> = (0..600).map(|i| PathBuf::from(format!(r"C:\Temp\T{i}"))).collect();
         let c = carried_ticks(&ticks);
         assert_eq!(c.len(), 500);
-        assert!(c.contains(r"c:\temp\t0") && !c.contains(r"c:\temp\t599"));
+        assert!(c.contains(r"C:\Temp\T0") && !c.contains(r"C:\Temp\T599"));
+        assert!(!c.contains(r"C:\Temp\t0"));
     }
 }

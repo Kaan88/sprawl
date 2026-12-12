@@ -1395,9 +1395,9 @@ mod tests {
         let path = n.page.map.tree().unwrap().path_of(2);
         let root = drive_root(&path).unwrap();
         let disk = |serial| VolumeStamp { root: root.clone(), identity: Some((serial, "fixture".into())), network: None };
-        n.scan_volume = Some(disk(1));
+        n.page.scan_volumes.single = Some(disk(1));
         let target = n.map_row_target(2).unwrap();
-        n.scan_volume = Some(disk(2));
+        n.page.scan_volumes.single = Some(disk(2));
         let RowRun::Explore(rows) = n.resolve_row(RowCmd::Explore, target.clone()) else { panic!("Show in Explorer") };
         let note = explore_rows_with(&rows, |_| Some(disk(2)), |_| panic!("replacement metadata"),
             |_| None::<()>, |_| crate::row_action::PathAliases::default(), |_| panic!("replacement resolution"), |_, _| panic!("replacement disk"));

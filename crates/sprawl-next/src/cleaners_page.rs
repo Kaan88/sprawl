@@ -189,6 +189,7 @@ impl From<crate::ai_proposals::Decision> for Hit {
 /// The cleaners' folders as read by the tab itself, and the report made from them.
 pub struct Own {
     pub tree: Arc<Tree>,
+    pub volumes: Vec<sprawl_shell::drives::VolumeStamp>,
     pub report: Report,
     /// When the read began: anything newer stays, as with a scan.
     pub began: SystemTime,
@@ -290,7 +291,7 @@ pub struct Answer {
 /// What a read is asked for.
 pub struct Job {
     pub roots: Vec<PathBuf>,
-    pub covered_scan: Option<(Arc<Tree>, SystemTime)>,
+    pub covered_scan: Option<(Arc<Tree>, SystemTime, Vec<sprawl_shell::drives::VolumeStamp>)>,
     /// The memory the page has (None: not read yet, the read reads it).
     pub memory: Option<Memory>,
     pub community_choice: Option<bool>,
@@ -533,7 +534,7 @@ pub struct CleanersPage {
     own_count: u64,
     /// The folders the cleaners look at, and the large ones the quick read leaves out.
     roots: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
-    covered_scan: Option<(Arc<Tree>, SystemTime)>,
+    covered_scan: Option<(Arc<Tree>, SystemTime, Vec<sprawl_shell::drives::VolumeStamp>)>,
     /// The applications and parts of the report on show, in order.
     pub rows: Vec<ClRow>,
     pub cleanup: Cleanup,
@@ -949,12 +950,12 @@ impl CleanersPage {
         self.start_read();
     }
 
-    fn select_read_source(&mut self, tree: Option<&Arc<Tree>>, began: Option<SystemTime>, filtered: bool, scanning: bool) {
+    fn select_read_source(&mut self, tree: Option<&Arc<Tree>>, began: Option<SystemTime>, filtered: bool, scanning: bool, volumes: &[sprawl_shell::drives::VolumeStamp]) {
         if scanning || self.frozen().is_some() { return; }
         let scan = (!filtered && crate::advisor_page::scan_covers_cleaners(tree, || self.roots_all().0))
-            .then(|| (tree.unwrap().clone(), began.unwrap_or_else(SystemTime::now)));
+            .then(|| (tree.unwrap().clone(), began.unwrap_or_else(SystemTime::now), volumes.to_vec()));
         let changed = match (&self.covered_scan, &scan) {
-            (Some((previous, _)), Some((current, _))) => !Arc::ptr_eq(previous, current),
+            (Some((previous, _, before)), Some((current, _, now))) => !Arc::ptr_eq(previous, current) || before != now,
             (None, None) => false,
             _ => true,
         };
@@ -1030,7 +1031,7 @@ impl CleanersPage {
         if self.counts_live() {
             let world = self.world();
             if let Some(o) = self.own.as_ref() {
-                let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+                let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
                 clean_flow::measure_report(&mut self.cleanup, &a, &self.memory, &*world);
             }
         }
@@ -1328,7 +1329,7 @@ impl CleanersPage {
 
     /// This page's read as the flow takes it.
     pub fn active(&self) -> Option<Active<'_>> {
-        self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on })
+        self.own.as_ref().map(|o| Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on })
     }
 
     /// Why the ticks are frozen now: a clean-up runs, or another file operation (the Advisor's
@@ -1370,7 +1371,7 @@ impl CleanersPage {
         let world = self.world();
         let count = self.counts_live();
         if let Some(o) = self.own.as_ref() {
-            let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+            let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
             if clean_flow::sync_counting(&mut self.cleanup, &a, &self.memory, &*world, count) {
                 self.preview = None;
             }
@@ -1385,7 +1386,7 @@ impl CleanersPage {
             return;
         }
         let Some(o) = self.own.as_ref() else { return };
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+        let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         clean_flow::sync(&mut self.cleanup, Some(&a));
         let world = self.world();
         let count = self.counts_live();
@@ -1423,7 +1424,7 @@ impl CleanersPage {
             return;
         }
         let world = self.world();
-        let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
+        let a = self.own.as_ref().map(|o| Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
         let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: busy || self.flow.file_op, memory_changed: &mut changed };
         let mut out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &*world);
         if out.save_memory {
@@ -1486,7 +1487,7 @@ impl CleanersPage {
             // either, lets it go
             let made = match self.own.as_ref().filter(|_| self.counts_live()) {
                 Some(o) => {
-                    let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+                    let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
                     clean_flow::recount(&mut self.cleanup, &a, &self.memory, &*world)
                 }
                 None => false,
@@ -1528,7 +1529,7 @@ impl CleanersPage {
     /// tests; nothing is deleted (1.0.16's `preview_start`).
     fn preview_start(&mut self) {
         let Some(o) = self.own.as_ref() else { return };
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+        let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         let picked = clean_flow::ticked(&self.cleanup, &a);
         if picked.is_empty() {
             return;
@@ -2898,9 +2899,9 @@ fn read(job: Job) -> Answer {
         memory.community_off = !on;
     }
     let own = match job.covered_scan {
-        Some((tree, began)) => {
+        Some((tree, began, volumes)) => {
             let roots = sprawl_shell::search_places::current_roots(Some(&tree)).len();
-            report_for_read(tree, began, (roots, Vec::new()), &memory, job.privacy_on, job.gen, &job.progress, None)
+            report_for_read(tree, began, (roots, Vec::new(), volumes), &memory, job.privacy_on, job.gen, &job.progress, None)
         }
         None => read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, None),
     };
@@ -3036,12 +3037,13 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
     if roots.is_empty() {
         return Err(OwnFailed::Unreadable);
     }
-    let tree = Arc::new(sprawl_core::scan_many_inventory(&roots, progress).map_err(|_| OwnFailed::Unreadable)?);
-    report_for_read(tree, began, (roots.len(), unread), memory, privacy_on, gen, progress, fixture)
+    let read = crate::scan_with_combined_volumes(&roots, || sprawl_core::scan_many_inventory(&roots, progress), sprawl_shell::drives::scan_stamp);
+    let tree = Arc::new(read.result.map_err(|_| OwnFailed::Unreadable)?);
+    report_for_read(tree, began, (roots.len(), unread, read.combined_volumes), memory, privacy_on, gen, progress, fixture)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn report_for_read(tree: Arc<Tree>, began: SystemTime, (roots, unread): (usize, Vec<(PathBuf, String)>), memory: &Memory, privacy_on: bool, gen: u64, progress: &Arc<Progress>, fixture: Option<&FixtureAnalysis>) -> Result<Own, OwnFailed> {
+fn report_for_read(tree: Arc<Tree>, began: SystemTime, (roots, unread, volumes): (usize, Vec<(PathBuf, String)>, Vec<sprawl_shell::drives::VolumeStamp>), memory: &Memory, privacy_on: bool, gen: u64, progress: &Arc<Progress>, fixture: Option<&FixtureAnalysis>) -> Result<Own, OwnFailed> {
     if progress.is_cancelled() {
         return Err(OwnFailed::Unreadable);
     }
@@ -3056,7 +3058,7 @@ fn report_for_read(tree: Arc<Tree>, began: SystemTime, (roots, unread): (usize, 
     }
     let derived = Derived::of(&tree, &report.catalogue, memory, fixture.map(|f| &f.places));
     let eligibility = TickEligibility::for_report(&report, fixture);
-    Ok(Own { tree, report, began, roots, unread, derived, eligibility })
+    Ok(Own { tree, volumes, report, began, roots, unread, derived, eligibility })
 }
 
 /// "just now", "a minute ago", "5 minutes ago", "3 hours ago" (1.0.16's `cl_status`).
@@ -3271,7 +3273,7 @@ impl Body for CleanersPage {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.scanning = f.scanning;
         self.flow.window_scan = f.scan_id;
-        if self.policy.profile && !self.picture { self.select_read_source(f.whole, f.began, f.filtered, f.scanning); }
+        if self.policy.profile && !self.picture { self.select_read_source(f.whole, f.began, f.filtered, f.scanning, f.volumes); }
         self.shown();
         self.community_poll();
         self.refresh_report();
@@ -3291,7 +3293,7 @@ impl Body for CleanersPage {
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
         self.scanning = f.scanning;
         self.flow.window_scan = f.scan_id;
-        if self.policy.profile && !self.picture { self.select_read_source(f.whole, f.began, f.filtered, f.scanning); }
+        if self.policy.profile && !self.picture { self.select_read_source(f.whole, f.began, f.filtered, f.scanning, f.volumes); }
         if self.poll() | self.preview_poll() | self.poll_flow() | self.poll_ai() {
             cx.request_redraw_all();
         }

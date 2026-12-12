@@ -586,6 +586,11 @@ pub(crate) fn kept_side<'a>(db: &Path, spare: &'a Spare) -> Option<(PathBuf, &'a
     SIDE_FILES.iter().map(|sfx| side_path(db, sfx)).find_map(|s| spare.kept_path(&s).map(|k| (s, k)))
 }
 
+fn check_exclusions(db: &Path, read: impl FnOnce() -> Result<Vec<PathBuf>, String>) -> Result<(), String> {
+    let sides: Vec<_> = SIDE_FILES.iter().map(|sfx| side_path(db, sfx)).collect();
+    crate::exclusions::check_cleanup(std::iter::once(db).chain(sides.iter().map(PathBuf::as_path)), read)
+}
+
 /// The whole edit: the copy first, then the format check, then one transaction.
 #[cfg(test)]
 fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare) -> Result<u64, String> {
@@ -946,6 +951,7 @@ pub(crate) fn run(
     places: &Places,
     now: Option<&HashSet<String>>,
     in_use: &dyn Fn(&[PathBuf]) -> Option<Vec<String>>,
+    read_exclusions: impl Fn() -> Result<Vec<PathBuf>, String>,
     o: &mut Outcome,
     progress: &mut dyn FnMut(u64),
 ) {
@@ -973,6 +979,9 @@ pub(crate) fn run(
     if let Some((side, keep)) = kept_side(file, spare) {
         o.kept_chosen += 1;
         return o.problem(&side, format!("{}. {whole}", crate::memory::keep_reason(keep)));
+    }
+    if let Err(why) = check_exclusions(file, &read_exclusions) {
+        return o.problem(file, format!("{why} {whole}"));
     }
     // a log the browser left holds rows no review counted: held, as the review held it
     if unclean(file) {
@@ -1005,6 +1014,9 @@ pub(crate) fn run(
         o.stopped = true;
         return;
     }
+    if let Err(why) = check_exclusions(file, &read_exclusions) {
+        return o.problem(file, format!("{why} {whole}"));
+    }
     let Some(root) = backup_root() else {
         return o.problem(file, format!("Sprawl's data folder couldn't be worked out; {whole}"));
     };
@@ -1019,6 +1031,7 @@ pub(crate) fn run(
     let b = part.browser();
     let lock = lock_path(b.kind, file);
     let guard = || -> Result<(), String> {
+        check_exclusions(file, &read_exclusions)?;
         match crate::procs::any_running(&exes, crate::procs::running().as_ref()) {
             Some(false) => {}
             Some(true) => return Err(format!("{} started while the database was being edited", b.short)),
@@ -1486,7 +1499,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let nobody = |_: &[PathBuf]| Some(Vec::new());
         let stop = AtomicBool::new(false);
         let mut progress = |_| {};
-        run(part, &db_path, u64::MAX, &Spare::default(), &stop, &places, Some(&open), &nobody, &mut o, &mut progress);
+        run(part, &db_path, u64::MAX, &Spare::default(), &stop, &places, Some(&open), &nobody, || Ok(Vec::new()), &mut o, &mut progress);
         assert!(o.problems[0].contains("Chrome is open"), "{:?}", o.problems);
         assert_eq!(std::fs::read(&db_path).unwrap(), before);
         // a folder above it swapped for a junction
@@ -1497,7 +1510,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         if ok {
             let mut o = crate::clean::Outcome::default();
             let closed: HashSet<String> = ["explorer.exe".to_string()].into();
-            run(part, &db_path, u64::MAX, &Spare::default(), &stop, &places, Some(&closed), &nobody, &mut o, &mut progress);
+            run(part, &db_path, u64::MAX, &Spare::default(), &stop, &places, Some(&closed), &nobody, || Ok(Vec::new()), &mut o, &mut progress);
             assert!(o.problems[0].contains("junction or link"), "{:?}", o.problems);
             assert_eq!(std::fs::read(&db_path).unwrap(), before);
             let _ = std::fs::remove_dir(&profile);
@@ -1965,7 +1978,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let mut o = crate::clean::Outcome::default();
         let closed: HashSet<String> = ["explorer.exe".to_string()].into();
         let nobody = |_: &[PathBuf]| Some(Vec::new());
-        run(part, &db, u64::MAX, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+        run(part, &db, u64::MAX, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, || Ok(Vec::new()), &mut o, &mut |_| {});
         assert_eq!((o.edited, o.kept_chosen), (None, 1), "{:?}", o.problems);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the log is still there, as it was");
         assert_eq!(std::fs::read(&db).unwrap(), db_before, "the database too");
@@ -1996,6 +2009,34 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(visits(), 8, "rolled back: every visit is still there");
         let mut notes = Vec::new();
         assert_eq!(apply_guarded(Edit::FirefoxHistory, &db, &[], &base.join("backups").join("b"), "Firefox", &Spare::default(), 27, &|| Ok(()), &mut notes), Ok(27), "with the ceiling the count showed, it goes");
+    }
+
+    #[test]
+    fn privacy_edit_rechecks_exclusions_for_the_database_and_its_side_files() {
+        let base = dir("new-exclusions");
+        let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
+        let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+        std::fs::create_dir_all(&profile).unwrap();
+        let db = profile.join("places.sqlite");
+        drop(places_db(&db, 89));
+        let before = std::fs::read(&db).unwrap();
+        let part = crate::privacy::part("privacy.firefox/history").unwrap();
+        let closed = ["explorer.exe".to_string()].into();
+        for newly_excluded in [Ok(vec![side_path(&db, "-wal")]), Err("settings unavailable".into())] {
+            let reads = std::cell::Cell::new(0);
+            let read = || {
+                let count = reads.get();
+                reads.set(count + 1);
+                if count == 0 { Ok(Vec::new()) } else { newly_excluded.clone() }
+            };
+            let mut out = Outcome::default();
+            run(part, &db, 26, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &|_| Some(Vec::new()),
+                read, &mut out, &mut |_| {});
+            assert_eq!(reads.get(), 2);
+            assert!(out.problems[0].contains(if newly_excluded.is_ok() { "excluded in Settings" } else { "couldn't be read" }));
+            assert!(out.edited.is_none());
+            assert_eq!(std::fs::read(&db).unwrap(), before);
+        }
     }
 
     /// The port's PR 24 test, kept through the PR 27 merge: an edit held to fewer rows than are
@@ -2052,7 +2093,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             let mut o = crate::clean::Outcome::default();
             let closed: HashSet<String> = ["explorer.exe".to_string()].into();
             let nobody = |_: &[PathBuf]| Some(Vec::new());
-            run(part, &db, u64::MAX, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+            run(part, &db, u64::MAX, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &nobody, || Ok(Vec::new()), &mut o, &mut |_| {});
             assert!(o.edited.is_none() && o.problems.iter().any(|p| p.contains(UNCLEAN)), "{case}: {:?}", o.problems);
             if case != "shm-folder" {
                 // and the edit's own look, right before the open for writing
@@ -2156,7 +2197,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let mut o = crate::clean::Outcome::default();
         let closed: HashSet<String> = ["explorer.exe".to_string()].into();
         let nobody = |_: &[PathBuf]| Some(Vec::new());
-        run(part, &db, u64::MAX, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+        run(part, &db, u64::MAX, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &nobody, || Ok(Vec::new()), &mut o, &mut |_| {});
         assert_eq!(o.edited, None, "{:?}", o.problems);
         assert!(o.problems.iter().any(|p| p.contains(UNCLEAN)), "{:?}", o.problems);
         assert_eq!((std::fs::read(&db).unwrap(), std::fs::read(&wal).unwrap()), (db_before, wal_before), "the database and its log are as they were");
@@ -2184,7 +2225,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let mut o = crate::clean::Outcome::default();
         let closed: HashSet<String> = ["explorer.exe".to_string()].into();
         let nobody = |_: &[PathBuf]| Some(Vec::new());
-        run(part, &db, u64::MAX, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+        run(part, &db, u64::MAX, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, || Ok(Vec::new()), &mut o, &mut |_| {});
         assert_eq!((o.edited, o.kept_chosen), (None, 1), "{:?}", o.problems);
         assert_eq!(std::fs::read(&db).unwrap(), before, "the database is as it was");
     }

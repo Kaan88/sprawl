@@ -128,12 +128,13 @@ fn tree() -> Arc<Tree> {
 /// A read of `report` over `tree`, for the Advisor's tests (the shared ticks' other page).
 pub(crate) fn own_with(tree: Arc<Tree>, report: Report) -> Own {
     let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
-    Own { tree, report, began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Derived::default(), eligibility }
+    let volumes = sprawl_shell::drives::volume_stamp(&tree.root_path).into_iter().collect();
+    Own { tree, volumes, report, began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Derived::default(), eligibility }
 }
 
 fn own_of(report: Report) -> Own {
     let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
-    Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default(), eligibility }
+    Own { tree: tree(), volumes: Vec::new(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default(), eligibility }
 }
 
 fn own(gen: u64) -> Own {
@@ -167,6 +168,33 @@ fn cleaners_ai_suggestions_wait_for_a_tick_and_never_open_a_review() {
     assert!(!pg.cleanup.ticked().is_empty());
     assert!(pg.cleanup.privacy_ticked().is_empty());
     assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running().is_none());
+}
+
+#[test]
+fn cleaners_ai_ticks_only_nonempty_parts_whose_tickable_findings_all_qualify() {
+    use sprawl_advisor::llm::agent::ChatEvent;
+    use crate::ask_ai::{Hit as AiHit, Message};
+    let discord = "app.discord/cache";
+    let chrome = "app.chrome/cache";
+    let firefox = "web.firefox-cache";
+    let quiet = finding(chrome, &format!("{CHROME}-second"), MB, Risk::Amber);
+    let mut report = report_of(OWN_GEN + 1, vec![
+        finding(discord, DISCORD, MB, Risk::Green),
+        finding(chrome, CHROME, MB, Risk::Amber), quiet.clone(),
+        finding(firefox, FF_CACHE, 0, Risk::Green),
+    ], Vec::new());
+    report.quiet.insert(key(&quiet.path));
+    let mut pg = CleanersPage::new();
+    pg.inline = true;
+    pg.take(own_of(report));
+    let (tx, _) = pg.ai.fixture(pg.report().unwrap().tree);
+    tx.send(Message::Event(ChatEvent::Suggest {
+        parts: [discord, chrome, firefox].map(str::to_string).to_vec(),
+        why: "Fixture suggestion.".into(), reasons: Vec::new(),
+    })).unwrap();
+    assert!(pg.poll_ai());
+    pg.act(&Hit::Ai(AiHit::TickSuggested));
+    assert_eq!(pg.cleanup.ticked(), &[key(&home().join(DISCORD))].into_iter().collect());
 }
 
 #[test]
@@ -723,7 +751,7 @@ fn painted(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> 
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (look::palette(dark, false), look::ink(dark));
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
     let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
@@ -738,7 +766,7 @@ fn drawn_at(pg: &mut CleanersPage, w: f32, h: f32, scale: f32) -> (Rect, Geo) {
     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
     let (pal, ink) = (look::palette(true, false), look::ink(true));
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
     crate::cleaners_draw::draw(pg, &mut p, pane, &f);
@@ -1590,7 +1618,7 @@ fn the_bar_counts_a_ticked_part_inside_an_unticked_one_as_the_run_takes_it() {
     pg.take(own_of(r));
     pg.cleanup.tick_many(vec![key(&home().join(DISCORD))]);
     let o = pg.own.as_ref().unwrap();
-    let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: false, bin_on: pg.recycle_on };
+    let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: false, bin_on: pg.recycle_on };
     let runs = clean_flow::ticked(&pg.cleanup, &a).len();
     assert_eq!(runs, 1, "the run takes it");
     let (picked, _, bytes, _, _) = pg.ticked_sum();
@@ -1658,7 +1686,7 @@ fn a_count_owed_while_one_goes_is_made_by_this_tabs_poll() {
     let count = |pg: &mut CleanersPage| {
         let world = pg.world();
         let o = pg.own.as_ref().unwrap();
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: pg.privacy_on, bin_on: pg.recycle_on };
+        let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: pg.privacy_on, bin_on: pg.recycle_on };
         clean_flow::measure(&mut pg.cleanup, &a, &pg.memory, &*world);
     };
     count(&mut pg);
@@ -2674,14 +2702,14 @@ fn cleaners_read_jobs_reuse_the_covering_unfiltered_inventory() {
         sent.send((job.roots, job.covered_scan)).unwrap();
         Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) }
     }));
-    pg.select_read_source(Some(&scan), Some(began), false, false);
+    pg.select_read_source(Some(&scan), Some(began), false, false, &[]);
     pg.start_read();
     let (roots, covered) = jobs.try_recv().unwrap();
     assert!(roots.is_empty());
-    let (tree, stamp) = covered.unwrap();
+    let (tree, stamp, _) = covered.unwrap();
     assert!(Arc::ptr_eq(&tree, &scan));
     assert_eq!(stamp, began);
-    pg.select_read_source(Some(&scan), Some(began), true, false);
+    pg.select_read_source(Some(&scan), Some(began), true, false, &[]);
     let (roots, covered) = jobs.try_recv().unwrap();
     assert_eq!(roots, [PathBuf::from(r"C:\Tools\Cache")]);
     assert!(covered.is_none());

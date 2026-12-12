@@ -74,6 +74,10 @@ impl World for Fake {
     fn read_only(&self) -> bool {
         self.read_only
     }
+    fn bind_scan_volumes(&self, plan: &mut sprawl_shell::cleanup_logic::PlannedRun, volumes: &[sprawl_shell::drives::VolumeStamp]) -> Result<(), String> {
+        if volumes.is_empty() { return Ok(()); }
+        plan.bind_scan_volumes(volumes, sprawl_shell::drives::volume_stamp)
+    }
     fn privacy_setting_on(&self) -> bool {
         self.asked.borrow_mut().push("privacy");
         self.privacy
@@ -233,7 +237,7 @@ impl Bench {
     }
 
     pub(crate) fn active(&self) -> Active<'_> {
-        Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true }
+        Active { tree: &self.tree, volumes: &[], report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true }
     }
 
     /// Everything ticked, the review opened as the sheet does, and drawn once (its receipts).
@@ -248,7 +252,7 @@ impl Bench {
         for f in self.report.privacy.clone() {
             self.c.toggle_privacy(key(&f.path));
         }
-        let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
+        let a = Active { tree: &self.tree, volumes: &[], report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
         sync(&mut self.c, Some(&a));
         let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, world, true);
         assert_eq!(opened, Opened::Review);
@@ -257,7 +261,7 @@ impl Bench {
     }
 
     fn press(&mut self, world: &dyn World) -> Result<Started, Refusal> {
-        let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
+        let a = Active { tree: &self.tree, volumes: &[], report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
         let mut changed = false;
         let h = Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: true, procs: &mut self.procs, busy: self.busy, memory_changed: &mut changed };
         start(&mut self.c, Some(&a), h, &self.shown, world)
@@ -265,7 +269,7 @@ impl Bench {
 
     /// A press planned, every gate passed or not, nothing started.
     fn plan(&mut self, world: &dyn World) -> Result<Prepared, Refusal> {
-        let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
+        let a = Active { tree: &self.tree, volumes: &[], report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
         let mut changed = false;
         let h = Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: true, procs: &mut self.procs, busy: self.busy, memory_changed: &mut changed };
         prepare(&mut self.c, Some(&a), h, &self.shown, world)
@@ -381,7 +385,7 @@ fn gate_privacy_off_on_disk_drops_the_privacy_ticks() {
 #[test]
 fn gate_nothing_ticked_says_nothing() {
     let mut b = Bench::new(vec![cache()], vec![]);
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     sync(&mut b.c, Some(&a));
     assert_eq!(b.press(&Fake::default()), Err(Refusal::Nothing));
     assert_eq!(Refusal::Nothing.words(), None);
@@ -487,7 +491,7 @@ fn an_external_command_runs_only_from_its_receipt() {
     let mut b = Bench::new(vec![tool], vec![]);
     let k = key(&b.report.findings[0].path);
     b.c.tick_many(vec![k]);
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     sync(&mut b.c, Some(&a));
     // no review opened: no receipt
     match b.press(&Fake::default()) {
@@ -523,7 +527,7 @@ fn a_review_of_one_row_shows_only_that_row() {
     let mut b = Bench::new(vec![cache(), mine()], vec![]);
     let keys: Vec<String> = b.report.findings.iter().map(|f| key(&f.path)).collect();
     b.c.tick_many(keys);
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     sync(&mut b.c, Some(&a));
     let k = key(&b.report.findings[0].path);
     // a key that isn't in the report opens nothing (a report made since can't swap the row)
@@ -537,7 +541,7 @@ fn a_review_of_one_row_shows_only_that_row() {
 
 /// A press on the flow's pieces, with the bench's state.
 fn act_on(b: &mut Bench, flow: &mut FlowState, hit: crate::flow_draw::FlowHit, world: &dyn World) -> Acted {
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: b.report.privacy_on, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: b.report.privacy_on, bin_on: true };
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: true, procs: &mut b.procs, busy: b.busy, memory_changed: &mut changed };
     act(&mut b.c, flow, hit, Some(&a), h, world)
@@ -650,7 +654,7 @@ fn a_change_of_the_recycle_bin_setting_with_the_review_open_takes_the_consent_aw
     b.c.toggle_own_ok();
     b.memory_error = Some("x".into());
     // consented to the Recycle Bin; Settings now says delete for good
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: false };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: false };
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: Some("x"), recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
     assert_eq!(start(&mut b.c, Some(&a), h, &b.shown, &Fake::default()), Err(Refusal::Context), "the consent was for another way of deleting");
@@ -671,7 +675,7 @@ fn the_administrator_switch_is_loaded_before_the_review_records_what_it_holds() 
     let mut b = Bench::new(vec![cache()], vec![]);
     let keys: Vec<String> = b.report.findings.iter().map(|f| key(&f.path)).collect();
     b.c.tick_many(keys.clone());
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     sync(&mut b.c, Some(&a));
     let fake = Fake::default();
     assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &fake, true), Opened::Review);
@@ -747,7 +751,7 @@ fn a_privacy_item_the_review_held_back_is_not_run_when_it_can_be_read_at_the_pre
     }
     assert!(b.c.running().is_none());
     // a fresh review reads it, and shows it as one that runs
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
     let shown = privacy_shown(&b.c, &a, &b.memory, &Fake::default());
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &shown);
     assert!(r.privacy.len() == 1 && !r.privacy_rows[0].held);
@@ -955,7 +959,7 @@ fn a_database_edit_runs_only_as_the_drawn_sheet_showed_it() {
     let held = held_at_press(&mut b, &world);
     assert!(!held.iter().any(|h| h == unshown) && held.iter().any(|h| h.starts_with("history: not cleaned")), "drawn: past the receipt, to the checks run again: {held:?}");
     // the review opened again: the drawn sheet's receipt went with the old review
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
     assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &world, true), Opened::Review);
     b.c.toggle_privacy_ok();
     let held = held_at_press(&mut b, &world);
@@ -1051,7 +1055,7 @@ fn the_consent_is_checked_with_the_setting_the_press_reads() {
     b.review_all();
     b.c.toggle_own_ok();
     // the page's review is for the Recycle Bin (Active), the press reads "for good"
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
     assert_eq!(prepare(&mut b.c, Some(&a), h, &b.shown, &Fake::default()).err(), Some(Refusal::Context));
@@ -1162,7 +1166,7 @@ fn a_count_asked_for_while_one_goes_is_made_after_it() {
     b.review_all();
     assert!(b.c.is_measuring());
     // asked again while it goes: owed
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     measure(&mut b.c, &a, &b.memory, &Fake::default());
     let mut keeps = WorkerKeeps::default();
     let mut owed = false;
@@ -1175,7 +1179,7 @@ fn a_count_asked_for_while_one_goes_is_made_after_it() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(owed, "the poll says a count is owed once the first ended");
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     assert!(recount(&mut b.c, &a, &b.memory, &Fake::default()), "made for the report the ticks are bound to");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1200,7 +1204,7 @@ fn a_count_sent_to_the_bin_is_exact_only_with_the_room_read_for_the_plan() {
     // the bin has less room than it needs now, read for the plan again: "up to" (the run holds
     // what doesn't fit)
     TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 1000);
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     measure(&mut b.c, &a, &b.memory, &Fake::default());
     counted_all(&mut b, &mut keeps, &Fake::default());
     assert_eq!(b.c.review_size(&f, true), (4096, true), "4096 bytes don't fit 1000");
@@ -1223,7 +1227,7 @@ fn a_count_reads_the_keep_list_before_it_skips_what_is_counted() {
     assert_eq!(b.c.review_size(&f, true), (4096, false));
     // a Keep saved since (nowhere inside: what goes is the same), then the review counts again
     let later = Fake { kept: vec![items[0].join("kept since")], stamp: Some((SystemTime::UNIX_EPOCH, 7)), ..Fake::default() };
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     measure(&mut b.c, &a, &b.memory, &later);
     assert!(b.c.is_measuring(), "counted again with the list as it is now");
     counted_all(&mut b, &mut keeps, &later);
@@ -1244,7 +1248,7 @@ fn a_change_of_terms_drops_the_drawn_sheets_receipt() {
     draw_sheet(&b);
     assert_eq!(b.c.edit_ceiling(&edit_finding()), Ok(26));
     // Settings' privacy switch changed: the press is refused as changed, the consents asked again
-    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let a = Active { tree: &b.tree, volumes: &[], report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: true, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
     assert_eq!(prepare(&mut b.c, Some(&a), h, &b.shown, &world).err(), Some(Refusal::Context));
@@ -1703,7 +1707,8 @@ fn child_bench() -> (Bench, SystemTime) {
 #[ignore = "run by stop_ends_the_run_after_the_item_in_hand_on_a_fixture, in a process of its own"]
 fn child_stops_its_clean_up() {
     let (mut b, began) = child_bench();
-    let a = Active { tree: &b.tree, report: &b.report, began, privacy_on: false, bin_on: false };
+    let volumes = sprawl_shell::drives::volume_stamp(&b.tree.root_path).unwrap();
+    let a = Active { tree: &b.tree, volumes: std::slice::from_ref(&volumes), report: &b.report, began, privacy_on: false, bin_on: false };
     sync(&mut b.c, Some(&a));
     assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }, true), Opened::Review);
     let mut changed = false;
@@ -1744,7 +1749,8 @@ fn child_stops_its_clean_up() {
 #[ignore = "run by a_real_clean_up_runs_on_a_fixture_profile_and_only_there, in a process of its own"]
 fn child_cleans_its_fixture() {
     let (mut b, began) = child_bench();
-    let a = Active { tree: &b.tree, report: &b.report, began, privacy_on: false, bin_on: false };
+    let volumes = sprawl_shell::drives::volume_stamp(&b.tree.root_path).unwrap();
+    let a = Active { tree: &b.tree, volumes: std::slice::from_ref(&volumes), report: &b.report, began, privacy_on: false, bin_on: false };
     sync(&mut b.c, Some(&a));
     assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }, true), Opened::Review);
     // the counts of the "up to" item come in

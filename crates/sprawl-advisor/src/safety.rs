@@ -14,7 +14,7 @@ use sprawl_core::Tree;
 
 use crate::finding::{Finding, Remedy, Risk};
 use crate::rules::Pattern;
-use crate::{find_path, segments};
+use crate::{history::find_path, segments};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rejection {
@@ -1427,6 +1427,33 @@ fn other_account_floor(out: &mut Finding, other_account: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safety_checks_the_exact_case_sensitive_node() {
+        use crate::finding::Source;
+        use sprawl_core::{attr, Node, ScanMethod};
+        let base = std::path::PathBuf::from(r"Z:\scan");
+        let tree = Tree {
+            root_path: base.clone(),
+            nodes: vec![
+                Node { is_dir: true, children: vec![1, 2], ..Default::default() },
+                Node { name: "Cache".into(), parent: Some(0), size: 64, ..Default::default() },
+                Node { name: "cache".into(), attributes: attr::REPARSE_POINT, parent: Some(0), size: 64, ..Default::default() },
+            ],
+            method: ScanMethod::Walk, errors: 0, volumes: Vec::new(),
+        };
+        let mut never = Never::from_locations(None, Ok(Vec::new()));
+        never.inventory_only = true;
+        let mut f = Finding {
+            path: base.join("Cache"), bytes: 64, remedy: Remedy::Delete, risk: Risk::Green,
+            source: Source::Rule("test.cache".into()), builtin: true, trusted: true, on_path: true,
+            owner: None, command: None, title: String::new(), evidence: Vec::new(), confidence: 1.0,
+            allow_protected: false, action: None, admin: false, carved: Vec::new(), gain: None, forced_from: None,
+        };
+        assert!(check_in(&f, &tree, &never, &[], None, None).is_ok());
+        f.path = base.join("cache");
+        assert!(matches!(check_in(&f, &tree, &never, &[], None, None), Err(Rejection::ThroughLink(_))));
+    }
 
     #[test]
     fn another_account_is_never_green() {

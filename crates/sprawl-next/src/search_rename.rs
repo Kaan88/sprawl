@@ -79,12 +79,11 @@ fn new_name(old: &str, is_dir: bool, typed: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// The volume serial and file index are the same Windows values recorded by a scan.
-type Identity = (u64, u64);
+type Identity = (u64, u128);
 
 fn identity(file: &File) -> io::Result<Identity> {
-    let volume = local::volume_id(file).filter(|&v| v != 0).ok_or_else(|| io::Error::other("No volume identity"))?;
-    let (_, id) = local::identity(file)?;
+    let (volume, id) = local::full_identity(file)?;
+    if volume == 0 { return Err(io::Error::other("No volume identity")); }
     if id == 0 { return Err(io::Error::other("No file identity")); }
     Ok((volume, id))
 }
@@ -385,7 +384,7 @@ impl Next {
             let node = sprawl_advisor::find_path(whole, path).filter(|&n| whole.path_of(n) == path).ok_or(CHANGED)?;
             let file_id = whole.nodes[node].id;
             let volume = whole.volume_of(path).filter(|_| file_id != 0).ok_or(NOT_RECORDED)?;
-            return Ok(Review { scan_node: Some(node), folder_read, identity: (volume, file_id) });
+            return Ok(Review { scan_node: Some(node), folder_read, identity: (volume, file_id.into()) });
         }
         if is_dir {
             folder_read = Some(place.read_at.ok_or(FOLDER_CHANGED)?);
@@ -396,7 +395,8 @@ impl Next {
                 return Err(why);
             }
         }
-        let identity = place.ix.recorded_identity(id).ok_or(NOT_RECORDED)?;
+        let (volume, file_id) = place.ix.recorded_identity(id).ok_or(NOT_RECORDED)?;
+        let identity = (volume, file_id.into());
         Ok(Review { scan_node, folder_read, identity })
     }
 
@@ -829,7 +829,7 @@ mod tests {
         next.saves = true;
         place.volume = drives::scan_stamp(&place.root);
         assert!(place.volume.as_ref().is_some_and(drives::VolumeStamp::confirmed));
-        next.scan_volume = tree.as_ref().and(place.volume.clone());
+        next.page.scan_volumes.single = tree.as_ref().and(place.volume.clone());
         next.page.tree = tree;
         next.page.places.push(Arc::new(place));
         next.page.tab = page::SEARCH_TAB;
@@ -1144,6 +1144,8 @@ mod tests {
         let id = source.observe().unwrap();
         let wrong = (id.0, id.1 ^ 1);
         assert_eq!(source.rename(wrong, "new.txt", |_, _| panic!("a different source must not reach the move")).unwrap_err(), Bad::Stop(REPLACED.into()));
+        let wrong_high_half = (id.0, id.1 ^ (1 << 64));
+        assert_eq!(source.rename(wrong_high_half, "new.txt", |_, _| panic!("a matching low half must not reach the move")).unwrap_err(), Bad::Stop(REPLACED.into()));
         assert_eq!(source.rename(id, "new.txt", |_, _| Err(CHANGED.into())).unwrap_err(), Bad::Stop(CHANGED.into()));
         let raced = source.rename(id, "new.txt", |to, _| {
             fs::write(to, b"competing file").unwrap();

@@ -35,12 +35,21 @@ pub(crate) fn for_external_cleanup() -> Result<Vec<PathBuf>, String> {
     Ok(if paths.is_empty() { paths } else { with_aliases_mapped(paths, &mapped_drives()) })
 }
 
-/// Read the exclusions used by Overwrite, with a refusal if they cannot be verified.
+/// Read the exclusions used by file mutations, with a refusal if they cannot be verified.
 pub fn for_overwrite() -> Result<Vec<PathBuf>, String> {
     if !crate::live::may("scanning exclusions") {
         return Err("the folders skipped in Settings couldn't be read".into());
     }
     for_external_cleanup()
+}
+
+/// A clean-up must leave an excluded target, or a directory containing one, alone.
+pub fn check_cleanup<'a>(paths: impl IntoIterator<Item = &'a Path>, read: impl FnOnce() -> Result<Vec<PathBuf>, String>) -> Result<(), String> {
+    let excluded = read().map_err(|why| format!("Folders to skip couldn't be read ({why})."))?;
+    if let Some(path) = paths.into_iter().find(|p| intersects(p, &excluded)) {
+        return Err(format!("{} is excluded in Settings > Scanning or contains an excluded folder.", path.display()));
+    }
+    Ok(())
 }
 
 pub(crate) fn checked_setting(key: &str) -> Result<String, String> {
