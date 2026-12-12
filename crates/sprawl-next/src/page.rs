@@ -248,24 +248,25 @@ pub enum MapRoom {
 /// (1.5 to 1.25), with the map's bar between them.
 #[cfg(test)]
 pub fn lay(w: f32, h: f32, show_header: bool, room: MapRoom) -> Lay {
-    lay_strip(w, h, show_header, room, STRIP_LEAST, false)
+    lay_strip(w, h, show_header, room, STRIP_LEAST, false, false)
 }
 
-fn lay_strip(w: f32, h: f32, show_header: bool, room: MapRoom, strip_h: f32, search: bool) -> Lay {
+fn lay_strip(w: f32, h: f32, show_header: bool, room: MapRoom, strip_h: f32, compact_map: bool, hides_footer: bool) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
     let cards = Rect::new(0.0, menu.bottom(), w, if show_header { header::ROW_H } else { 0.0 });
     let tabs = Rect::new(0.0, cards.bottom(), w, segments::UNDERLINE_H);
     let filter = Rect::new((w - 20.0 - FILTER_W).max(0.0), tabs.cy() - field::HEIGHT / 2.0, FILTER_W, field::HEIGHT);
-    let foot = Rect::new(0.0, h - 30.0, w, 30.0);
+    let foot = if hides_footer { Rect::new(0.0, h, w, 0.0) } else { Rect::new(0.0, h - 30.0, w, 30.0) };
     let top = tabs.bottom() + 2.0;
-    let all = (foot.y - 4.0 - top).max(0.0);
+    let bottom = if hides_footer { h - 10.0 } else { foot.y - 4.0 };
+    let all = (bottom - top).max(0.0);
     let (pane_h, map_h) = match room {
         MapRoom::None => (all, 0.0),
         MapRoom::Bar => ((all - crate::map::BAR_H).max(0.0), 0.0),
         MapRoom::Map => {
             let rest = (all + 2.0 - crate::map::BAR_H).max(0.0);
-            let share = sprawl_shell::commands_logic::map_share(search, h as f64) as f32;
+            let share = sprawl_shell::commands_logic::map_share(compact_map, h as f64) as f32;
             let pane_h = (rest * 1.5 / (1.5 + share)).round();
             (pane_h, rest - pane_h)
         }
@@ -768,13 +769,9 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        let mut l = lay_strip(w, h, self.show_header, self.map_room(), self.strip_h, self.on_search());
-        // Cleaners has a bar of its own and takes the room otherwise reserved for the footer.
-        if self.slots.get(self.tab).is_some_and(|s| s.hides_footer()) {
-            l.pane.h = (h - 10.0 - l.pane.y).max(0.0);
-            l.foot = Rect::new(0.0, h, w, 0.0);
-        }
-        l
+        let compact_map = self.on_search() || self.tab == CLEANERS_TAB;
+        let hides_footer = self.slots.get(self.tab).is_some_and(|s| s.hides_footer());
+        lay_strip(w, h, self.show_header, self.map_room(), self.strip_h, compact_map, hides_footer)
     }
 
     /// The filter box has the keyboard; a focused Welcome card lets go of it, whichever way the
@@ -790,7 +787,7 @@ impl Page {
 
     /// The Map button requests the Search map. Options > Show > Map still controls its tiles.
     pub fn map_room(&self) -> MapRoom {
-        let views = matches!(self.tab, TREE_TAB | FILES_TAB | ABOUT_TAB);
+        let views = matches!(self.tab, TREE_TAB | FILES_TAB | ABOUT_TAB) || self.cleaners_map_lens().is_some();
         let search = self.on_search();
         if !sprawl_shell::commands_logic::map_room(!views && !search, search, self.search_map, ||
             views && self.tree.is_none() && self.header.job.is_none())
@@ -802,6 +799,13 @@ impl Page {
         } else {
             MapRoom::Bar
         }
+    }
+
+    pub(crate) fn cleaners_map_lens(&self) -> Option<Arc<Vec<u8>>> {
+        if self.tab != CLEANERS_TAB || self.header.job.is_some() || self.filter_on() {
+            return None;
+        }
+        self.slots.get(CLEANERS_TAB)?.body_ref()?.part_map_lens(self.shown_tree()?)
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,

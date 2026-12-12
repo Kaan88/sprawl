@@ -548,6 +548,8 @@ pub struct CleanersPage {
     /// The folder's biggest files of the part whose files are shown, worked out when they were
     /// asked for: its key, the report's generation, how many files, and the biggest twelve.
     pub files_list: Option<FilesList>,
+    /// The map codes for the open file list, built once against its report's tree.
+    files_lens: std::cell::OnceCell<Option<Arc<Vec<u8>>>>,
     /// What a goal ticked that takes time to get back, named (a warning the bar keeps).
     pub goal_amber: Option<String>,
     /// A scan is reading (from the window): no clean-up starts meanwhile, as in 1.0.16.
@@ -672,6 +674,7 @@ impl CleanersPage {
             press_sheet: None,
             procs_rx: None,
             files_list: None,
+            files_lens: std::cell::OnceCell::new(),
             goal_amber: None,
             restore_pending: true,
             visible: false,
@@ -986,6 +989,7 @@ impl CleanersPage {
         self.viewport_changed();
         self.files_list = None;
         self.files = None;
+        self.files_lens.take();
     }
 
     /// A read's result on show: its rows, and the ticks for it (1.0.16's `cleanup_defaults`:
@@ -2499,6 +2503,7 @@ impl CleanersPage {
             }
             Hit::Files => {
                 let Some(k) = self.sel_row().map(|(_, p)| p.key.clone()) else { return false };
+                self.files_lens.take();
                 if self.files.as_deref() == Some(k.as_str()) {
                     self.files = None;
                 } else {
@@ -2562,6 +2567,23 @@ impl CleanersPage {
         let nodes = p.findings.iter().filter_map(|&i| o.report.nodes.get(i).copied().flatten());
         let (count, top) = biggest_files(&o.tree, nodes, 12);
         Some((k.to_string(), o.report.tree, count, top))
+    }
+
+    /// Only the scan that supplied the report has the right node numbers for the part.
+    pub(crate) fn part_map_lens(&self, tree: &Arc<Tree>) -> Option<Arc<Vec<u8>>> {
+        let own = self.own.as_ref()?;
+        let Some(Sel::Part(selected)) = &self.sel else { return None };
+        if !Arc::ptr_eq(tree, &own.tree) || self.files.as_ref() != Some(selected)
+            || self.ask || self.cleanup.running().is_some() || self.cleanup.done().is_some()
+        {
+            return None;
+        }
+        self.files_lens.get_or_init(|| {
+            let (_, part) = self.sel_row()?;
+            let nodes: Vec<_> = part.findings.iter().filter_map(|&i| own.report.nodes.get(i).copied().flatten())
+                .filter(|&id| id < tree.nodes.len()).collect();
+            (!nodes.is_empty()).then(|| Arc::new(sprawl_shell::advisor_follow::part_lens(tree, nodes)))
+        }).clone()
     }
 
     /// An application's tick pressed (1.0.16's AdvClA): partly ticked, the first press unticks

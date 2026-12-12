@@ -77,6 +77,14 @@ impl Welcome {
         self.show_admin = can_restart && !elevated;
     }
 
+    pub(crate) fn refresh_inventory(&mut self, mut welcome: Self) {
+        welcome.show_admin = self.show_admin;
+        if self.focused == Some(Action::RestartAdmin) {
+            welcome.focused = self.focused;
+        }
+        *self = welcome;
+    }
+
     pub fn load(inventory: DriveInventory) -> Self {
         Self::load_with(inventory, &facts::recent(), sprawl_shell::drives::disk_space, |p| sprawl_core::local::directory(p).is_ok())
     }

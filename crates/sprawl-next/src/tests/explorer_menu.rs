@@ -45,6 +45,25 @@ fn the_start_moves_the_old_name_over_then_ticks_what_is_there() {
 }
 
 #[test]
+fn startup_retries_the_migration_after_install_cleanup_releases_the_menu() {
+    menu_fake::reset(true, true);
+    menu_fake::busy(true);
+    let mut n = next();
+    n.explorer_menu = menu_fake::IO;
+    n.apply_startup_settings(&Settings::default(), Instant::now());
+    assert_eq!(menu_fake::calls(), ["migrate", "installed"]);
+    assert!(n.explorer_menu_pending && !n.page.explorer_menu);
+
+    menu_fake::busy(false);
+    n.read_explorer_menu();
+    assert_eq!(menu_fake::calls(), ["migrate", "installed"]);
+    assert!(!n.explorer_menu_pending && options_tick(&mut n));
+
+    n.read_explorer_menu();
+    assert_eq!(menu_fake::calls(), ["installed"]);
+}
+
+#[test]
 fn the_options_row_adds_and_removes_it_and_says_so_in_1_0_16_s_words() {
     menu_fake::reset(false, true);
     let mut n = next();

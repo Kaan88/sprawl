@@ -634,6 +634,7 @@ struct Next {
     /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
     /// other `Next` (tests, pictures) has the one that touches nothing.
     explorer_menu: settings_data::MenuIo,
+    explorer_menu_migration_pending: bool,
     explorer_menu_pending: bool,
     explorer_menu_retry_armed: bool,
     alert_task: alert_task::Task,
@@ -1373,6 +1374,7 @@ impl Next {
             admin_io: settings_data::AdminIo::NONE,
             advisor_restart: None,
             explorer_menu: settings_data::MenuIo::NONE,
+            explorer_menu_migration_pending: false,
             explorer_menu_pending: false,
             explorer_menu_retry_armed: false,
             alert_task: alert_task::Task::default(),
@@ -2717,8 +2719,10 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<Source> {
         self.page.apply_settings(settings);
-        // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
-        (self.explorer_menu.migrate)();
+        let live = self.profile && self.saves && !self.time && self.bench.is_none();
+        self.page.welcome.set_admin_prompt(live, live && (self.elevate.is_elevated)());
+        // Move the old name's entry and refresh preview paths before reading the tick.
+        self.explorer_menu_migration_pending = true;
         self.read_explorer_menu();
         // "Always run as administrator" is on but this copy may not elevate: why, and the offer to
         // install for all users, at start (1.0.16's `ADMIN_REFUSED`)
@@ -3759,7 +3763,13 @@ impl Next {
     }
 
     pub(crate) fn read_explorer_menu(&mut self) -> settings_data::MenuRead {
-        let installed = (self.explorer_menu.installed)();
+        let installed = if self.explorer_menu_migration_pending {
+            let result = (self.explorer_menu.migrate)();
+            self.explorer_menu_migration_pending = result == settings_data::MenuRead::Busy;
+            result
+        } else {
+            (self.explorer_menu.installed)()
+        };
         self.explorer_menu_pending = installed == settings_data::MenuRead::Busy;
         if let Some(on) = installed.value() {
             self.page.set_explorer_menu(on);
@@ -5832,11 +5842,9 @@ impl App for Next {
                 Msg::SetupChoices(id, choices) => self.take_setup_choices(id, choices),
                 Msg::AlertStatus(id, status) => self.take_settings_alert_status(id, status),
                 Msg::SettingsCommunityChoice(id, choice) => self.take_settings_community_choice(id, choice),
-                Msg::Welcome(observed, mut welcome) if self.inventory_at == Some(observed) => {
+                Msg::Welcome(observed, welcome) if self.inventory_at == Some(observed) => {
                     if matches!(self.page.armed.held(), Some(Hover::Welcome(_))) { self.page.armed.cancel(); }
-                    let can_restart = self.profile && self.saves && !self.time && self.bench.is_none();
-                    welcome.set_admin_prompt(can_restart, can_restart && (self.elevate.is_elevated)());
-                    self.page.welcome = welcome;
+                    self.page.welcome.refresh_inventory(welcome);
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
@@ -7157,7 +7165,7 @@ fn main() {
                 sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false);
             } else {
                 sprawl_shell::explorer_menu::with_install_cleanup(|| {
-                    sprawl_shell::explorer_menu::migrate();
+                    sprawl_shell::explorer_menu::migrate_port();
                     sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false);
                 });
             }

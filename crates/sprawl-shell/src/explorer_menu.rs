@@ -12,7 +12,9 @@
 //!   value is `"<exe>" "%V"` (`<exe>` is this program's own path);
 //! - removed: those two `Sprawl` keys, each with everything under it;
 //! - moved over at start: when `Directory\shell\DiskTree` is there, it and `Drive\shell\DiskTree`
-//!   are removed (with everything under them) and the two `Sprawl` keys are added.
+//!   are removed (with everything under them) and the two `Sprawl` keys are added;
+//! - refreshed at port startup: existing Sprawl command and icon values written by a preview
+//!   are updated to this program's path.
 //!
 //! In a picture run (`settings::read_only`) nothing is read or written. Every step goes through a
 //! [`Hive`] so tests run against a fake one and never touch the registry.
@@ -21,8 +23,8 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
 /// The two keys the entry is made of, under the user's own classes (1.0.16's `MENU_KEYS`).
@@ -49,6 +51,8 @@ pub fn command_line(exe: &str) -> String {
 pub trait Hive {
     /// The key at `path` opens for reading (it is there).
     fn exists(&mut self, path: &str) -> bool;
+    /// An existing string value (`None` for the default value's name).
+    fn read(&mut self, path: &str, name: Option<&str>) -> Option<String>;
     /// Creates the key at `path` (or opens it, when it is there) for writing and sets each value,
     /// a string (`None` is the default value), in order. `None` when the key could not be
     /// created or opened; otherwise whether every value was set. Every value is tried.
@@ -89,6 +93,28 @@ pub fn migrate_in(hive: &mut impl Hive, exe: Option<&str>) {
         hive.delete_tree(k);
     }
     set_in(hive, true, exe);
+}
+
+fn preview_exe(path: &str) -> bool {
+    std::path::Path::new(path).file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("sprawl-next.exe"))
+}
+
+/// Update each preview value independently, so a later launch can finish a partial refresh.
+fn refresh_preview_in(hive: &mut impl Hive, exe: &str) {
+    if preview_exe(exe) {
+        return;
+    }
+    let stale = |value: &str, suffix| value.strip_prefix('"').and_then(|v| v.strip_suffix(suffix)).is_some_and(preview_exe);
+    for key in MENU_KEYS {
+        let command = format!(r"{key}\command");
+        if hive.read(&command, None).is_some_and(|v| stale(&v, "\" \"%V\"")) {
+            hive.write(&command, &[(None, &command_line(exe))]);
+        }
+        if hive.read(key, Some("Icon")).is_some_and(|v| stale(&v, "\",0")) {
+            hive.write(key, &[(Some("Icon"), &icon_value(exe))]);
+        }
+    }
 }
 
 /// Whether the entry is there: its folder key opens (as 1.0.16 asks).
@@ -183,6 +209,18 @@ pub fn migrate() {
     }
 }
 
+/// The port's startup migration and menu read share a turn with changes and install cleanup.
+pub fn migrate_port() -> MenuRead {
+    menu_read(|hive| {
+        let exe = this_exe();
+        migrate_in(hive, exe.as_deref());
+        if let Some(exe) = exe {
+            refresh_preview_in(hive, &exe);
+        }
+        installed_in(hive)
+    })
+}
+
 #[test]
 fn a_menu_change_cannot_interleave_with_the_old_install_restore() {
     let name = format!("Local\\Sprawl.ExplorerMenu.TEST.{}", std::process::id());
@@ -225,12 +263,16 @@ pub fn installed() -> bool {
 
 /// A busy cleanup can temporarily remove the verb. A UI can retain its last stable state.
 pub fn try_installed() -> MenuRead {
+    menu_read(installed_in)
+}
+
+fn menu_read(read: impl FnOnce(&mut CurrentUser) -> bool) -> MenuRead {
     if crate::settings::read_only() {
         return MenuRead::Ready(false);
     }
     let Some(name) = MenuTurn::account_name() else { return MenuRead::Unavailable };
     match MenuTurn::take(&name, 0) {
-        Ok(_turn) => MenuRead::Ready(installed_in(&mut CurrentUser)),
+        Ok(_turn) => MenuRead::Ready(read(&mut CurrentUser)),
         Err(LockError::Busy) => MenuRead::Busy,
         Err(LockError::Unavailable) => MenuRead::Unavailable,
     }
@@ -259,6 +301,25 @@ impl Hive for CurrentUser {
             let _ = RegCloseKey(key);
         }
         true
+    }
+
+    fn read(&mut self, path: &str, name: Option<&str>) -> Option<String> {
+        let path = HSTRING::from(path);
+        let name = name.map(HSTRING::from);
+        let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+        let mut bytes = 0;
+        let get = |data, bytes| unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, &path, name, RRF_RT_REG_SZ, None, data, Some(bytes))
+        };
+        if get(None, &mut bytes) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut value = vec![0u16; (bytes as usize).div_ceil(2)];
+        if get(Some(value.as_mut_ptr().cast()), &mut bytes) != ERROR_SUCCESS {
+            return None;
+        }
+        let value = value.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+        String::from_utf16(value).ok()
     }
 
     fn write(&mut self, path: &str, values: &[(Option<&str>, &str)]) -> Option<bool> {
@@ -393,6 +454,10 @@ pub mod fake {
         fn exists(&mut self, path: &str) -> bool {
             self.steps.push(Step::Open(path.to_string()));
             self.has(path)
+        }
+
+        fn read(&mut self, path: &str, name: Option<&str>) -> Option<String> {
+            self.value(path, name).map(str::to_string)
         }
 
         fn write(&mut self, path: &str, values: &[(Option<&str>, &str)]) -> Option<bool> {
@@ -553,6 +618,47 @@ mod tests {
         h.steps.clear();
         migrate_in(&mut h, Some(EXE));
         assert_eq!(h.steps, [Step::Open(OLD_KEYS[0].into())]);
+    }
+
+    #[test]
+    fn preview_commands_and_icons_are_refreshed_only_in_sprawls_keys() {
+        let preview = r"C:\Preview Builds\SPRAWL-NEXT.EXE";
+        let mut h = others();
+        let neighbour = r"Software\Classes\Directory\shell\SprawlPlus\command";
+        h.write(neighbour, &[(None, &command_line(preview))]);
+        let before = h.all();
+        set_in(&mut h, true, Some(preview));
+        h.write(DIR, &[(Some("Extended"), "")]);
+        h.steps.clear();
+        refresh_preview_in(&mut h, EXE);
+        for key in MENU_KEYS {
+            assert_eq!(h.value(key, Some("Icon")), Some(icon_value(EXE).as_str()));
+            assert_eq!(h.value(&format!(r"{key}\command"), None), Some(command_line(EXE).as_str()));
+            assert_eq!(h.value(key, None), Some(TEXT));
+        }
+        assert_eq!(h.value(DIR, Some("Extended")), Some(""));
+        assert_eq!(h.steps.len(), 4);
+        assert!(before.iter().all(|entry| h.all().contains(entry)));
+
+        h.steps.clear();
+        refresh_preview_in(&mut h, EXE);
+        assert!(h.steps.is_empty());
+    }
+
+    #[test]
+    fn preview_refresh_preserves_missing_and_custom_values_and_retries_a_partial_write() {
+        let preview = r"C:\preview\sprawl-next.exe";
+        let cmd = format!(r"{DRIVE}\command");
+        let custom = r#""C:\custom\sprawl-next.exe" --custom "%V""#;
+        let mut h = FakeHive::with(&[(DRIVE, &[(Some("Icon"), &icon_value(preview))]), (&cmd, &[(None, custom)])]);
+        h.refuse_set.push(DRIVE.into());
+        refresh_preview_in(&mut h, EXE);
+        assert_eq!(h.value(DRIVE, Some("Icon")), Some(icon_value(preview).as_str()));
+        h.refuse_set.clear();
+        refresh_preview_in(&mut h, EXE);
+        assert_eq!(h.value(DRIVE, Some("Icon")), Some(icon_value(EXE).as_str()));
+        assert_eq!(h.value(&cmd, None), Some(custom));
+        assert!(!h.has(DIR));
     }
 
     #[test]
