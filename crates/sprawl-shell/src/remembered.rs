@@ -302,11 +302,14 @@ mod tests {
         }
     }
 
+    /// A folder of the test's own, by its long path, as a scan names it: temp_dir() can be an
+    /// 8.3 short name (a CI runner's is `C:\Users\RUNNER~1\AppData\Local\Temp`), which a Keep
+    /// (resolved the long way) never matches.
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sprawl-remembered-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("cache").join("inner")).unwrap();
-        d
+        sprawl_core::canonical_root(&d)
     }
 
     /// Keep it keeps the checked long name and all inside it; the kind is skipped once more.
