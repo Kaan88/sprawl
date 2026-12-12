@@ -79,7 +79,13 @@ pub fn pick_csv(owner: isize) -> Option<PathBuf> {
 }
 
 pub fn pick_uninstaller(owner: isize) -> Option<PathBuf> {
-    open_dialog(owner, "Choose an uninstaller executable (.exe)", false, false, false).into_iter().next()
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if com.is_err() {
+        return None;
+    }
+    let picked = open_dialog(owner, "Choose an uninstaller executable (.exe)", false, false, false);
+    unsafe { CoUninitialize() };
+    picked.into_iter().next()
 }
 
 

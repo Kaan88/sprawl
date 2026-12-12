@@ -20,13 +20,6 @@ pub const COMMUNITY: &str = returns_in!("Community downloads", "return");
 pub const THEME: &str = returns_in!("This theme option", "returns");
 pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 
-/// Choosing the program that uninstalls an application (its Browse button in Settings).
-pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
-
-/// The administrator permissions whose features return in 2.1 (handing an application to the
-/// uninstaller, Claude Code and Codex), under their switches.
-pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
-
 /// Settings > Scanning's Add folder (the system's folder dialog): the program folders already
 /// listed are kept, and each can be removed.
 pub const PROGRAM_FOLDERS: &str = returns_in!("Adding program folders", "returns");
@@ -41,7 +34,6 @@ mod tests {
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
-        assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
         assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");
         assert_eq!(THEME_REST, "The other theme options return in Sprawl 2.1.");
     }
