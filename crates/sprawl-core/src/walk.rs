@@ -157,12 +157,11 @@ fn walk_root(scan: crate::local::ScanRoot, progress: &Progress, threads: usize, 
         attributes: meta.file_attributes(),
         ..Default::default()
     };
-    // which file or folder the root is: the one pinned for the whole walk (a file root too,
-    // before it returns: Astra 1.0.2 round 4, S1 #3)
-    root.id = scan.pinned.as_ref().and_then(|p| p.handle().ok()).and_then(|h| dir::id(h).ok()).unwrap_or(0);
-    // and the volume it is on, read now: the ids in the tree are on it
-    let serial = scan.pinned.as_ref().and_then(|p| p.handle().ok()).and_then(crate::local::volume_id)
-        .or_else(|| crate::volume_serial(path));
+    // Use the pinned root's identity in the same form as the listing's IDs. FAT can
+    // return a legacy file index even when it doesn't support FileIdInfo.
+    let identity = scan.pinned.as_ref().and_then(|p| p.identity().ok());
+    root.id = identity.and_then(|(_, id)| u64::try_from(id).ok()).unwrap_or(0);
+    let serial = identity.map(|(volume, _)| volume).or_else(|| crate::volume_serial(path));
     let volumes: Vec<(std::path::PathBuf, u64)> = serial.map(|v| (path.to_path_buf(), v)).into_iter().collect();
     if !meta.is_dir() {
         let mut errors = 0;
@@ -543,7 +542,7 @@ fn expected_path(root: &[u16], below: &[u16]) -> Vec<u16> {
 /// Folders opened as themselves and listed through their handle.
 pub(crate) mod dir {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FileBasicInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, FILE_BASIC_INFO};
 
     pub(super) fn open(long: &[u16]) -> std::io::Result<OwnedHandle> {
         const LIST_DIRECTORY: u32 = 0x1;
@@ -560,12 +559,13 @@ pub(crate) mod dir {
         Ok(unsafe { OwnedHandle::from_raw_handle(h) })
     }
 
-    /// A folder, not a link or other reparse point.
+    /// Check the attributes on the opened folder itself. FAT32 rejects FileAttributeTagInfo,
+    /// and FileBasicInfo supplies the flags needed to refuse reparse points.
     pub(super) fn is_plain_dir(h: &OwnedHandle) -> bool {
-        let mut tag = [0u32; 2]; // FILE_ATTRIBUTE_TAG_INFO: attributes, reparse tag
-        // SAFETY: the buffer is the size given; class 9 is FileAttributeTagInfo.
-        let ok = unsafe { GetFileInformationByHandleEx(h.as_raw_handle(), 9, tag.as_mut_ptr().cast(), 8) } != 0;
-        ok && tag[0] & crate::attr::DIRECTORY != 0 && tag[0] & crate::attr::REPARSE_POINT == 0
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: the pointer and size match the FileBasicInfo output structure.
+        let ok = unsafe { GetFileInformationByHandleEx(h.as_raw_handle(), FileBasicInfo, (&mut info as *mut FILE_BASIC_INFO).cast(), std::mem::size_of::<FILE_BASIC_INFO>() as u32) } != 0;
+        ok && info.FileAttributes & (crate::attr::DIRECTORY | crate::attr::REPARSE_POINT) == crate::attr::DIRECTORY
     }
 
     /// Where the opened folder really is, with its volume (`\\?\Volume{...}`) and the names'
@@ -585,16 +585,6 @@ pub(crate) mod dir {
             if n > 65_536 { return Err(std::io::Error::other("The final path is too long")); }
             out.resize(n + 1, 0);
         }
-    }
-
-    /// Which file an open handle is on its volume (`nFileIndexHigh:Low`).
-    pub(crate) fn id(h: &impl AsRawHandle) -> std::io::Result<u64> {
-        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-        // SAFETY: plain old data; all-zero is valid.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid out-pointer.
-        if unsafe { GetFileInformationByHandle(h.as_raw_handle(), &mut info) } == 0 { return Err(std::io::Error::last_os_error()); }
-        Ok((info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64)
     }
 
     /// [`list_alloc`] for callers that don't want the allocation size.
@@ -761,6 +751,25 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set SPRAWL_FAT_TEST_ROOT to a populated FAT32 or exFAT test path"]
+    fn fat_inventory_matches_std_scan_without_file_ids() {
+        let path = crate::canonical_root(Path::new(&std::env::var_os("SPRAWL_FAT_TEST_ROOT").unwrap()));
+        let reference = crate::scan_std(&path, |_| {}).unwrap();
+        assert!(reference.nodes[ROOT].files > 0 && reference.nodes[ROOT].folders > 0);
+        let entries = |tree: &Tree| {
+            (1..tree.nodes.len()).map(|i| {
+                let node = &tree.nodes[i];
+                (tree.path_of(i), (node.is_dir, node.size))
+            }).collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        let tree = inventory(&path, &Progress::new()).unwrap();
+        assert_eq!(tree.errors, reference.errors, "unreadable folders");
+        assert_eq!(entries(&tree), entries(&reference));
+        assert!(tree.nodes.iter().all(|node| node.id == 0));
+    }
+
+    #[test]
     fn interactive_inventory_does_not_probe_every_plain_file() {
         let (dir, _cleanup) = temp_dir("inventory-probes");
         let path = dir.join("busy.bin");
@@ -807,7 +816,8 @@ mod tests {
         let t = inventory(&dir, &Progress::new()).unwrap();
         let id_of = |p: &Path| {
             use std::os::windows::fs::OpenOptionsExt;
-            dir::id(&fs::OpenOptions::new().access_mode(0x80).custom_flags(0x0200_0000 | 0x0020_0000).open(p).unwrap()).unwrap()
+            let file = fs::OpenOptions::new().access_mode(0x80).custom_flags(0x0200_0000 | 0x0020_0000).open(p).unwrap();
+            crate::local::identity(&file).unwrap().1
         };
         let sub = t.nodes[ROOT].children.iter().copied().find(|&c| t.nodes[c].name == "sub").unwrap();
         let a = t.nodes[sub].children[0];
