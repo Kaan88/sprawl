@@ -222,8 +222,7 @@ const SHELL_MENU_WHAT: &str = "The Windows menu";
 /// The footer's tip after a folder walk, the WinUI front end's.
 const ADMIN_TIP: &str = "Tip: Options > Restart as Administrator reads the MFT directly, which is much faster on big drives.";
 
-/// One of Windows' dialogs that pick what to scan (Select Folder, Open CSV) is open: one at a
-/// time, whichever it is ([`DialogTurn`]).
+/// Only one of Sprawl's file or folder pickers can be open at a time ([`DialogTurn`]).
 static DIALOG: AtomicBool = AtomicBool::new(false);
 
 /// The turn to open a dialog: taken while none is open (this window's own, or one of the
@@ -333,6 +332,7 @@ pub(crate) enum Msg {
     SetupChoices(u64, setup::ProfileChoices),
     AlertStatus(u64, &'static str),
     SettingsCommunityChoice(u64, Option<bool>),
+    SettingsUninstallerPicked(u64, Result<Option<PathBuf>, String>),
     SearchScopeLanded(u64, Result<ScopeWrite, String>),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
@@ -618,7 +618,8 @@ struct Next {
     setup_close_requested: bool,
     setup_close_warning: Option<String>,
     settings_alert_read_id: u64,
-    settings_community_read_id: u64,
+    /// Identifies the open draft when background work returns to Settings.
+    settings_page_id: u64,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
     ai_io: Option<settings_ai::Io>,
@@ -1363,7 +1364,7 @@ impl Next {
             setup_close_requested: false,
             setup_close_warning: None,
             settings_alert_read_id: 0,
-            settings_community_read_id: 0,
+            settings_page_id: 0,
             theme_io: settings_host::ThemeIo::SYSTEM,
             ai_io: None,
             mcp: None,
@@ -5876,6 +5877,7 @@ impl App for Next {
                 Msg::SetupChoices(id, choices) => self.take_setup_choices(id, choices),
                 Msg::AlertStatus(id, status) => self.take_settings_alert_status(id, status),
                 Msg::SettingsCommunityChoice(id, choice) => self.take_settings_community_choice(id, choice),
+                Msg::SettingsUninstallerPicked(id, picked) => self.take_settings_uninstaller(id, picked),
                 Msg::Welcome(observed, welcome) if self.inventory_at == Some(observed) => {
                     if matches!(self.page.armed.held(), Some(Hover::Welcome(_))) { self.page.armed.cancel(); }
                     self.page.welcome.refresh_inventory(welcome);

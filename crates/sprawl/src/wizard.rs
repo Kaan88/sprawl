@@ -1274,11 +1274,13 @@ impl State {
                 } else { self.prefs.note = Some(reg_backups::NO_FOLDER_YET.into()); }
             }
             "PfB_recentClear" => self.clear_recent_searches(),
-            "PfB_uninstaller" => {
-                if let Some(p) = crate::dialogs::pick_uninstaller(self.hwnd) {
+            "PfB_uninstaller" => match crate::dialogs::pick_uninstaller(self.hwnd) {
+                Ok(Some(p)) => {
                     self.prefs.draft.insert("uninstaller", p.to_string_lossy().into_owned());
                 }
-            }
+                Ok(None) => {}
+                Err(e) => self.prefs.note = Some(format!("Couldn't open the uninstaller picker ({e}).")),
+            },
             "PfB_logOpen" => match sprawl_advisor::llm::request_log_path().filter(|p| p.is_file()) {
                 Some(p) => {
                     let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
@@ -1313,8 +1315,8 @@ impl State {
                 let gap = sprawl_shell::history_disk::double_click_gap();
                 self.prefs.history_disk.press(sprawl_advisor::history::base_dir(), std::time::Instant::now(), gap, false, || {});
             }
-            "PfB_progAdd" => {
-                if let Some(picked) = crate::dialogs::pick_setting_folder(self.hwnd, "Select a program folder") {
+            "PfB_progAdd" => match crate::dialogs::pick_setting_folder(self.hwnd, "Select a program folder") {
+                Ok(Some(picked)) => {
                     match wizard_logic::checked_program_folder(&picked, crate::cleanup::key) {
                         Err(e) => self.prefs.note = Some(e),
                         Ok(path) => {
@@ -1335,7 +1337,9 @@ impl State {
                         }
                     }
                 }
-            }
+                Ok(None) => {}
+                Err(e) => self.prefs.note = Some(format!("Couldn't open the folder picker ({e}).")),
+            },
             n if n.starts_with("PfB_progDel") => {
                 let i: usize = n["PfB_progDel".len()..].parse().unwrap_or(usize::MAX);
                 let mut paths = sprawl_advisor::program_folders::parse(self.prefs.draft.get("programFolders").map_or("", String::as_str)).unwrap_or_default();

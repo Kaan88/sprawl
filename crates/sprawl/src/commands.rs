@@ -199,11 +199,11 @@ impl State {
                     self.start(Source::Folders(v));
                 }
             }
-            "mSelectCsv" => {
-                if let Some(p) = dialogs::pick_csv(self.hwnd) {
-                    self.start(Source::Csv(p));
-                }
-            }
+            "mSelectCsv" => match dialogs::pick_csv(self.hwnd) {
+                Ok(Some(p)) => self.start(Source::Csv(p)),
+                Ok(None) => {}
+                Err(e) => self.tell("Open CSV", &format!("Couldn't open the CSV picker ({e}).")),
+            },
             "mStop" => self.stop_scan(),
             "mReselectChild" if has_tree => {
                 if let Some(c) = self.child_stack.pop().filter(|&c| c < self.tree.as_ref().unwrap().nodes.len()) {
