@@ -293,6 +293,11 @@ pub trait Listing {
     fn scan(&self) -> Option<&Arc<Scan>>;
     fn grid(&self) -> &Grid;
     fn grid_mut(&mut self) -> &mut Grid;
+    fn picks(&mut self) -> &mut listing::Picks;
+    fn node_at(&self, row: usize) -> Option<usize>;
+    fn row_of(&self, node: usize) -> Option<usize>;
+    fn expanded(&self) -> Option<Vec<usize>> { None }
+    fn restore_expanded(&mut self, _nodes: Vec<usize>) {}
     fn types(&self) -> &Types;
     fn types_mut(&mut self) -> &mut Types;
     fn click(&mut self, row: usize, ctrl: bool, shift: bool);
@@ -362,6 +367,9 @@ macro_rules! listing {
             }
             fn grid_mut(&mut self) -> &mut Grid {
                 &mut self.grid
+            }
+            fn picks(&mut self) -> &mut listing::Picks {
+                &mut self.picks
             }
             fn types(&self) -> &Types {
                 &self.types
@@ -438,6 +446,18 @@ macro_rules! listing {
 
 listing! {
     TreeView, Surface::Tree,
+    fn node_at(&self, row: usize) -> Option<usize> {
+        self.rows().nth(row).map(|(node, _)| node)
+    }
+    fn row_of(&self, node: usize) -> Option<usize> {
+        self.rows().position(|(n, _)| n == node)
+    }
+    fn expanded(&self) -> Option<Vec<usize>> {
+        Some(self.expanded_folders())
+    }
+    fn restore_expanded(&mut self, nodes: Vec<usize>) {
+        self.reopen_folders(nodes);
+    }
     fn copy_rows(&self) -> Vec<(usize, usize)> {
         self.rows().collect()
     }
@@ -476,6 +496,12 @@ listing! {
 
 listing! {
     FileView, Surface::Files,
+    fn node_at(&self, row: usize) -> Option<usize> {
+        self.files().get(row).copied()
+    }
+    fn row_of(&self, node: usize) -> Option<usize> {
+        self.files().iter().position(|&n| n == node)
+    }
     fn copy_rows(&self) -> Vec<(usize, usize)> {
         self.files().iter().map(|&n| (n, 0)).collect()
     }
@@ -499,12 +525,40 @@ pub struct ViewBody<V: Listing> {
     cache: Rc<RefCell<ScanCache>>,
     /// The tree the view's scan was made from.
     shown: Option<Arc<Tree>>,
+    navigation: Option<Navigation>,
     pointer: (f32, f32),
     /// The scroll bars' pointers: the list's and the file types'.
     bar: BarPointer,
     types_bar: BarPointer,
     /// Counts what changed the drawing, for the window's stamp of a frame ([`Body::stamp`]).
     rev: u64,
+}
+
+/// A replacement branch can renumber every child, even the ones that still exist.
+struct RowAddress {
+    path: PathBuf,
+    id: u64,
+    folder: bool,
+}
+
+impl RowAddress {
+    fn of(tree: &Tree, n: usize) -> Self {
+        Self { path: tree.path_of(n), id: tree.nodes[n].id, folder: tree.nodes[n].is_dir }
+    }
+
+    fn in_tree(&self, tree: &Tree) -> Option<usize> {
+        let n = sprawl_advisor::find_path(tree, &self.path)?;
+        let item = &tree.nodes[n];
+        (tree.path_of(n) == self.path && item.is_dir == self.folder && (self.id == 0 || self.id == item.id)).then_some(n)
+    }
+}
+
+struct Navigation {
+    selected: Option<RowAddress>,
+    marked: Vec<RowAddress>,
+    expanded: Option<Vec<RowAddress>>,
+    top: Option<RowAddress>,
+    scroll: f32,
 }
 
 pub fn tree(settings: &Settings, cache: Rc<RefCell<ScanCache>>) -> ViewBody<TreeView> {
@@ -531,7 +585,38 @@ struct Handled {
 
 impl<V: Listing> ViewBody<V> {
     fn new(view: V, cache: Rc<RefCell<ScanCache>>) -> ViewBody<V> {
-        ViewBody { view, cache, shown: None, pointer: (-1.0, -1.0), bar: BarPointer::new(), types_bar: BarPointer::new(), rev: 0 }
+        ViewBody { view, cache, shown: None, navigation: None, pointer: (-1.0, -1.0), bar: BarPointer::new(), types_bar: BarPointer::new(), rev: 0 }
+    }
+
+    fn remember_navigation(&mut self) -> Option<Navigation> {
+        let scan = self.view.scan()?.clone();
+        let address = |n| RowAddress::of(&scan.tree, n);
+        let scroll = self.view.grid().scroll;
+        let top = self.view.node_at((scroll / listing::ROW_H) as usize).map(address);
+        let expanded = self.view.expanded().map(|nodes| nodes.into_iter().map(address).collect());
+        let picks = self.view.picks();
+        Some(Navigation {
+            selected: picks.selected().map(address),
+            marked: picks.marked().iter().copied().map(address).collect(),
+            expanded, top, scroll,
+        })
+    }
+
+    fn restore_navigation(&mut self, nav: Navigation, tree: &Tree) {
+        if let Some(folders) = nav.expanded {
+            self.view.restore_expanded(folders.iter().filter_map(|p| p.in_tree(tree)).collect());
+        }
+        let selected = nav.selected.and_then(|p| p.in_tree(tree)).filter(|&n| self.view.row_of(n).is_some());
+        // A directory cannot be a surviving pick in File View.
+        let marked: Vec<_> = nav.marked.iter().filter_map(|p| p.in_tree(tree))
+            .filter(|&n| V::SURFACE != Surface::Files || !tree.nodes[n].is_dir).collect();
+        let picks = self.view.picks();
+        picks.select(selected.filter(|_| nav.marked.is_empty() || !marked.is_empty()));
+        for n in marked {
+            picks.mark(n);
+        }
+        let top = nav.top.and_then(|p| p.in_tree(tree)).and_then(|n| self.view.row_of(n));
+        self.view.grid_mut().scroll = top.map_or(nav.scroll, |row| row as f32 * listing::ROW_H + nav.scroll % listing::ROW_H);
     }
 
     /// The view shows the tree on screen: its scan is taken when it is there, else the worker
@@ -572,6 +657,9 @@ impl<V: Listing> ViewBody<V> {
             Some(scan) => {
                 self.shown = Some(tree.clone());
                 self.view.set_scan(Some(scan));
+                if let Some(nav) = self.navigation.take() {
+                    self.restore_navigation(nav, tree);
+                }
                 self.view.grid_mut().note = listing::NOTHING;
             }
             None => {
@@ -789,11 +877,18 @@ impl<V: Listing> Body for ViewBody<V> {
         // what the view holds belongs to the old tree: it is let go, and the new one is taken
         // when the view is next drawn
         self.shown = None;
+        self.navigation = None;
         self.view.set_scan(None);
         self.cache.borrow_mut().forget(tree);
         self.bar.cancel();
         self.types_bar.cancel();
         self.rev += 1;
+    }
+
+    fn tree_patched(&mut self, tree: Option<&Arc<Tree>>) {
+        let navigation = self.remember_navigation().or_else(|| self.navigation.take());
+        self.tree_changed(tree);
+        self.navigation = navigation;
     }
 
     fn stamp(&self) -> u64 {
@@ -1033,6 +1128,43 @@ mod tests {
         let (pal, ink) = (look::palette(true, false), look::ink(true));
         let view = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
         f(&Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false })
+    }
+
+    #[test]
+    fn rereview_branch_patches_keep_surviving_tree_and_file_navigation() {
+        let cache = ScanCache::queued();
+        let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache));
+        let old = fixture();
+        with_frame(Some(&old), |fr| {
+            wait_for_scan(&mut t, fr);
+            wait_for_scan(&mut f, fr);
+        });
+        t.view.expand_all(ROOT);
+        t.view.picks.select(Some(2));
+        f.view.picks.select(Some(2));
+        t.view.picks.mark(6);
+        f.view.picks.mark(6);
+        t.view.picks.mark(2);
+        f.view.picks.mark(2);
+        t.view.grid.scroll = 3.0;
+        f.view.grid.scroll = 4.0;
+        let mut patched = (*old).clone();
+        let sub = tree_of(&[("a.txt", 0, 10, false)]);
+        sprawl_shell::tree_edit::replace_branch(&mut patched, 1, &sub);
+        sprawl_shell::tree_edit::detach(&mut patched, 6);
+        let patched = Arc::new(patched);
+        let moved = sprawl_advisor::find_path(&patched, &old.path_of(2)).unwrap();
+        assert_ne!(moved, 2);
+        t.tree_patched(Some(&patched));
+        f.tree_patched(Some(&patched));
+        with_frame(Some(&patched), |fr| {
+            wait_for_scan(&mut t, fr);
+            wait_for_scan(&mut f, fr);
+        });
+        assert_eq!((t.view.primary(), f.view.primary()), (Some(moved), Some(moved)));
+        assert_eq!((t.view.picks.marked().len(), f.view.picks.marked().len()), (1, 1));
+        assert!(t.view.is_open(1));
+        assert_eq!((t.view.grid.scroll, f.view.grid.scroll), (3.0, 4.0));
     }
 
     #[test]
@@ -1392,6 +1524,10 @@ mod tests {
         laid_out(&mut empty);
         let h = send(&mut empty, Event::MenuKey { mods: Mods::default(), repeat: false }, Mods::default(), &a);
         assert!(matches!(h.took, Took::RowMenu { ref paths, .. } if *paths == [a.path_of(4)]), "{:?}", h.took);
+        let h = send(&mut empty, key(KeyName::F(10), shift()), shift(), &a);
+        assert!(matches!(h.took, Took::RowMenu { by_key: true, ref paths, .. } if *paths == [a.path_of(4)]), "{:?}", h.took);
+        let h = send(&mut t, key(KeyName::F(10), shift()), shift(), &a);
+        assert!(matches!(h.took, Took::RowMenu { by_key: true, ref paths, .. } if *paths == [a.path_of(1)]), "{:?}", h.took);
         // leaving the tab drops the picks, not the keyboard's row
         f.view.click(0, false, false);
         f.view.click(1, true, false);

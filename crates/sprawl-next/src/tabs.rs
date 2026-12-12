@@ -280,6 +280,10 @@ pub trait Body {
     /// places in the old one mean nothing now.
     fn tree_changed(&mut self, _tree: Option<&Arc<Tree>>) {}
 
+    fn tree_patched(&mut self, tree: Option<&Arc<Tree>>) {
+        self.tree_changed(tree);
+    }
+
     /// A number that changes whenever [`paint`](Self::paint) would draw anything else, for the
     /// frosted menus' copy of what is under them (`Page::under_stamp`).
     fn stamp(&self) -> u64 {

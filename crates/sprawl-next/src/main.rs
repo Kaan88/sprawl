@@ -108,6 +108,7 @@ mod updates_tests;
 #[cfg(test)]
 mod update_steps_tests;
 pub(crate) mod menus;
+mod mutation_reread;
 pub(crate) mod page;
 mod question;
 mod row_action;
@@ -1475,7 +1476,11 @@ impl Next {
         self.track_saved_live_root();
         self.page.places.retain(|p| p.slot.is_none());
         self.page.places.extend(self.page.more.slots().iter().enumerate().filter_map(|(k, p)| {
-            p.as_ref().map(|p| Arc::new(Place::of_slot(k, p)))
+            p.as_ref().map(|p| {
+                let mut place = Place::of_slot(k, p);
+                place.read_since = self.page.more.read_started(k);
+                Arc::new(place)
+            })
         }));
         self.page.touch();
     }
@@ -2517,6 +2522,8 @@ impl Next {
             close = false;
         }
         if !rescans.is_empty() {
+            // A clean-up's observation supersedes any shell rereads still in flight.
+            self.page.rereads.supersede(Instant::now());
             self.apply_rescans(&rescans);
         }
         close
@@ -2544,7 +2551,12 @@ impl Next {
         if !sprawl_shell::tree_edit::apply_rescans(&mut t, rescans) {
             return;
         }
+        self.publish_rescanned_tree(t);
+    }
+
+    fn publish_rescanned_tree(&mut self, t: Tree) {
         self.page.tree = Some(Arc::new(t));
+        self.page.rereads.unpublished_patch = true;
         if self.page.filtered.is_some() || self.page.filtering.is_some() {
             self.apply_filter(true);
         } else {
@@ -2711,6 +2723,7 @@ impl Next {
             return None;
         }
         let proxy = self.proxy.clone()?;
+        self.page.rereads.supersede(Instant::now());
         self.scan_gen += 1;
         self.scan_skips.clear();
         self.csv_saved = None;
@@ -3013,6 +3026,7 @@ impl Next {
                 }
                 self.page.map.taken = taken;
                 self.page.tree = Some(tree);
+                self.page.rereads.scan_replaced(&search_places::current_roots(self.page.tree.as_deref()), job.started);
                 // The setup-wizard batch can offer first-scan setup here, after a scan lands.
                 self.page.scan_id = gen;
                 self.page.filtered = None;
@@ -3056,6 +3070,7 @@ impl Next {
     /// The views' tree was replaced: every built body is told, and Search's answer, searched in
     /// the old one, is not acted on from now.
     fn clear_live_scan(&mut self) {
+        self.page.rereads.scan_replaced(&[], Instant::now());
         self.scan_volume = None;
         self.combined_volumes.clear();
         self.page.tree = None;
@@ -3114,7 +3129,9 @@ impl Next {
     }
 
     fn tree_changed(&mut self) {
-        self.page.tree_changed();
+        let patched = std::mem::take(&mut self.page.rereads.unpublished_patch);
+        self.clear_mutation_wait_note();
+        self.page.publish_tree(patched);
         self.read_scan_place();
     }
 
@@ -3284,12 +3301,14 @@ impl Next {
     fn apply_filter(&mut self, again: bool) {
         let pattern = self.page.filter.text().trim().to_string();
         let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
-        match filter_step(&pattern, shown, self.page.filtering.as_deref(), again) {
+        let busy = self.page.filtering.as_deref();
+        let again = again || (self.page.rereads.unpublished_patch && busy != Some(pattern.as_str()));
+        match filter_step(&pattern, shown, busy, again) {
             FilterStep::Nothing if pattern.is_empty() => {
                 // a filter being made or a new scan held for one the box no longer asks for:
                 // the whole scan is shown, and the status line says so again
                 let was_filtering = self.page.filtering.take().is_some();
-                if std::mem::take(&mut self.page.held) {
+                if std::mem::take(&mut self.page.held) || self.page.rereads.unpublished_patch {
                     self.tree_changed();
                     self.facts_follow_view();
                     self.scan_status();
@@ -4001,11 +4020,7 @@ impl Next {
             return self.delete_tile(tile, permanent);
         }
         if let Some(s) = &target.search {
-            if (s.gen, s.place_gen) != (self.page.hits.gen, self.page.place_gen) || !self.page.live() {
-                self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
-                return;
-            }
-            self.delete_search_rows(&s.rows, permanent);
+            self.delete_search_rows(s, permanent);
             return self.delete_settle();
         }
         self.delete_command(permanent);
@@ -4070,18 +4085,13 @@ impl Next {
         // the menu runs its own loop until it closes: no press of this window is held after it
         self.let_go(cx);
         let shift = self.mods.shift;
+        let scan = self.page.scan_id;
         let shown = row.show_windows_with(drives::volume_stamp, |path, recheck| {
             shellmenu::show_with_recheck(owner, path, allowed, SHELL_MENU_WHAT, || shift, recheck)
         });
         match shown {
             Ok(Shown::Closed) => {}
-            Ok(Shown::Ran(verb)) => {
-                if on_scan {
-                    // the reread of the row's folder comes with the views that show the scan
-                    let what = if verb.is_empty() { "That".to_string() } else { format!("\u{201c}{verb}\u{201d}") };
-                    self.page.said = Some(format!("{what} ran outside Sprawl's checks; press F5 to read the scan again."));
-                }
-            }
+            Ok(Shown::Ran(verb)) => self.reread_after_shell_verb(cx, scan, row, on_scan, &verb),
             Err(why) => self.page.said = Some(format!("Windows menu: {why}")),
         }
     }
@@ -5647,6 +5657,11 @@ impl App for Next {
         }
         match name {
             "close" => return self.close_window(cx),
+            mutation_reread::TIMER => {
+                self.poll_mutation_rereads(cx);
+                cx.request_redraw_all();
+                return;
+            }
             "bench" | "bench-deadline" => return self.bench_timer(cx, name),
             "map-layer" => return self.create_map_layer(cx),
             "place" => {
