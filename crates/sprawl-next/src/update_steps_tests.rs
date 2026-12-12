@@ -25,15 +25,15 @@ fn not_elevated() -> bool {
 }
 
 /// A per-user copy of Sprawl in a temp folder of its own (long form: CI's TEMP is 8.3).
-fn copy_in_temp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sprawl-next-apply-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn copy_in_temp(tag: &str) -> (PathBuf, sprawl_core::local::OwnedDir) {
+    let cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), &format!("sprawl-next-apply-{tag}")).unwrap();
+    let dir = cleanup.path().join("app");
+    std::fs::create_dir(&dir).unwrap();
     let dir = sprawl_core::canonical_root(&dir);
     for name in FILES {
         std::fs::write(dir.join(name), format!("old {name}")).unwrap();
     }
-    dir
+    (dir, cleanup)
 }
 
 /// A release newer than this copy (9.0.0) offering `sprawl.exe` (NEW) and its Setup.
@@ -142,7 +142,7 @@ fn a_per_user_copy_asks_before_closing_others_then_downloads_swaps_and_restarts_
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("swap");
+    let (dir, _cleanup) = copy_in_temp("swap");
     let seen = Arc::new(Seen::default());
     let (mut n, messages) = offering(machine(&dir, NEW, 2, true, &seen));
     n.page.tree = Some(Arc::new(sprawl_core::Tree {
@@ -174,7 +174,7 @@ fn a_per_user_copy_asks_before_closing_others_then_downloads_swaps_and_restarts_
 
 #[test]
 fn no_to_the_question_downloads_nothing_and_stops_nothing() {
-    let dir = copy_in_temp("no");
+    let (dir, _cleanup) = copy_in_temp("no");
     let seen = Arc::new(Seen::default());
     let (mut n, _messages) = offering(machine(&dir, NEW, 1, false, &seen));
     assert_eq!(press_update(&mut n), Effect::None);
@@ -192,7 +192,7 @@ fn a_bad_download_says_so_changes_nothing_and_update_can_be_pressed_again() {
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("bad");
+    let (dir, _cleanup) = copy_in_temp("bad");
     let seen = Arc::new(Seen::default());
     let (mut n, messages) = offering(machine(&dir, b"tampered", 0, true, &seen));
     press_update(&mut n);
@@ -213,7 +213,7 @@ fn a_swap_that_fails_mid_way_leaves_the_old_copy_and_says_so() {
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("mid");
+    let (dir, _cleanup) = copy_in_temp("mid");
     let seen = Arc::new(Seen::default());
     let (mut n, messages) = offering(machine(&dir, NEW, 0, true, &seen));
     // the release replaces both files; the second is held open by another program
@@ -240,7 +240,7 @@ fn a_new_copy_that_does_not_start_says_open_it_by_hand_and_update_stays_idle() {
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("nostart");
+    let (dir, _cleanup) = copy_in_temp("nostart");
     let seen = Arc::new(Seen::default());
     let mut m = machine(&dir, NEW, 0, true, &seen);
     m.restart = Arc::new(|_, _| false);
@@ -254,7 +254,7 @@ fn a_new_copy_that_does_not_start_says_open_it_by_hand_and_update_stays_idle() {
 
 #[test]
 fn nothing_starts_while_a_scan_runs_or_in_a_run_that_may_not_change_files() {
-    let dir = copy_in_temp("busy");
+    let (dir, _cleanup) = copy_in_temp("busy");
     let seen = Arc::new(Seen::default());
     let (mut n, _messages) = offering(machine(&dir, NEW, 0, true, &seen));
     n.page.header.job = Some(crate::header::Job { subject: dir.clone(), progress: sprawl_core::Progress::new(), started: Instant::now() });
@@ -272,7 +272,7 @@ fn nothing_starts_while_a_scan_runs_or_in_a_run_that_may_not_change_files() {
 
 #[test]
 fn an_elevated_copy_writes_nothing_and_hands_the_version_to_a_copy_without_administrator_rights() {
-    let dir = copy_in_temp("elevated");
+    let (dir, _cleanup) = copy_in_temp("elevated");
     let seen = Arc::new(Seen::default());
     let mut m = machine(&dir, NEW, 3, true, &seen);
     m.elevation = Arc::new(|| Some(true));
@@ -300,7 +300,7 @@ fn a_handed_over_update_looks_at_once_waits_for_the_elevated_copy_then_goes_on()
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("resume");
+    let (dir, _cleanup) = copy_in_temp("resume");
     let seen = Arc::new(Seen::default());
     let (mut n, _, _, messages) = window(Ok(Some(two_oh())));
     n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
@@ -325,7 +325,7 @@ fn a_handed_over_update_looks_at_once_waits_for_the_elevated_copy_then_goes_on()
 #[test]
 fn a_hand_off_for_another_version_or_refused_at_start_is_only_said() {
     let seen = Arc::new(Seen::default());
-    let dir = copy_in_temp("resume-other");
+    let (dir, _cleanup) = copy_in_temp("resume-other");
     let (mut n, _, _, messages) = window(Ok(None));
     n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
     n.updater.machine = machine(&dir, NEW, 0, true, &seen);
@@ -347,8 +347,8 @@ fn a_hand_off_for_another_version_or_refused_at_start_is_only_said() {
 }
 
 /// A copy installed for all users: Setup's download, then what `run` does with it.
-fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync + 'static) -> (Next, Receiver<Msg>, Effect, Arc<Seen>, PathBuf) {
-    let dir = copy_in_temp(tag);
+fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync + 'static) -> (sprawl_core::local::OwnedDir, Next, Receiver<Msg>, Effect, Arc<Seen>, PathBuf) {
+    let (dir, cleanup) = copy_in_temp(tag);
     let seen = Arc::new(Seen::default());
     let mut m = machine(&dir, b"setup", 4, true, &seen);
     m.all_users = Arc::new(|| true);
@@ -361,7 +361,7 @@ fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::o
     assert_eq!(press_update(&mut n), Effect::None);
     assert!(seen.asked.lock().unwrap().is_empty(), "Setup closes the other windows itself: no question");
     let effect = next_step(&mut n, &messages);
-    (n, messages, effect, seen, dir)
+    (cleanup, n, messages, effect, seen, dir)
 }
 
 /// `cmd /c exit <code>`: a stand-in for Setup that ends with `code`.
@@ -375,7 +375,7 @@ fn an_all_users_copy_runs_its_checked_setup_hidden_and_closes_when_it_ends_well(
     if !not_elevated() {
         return;
     }
-    let (mut n, messages, effect, seen, dir) = setup_run("setup-ok", |_, _, _| Some(Some(ends_with(0))));
+    let (_cleanup, mut n, messages, effect, seen, dir) = setup_run("setup-ok", |_, _, _| Some(Some(ends_with(0))));
     assert_eq!(effect, Effect::Hide, "hidden while Setup runs");
     let setups = seen.setups.lock().unwrap().clone();
     assert_eq!(setups.len(), 1);
@@ -393,7 +393,7 @@ fn a_setup_that_fails_brings_the_window_back_and_says_so() {
     if !not_elevated() {
         return;
     }
-    let (mut n, messages, effect, _seen, dir) = setup_run("setup-fails", |_, _, _| Some(Some(ends_with(3))));
+    let (_cleanup, mut n, messages, effect, _seen, dir) = setup_run("setup-fails", |_, _, _| Some(Some(ends_with(3))));
     assert_eq!(effect, Effect::Hide);
     assert_eq!(next_step(&mut n, &messages), Effect::Show);
     assert_eq!(says(&n), apply::setup_failed_words(3));
@@ -406,12 +406,12 @@ fn a_declined_administrator_prompt_changes_nothing_and_no_process_handle_keeps_s
     if !not_elevated() {
         return;
     }
-    let (n, _messages, effect, _seen, dir) = setup_run("setup-declined", |_, _, _| None);
+    let (_cleanup, n, _messages, effect, _seen, dir) = setup_run("setup-declined", |_, _, _| None);
     assert_eq!(effect, Effect::None);
     assert_eq!(says(&n), apply::SETUP_DECLINED);
     assert!(!n.updater.applying);
     std::fs::remove_dir_all(dir).unwrap();
-    let (n, _messages, effect, _seen, dir) = setup_run("setup-nohandle", |_, _, _| Some(None));
+    let (_cleanup, n, _messages, effect, _seen, dir) = setup_run("setup-nohandle", |_, _, _| Some(None));
     assert_eq!(effect, Effect::Quit, "closes, as 1.0.16 does");
     let held = n.updater.setup_held.as_ref().expect("held as checked for as long as this copy lives");
     assert!(std::fs::OpenOptions::new().write(true).open(held.path()).is_err());
@@ -465,7 +465,7 @@ fn the_bar_fits_with_each_state_in_both_themes_and_scales() {
 
 #[test]
 fn a_copy_not_running_as_sprawl_exe_refuses_to_swap_and_touches_nothing() {
-    let dir = copy_in_temp("preview-name");
+    let (dir, _cleanup) = copy_in_temp("preview-name");
     let seen = Arc::new(Seen::default());
     let mut m = machine(&dir, NEW, 2, true, &seen);
     m.exe = Some(dir.join("sprawl-next.exe"));
@@ -494,7 +494,7 @@ fn a_copy_not_running_as_sprawl_exe_refuses_to_swap_and_touches_nothing() {
 /// other step, whatever this test process itself runs as.
 #[test]
 fn staged_files_reaching_an_elevated_copy_are_refused_and_touch_nothing() {
-    let dir = copy_in_temp("staged-elevated");
+    let (dir, _cleanup) = copy_in_temp("staged-elevated");
     let staged = vec![("sprawl.exe".to_string(), dir.join(".sprawl-update").join("sprawl.exe"), sha256_hex(NEW))];
     std::fs::create_dir_all(dir.join(".sprawl-update")).unwrap();
     std::fs::write(&staged[0].1, NEW).unwrap();
@@ -525,7 +525,7 @@ fn setups_download_waits_for_the_starts_clean_up_of_old_downloads() {
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("setup-after-cleanup");
+    let (dir, _cleanup) = copy_in_temp("setup-after-cleanup");
     let seen = Arc::new(Seen::default());
     let mut m = machine(&dir, b"setup", 0, true, &seen);
     m.all_users = Arc::new(|| true);
@@ -550,7 +550,7 @@ fn setups_download_waits_for_the_starts_clean_up_of_old_downloads() {
 
 #[test]
 fn a_hand_off_whose_look_cannot_go_is_dropped_and_never_installs_later_by_itself() {
-    let dir = copy_in_temp("resume-offline");
+    let (dir, _cleanup) = copy_in_temp("resume-offline");
     let seen = Arc::new(Seen::default());
     let (mut n, _, _, messages) = window(Ok(None));
     n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
@@ -595,7 +595,7 @@ fn progress_reads_as_progress_and_failures_as_warnings() {
     if !not_elevated() {
         return;
     }
-    let dir = copy_in_temp("colours");
+    let (dir, _cleanup) = copy_in_temp("colours");
     let seen = Arc::new(Seen::default());
     let (mut n, messages) = offering(machine(&dir, b"tampered", 0, true, &seen));
     press_update(&mut n);

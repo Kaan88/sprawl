@@ -17,6 +17,7 @@ struct Deadline {
     due: Mutex<Option<Instant>>,
     stop: AtomicBool,
     cancel: Option<Arc<AtomicBool>>,
+    stop_server: Option<Arc<AtomicBool>>,
 }
 
 /// Cancels the serving thread's blocking read once the deadline passes, so a client that sends
@@ -35,7 +36,8 @@ fn watchdog(thread: usize, deadline: Arc<Deadline>) {
         std::thread::park_timeout(Duration::from_millis(20));
         if deadline.stop.load(Ordering::Relaxed) { break; }
         let due = deadline.due.lock().unwrap_or_else(|e| e.into_inner());
-        if due.is_some_and(|t| Instant::now() >= t || deadline.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))) {
+        if deadline.stop_server.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) ||
+            due.is_some_and(|t| Instant::now() >= t || deadline.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))) {
             // SAFETY: the thread handle is this process's own, duplicated for the watchdog and
             // open for as long as it runs. A cancel that found nothing to cancel (the read has
             // just ended) fails with ERROR_NOT_FOUND and changes nothing. Keep trying until
@@ -191,16 +193,18 @@ mod ffi {
 /// Serve the app's pipe. `answer` gets each request line, and whether the client process runs
 /// as administrator (false when Windows can't say).
 pub fn serve(answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()> {
+    let name = name()?;
     APP_STOP.store(false, Ordering::SeqCst);
     APP_SERVING.store(true, Ordering::SeqCst);
-    let served = serve_until(&name()?, &APP_STOP, answer);
+    let served = serve_until(&name, &APP_STOP, answer);
     APP_SERVING.store(false, Ordering::SeqCst);
     served
 }
 
 /// The app's own pipe: asked to stop, and still held.
 #[cfg(windows)]
-static APP_STOP: AtomicBool = AtomicBool::new(false);
+static APP_STOP: std::sync::LazyLock<Arc<AtomicBool>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 #[cfg(windows)]
 static APP_SERVING: AtomicBool = AtomicBool::new(false);
 
@@ -229,10 +233,71 @@ fn wake(name: &str) {
     let _ = std::fs::OpenOptions::new().read(true).write(true).open(name);
 }
 
+/// An owned listener. A replacement can wait for this listener's thread, including handle
+/// destruction, before attempting to own the pipe name.
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    pub fn start(
+        previous: Option<Self>,
+        answer: impl FnMut(&str, bool, &Arc<AtomicBool>) -> String + Send + 'static,
+        failed: impl FnOnce(std::io::Error) + Send + 'static,
+    ) -> Self {
+        Self::spawn_after(previous, move |stop| {
+            let result = name().and_then(|name| Self::listen(&name, &stop, answer));
+            if let Err(e) = result { failed(e); }
+        })
+    }
+
+    fn listen(name: &str, stop: &Arc<AtomicBool>, mut answer: impl FnMut(&str, bool, &Arc<AtomicBool>) -> String) -> std::io::Result<()> {
+        serve_until(name, stop, |line, elevated| answer(line, elevated, stop))
+    }
+
+    fn spawn_after(mut previous: Option<Self>, run: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let thread = std::thread::spawn(move || {
+            if let Some(previous) = &mut previous {
+                previous.stop.store(true, Ordering::Release);
+                if let Some(thread) = previous.thread.take() { let _ = thread.join(); }
+            }
+            if !signal.load(Ordering::Acquire) { run(signal); }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// True only after the listener has returned and the pipe handle has been closed.
+    pub fn stop(&mut self, most: Duration) -> bool {
+        self.stop.store(true, Ordering::Release);
+        let until = Instant::now() + most;
+        while self.thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() { return false; }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        true
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
 /// [`serve`] on the pipe `name`, until `stop` is set and the server has been woken.
 #[cfg(windows)]
-fn serve_until(name: &str, stop: &AtomicBool, mut answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()> {
-    use std::os::windows::io::FromRawHandle;
+fn serve_until(name: &str, stop: &Arc<AtomicBool>, mut answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    if stop.load(Ordering::Acquire) { return Ok(()); }
     let sid = sprawl_core::identity::account_sid()?;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // A protected DACL admits only this account. No inherited Everyone/Admins grants.
@@ -248,11 +313,9 @@ fn serve_until(name: &str, stop: &AtomicBool, mut answer: impl FnMut(&str, bool)
     if h == -1 {
         return Err(error.unwrap());
     }
-    let deadline = Arc::new(Deadline::default());
-    let _watch = match Watch::start(deadline.clone()) {
-        Ok(watch) => watch,
-        Err(e) => { unsafe { ffi::CloseHandle(h); } return Err(e); }
-    };
+    let _pipe = unsafe { OwnedHandle::from_raw_handle(h as _) };
+    let deadline = Arc::new(Deadline { stop_server: Some(stop.clone()), ..Deadline::default() });
+    let _watch = Watch::start(deadline.clone())?;
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -279,7 +342,7 @@ fn serve_until(name: &str, stop: &AtomicBool, mut answer: impl FnMut(&str, bool)
             *deadline.due.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + REQUEST_LIMIT);
             let asked = (&mut reader).take(1 << 20).read_line(&mut line).is_ok_and(|n| n > 0) && line.ends_with('\n');
             *deadline.due.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            if asked {
+            if asked && !stop.load(Ordering::Acquire) {
                 // Who opened this connection: the security context the pipe recorded when the
                 // client opened it, not only the process behind a client PID (which could have
                 // exited and been reused). That authenticates the opening, not each write: a
@@ -291,6 +354,7 @@ fn serve_until(name: &str, stop: &AtomicBool, mut answer: impl FnMut(&str, bool)
                     _ => "{\"ok\":false,\"text\":\"Sprawl couldn't confirm who is asking.\"}".to_string(),
                 }
                 .replace(['\r', '\n'], " ");
+                if stop.load(Ordering::Acquire) { break; }
                 out.push('\n');
                 *deadline.due.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + REQUEST_LIMIT);
                 if (&*file).write_all(out.as_bytes()).is_ok() {
@@ -305,7 +369,6 @@ fn serve_until(name: &str, stop: &AtomicBool, mut answer: impl FnMut(&str, bool)
             ffi::DisconnectNamedPipe(h);
         }
     }
-    unsafe { ffi::CloseHandle(h) };
     Ok(())
 }
 
@@ -336,6 +399,41 @@ fn a_stopped_server_frees_the_pipes_name() {
     let h = first_instance();
     assert_ne!(h, -1, "free for the next server as soon as the first has stopped");
     unsafe { ffi::CloseHandle(h) };
+}
+
+#[test]
+fn managed_stop_acknowledges_release_even_with_a_request_in_flight() {
+    use std::sync::mpsc::channel;
+    let name = format!(r"\\.\pipe\sprawl-managed-stop-{}", crate::store::nonce());
+    let (entered, running) = channel();
+    let server_name = name.clone();
+    let mut server = Server::spawn_after(None, move |stop| {
+        Server::listen(&server_name, &stop, |_, _, stop| {
+            entered.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            String::new()
+        }).unwrap();
+    });
+    let mut client = {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&name) {
+                break file;
+            }
+            assert!(Instant::now() < until, "the listener never opened its pipe");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    client.write_all(b"fixture\n").unwrap();
+    running.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(server.stop(Duration::from_secs(2)));
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let next = unsafe { ffi::CreateNamedPipeW(wide.as_ptr(), ffi::ACCESS_DUPLEX | ffi::FIRST_INSTANCE, ffi::REJECT_REMOTE, 1, 4096, 4096, 0, std::ptr::null()) };
+    assert_ne!(next, -1, "acknowledgement means a replacement can own the name");
+    unsafe { ffi::CloseHandle(next) };
 }
 
 /// A connection to the app's pipe.
@@ -460,7 +558,7 @@ impl Client {
 
     pub fn ask(mut self, request: &str, until: Instant, cancel: &Arc<AtomicBool>) -> std::io::Result<String> {
         check_time(until, cancel)?;
-        let _watch = Watch::start(Arc::new(Deadline { due: Mutex::new(Some(until)), stop: AtomicBool::new(false), cancel: Some(cancel.clone()) }))?;
+        let _watch = Watch::start(Arc::new(Deadline { due: Mutex::new(Some(until)), cancel: Some(cancel.clone()), ..Deadline::default() }))?;
         let mut line = request.replace(['\r', '\n'], " ");
         line.push('\n');
         let result = (|| {

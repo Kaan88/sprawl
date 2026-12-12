@@ -248,9 +248,12 @@ impl AdvisorPage {
     /// The report changed under the ticks (duplicates, growth): the list made again, the ticks
     /// bound to the report as it is, what the "up to" ones free measured.
     fn report_changed(&mut self) {
+        self.report_revision = self.report_revision.wrapping_add(1);
         self.rebuild_list();
         self.ticks_owed = true;
-        self.bind_report_ticks();
+        if self.visible {
+            self.bind_report_ticks();
+        }
     }
 
     // ---- a second click that ticks -----------------------------------------------------------
@@ -308,6 +311,7 @@ impl AdvisorPage {
                 if let Some(r) = self.report.as_mut() {
                     r.findings[i] = g;
                 }
+                self.report_revision = self.report_revision.wrapping_add(1);
                 self.cl.borrow_mut().cleanup.tick_forced(key);
                 self.accept_context();
                 self.rebuild_list();
@@ -492,8 +496,8 @@ impl AdvisorPage {
     /// Growth and the space the scan can't see, taken in as the worker reads them. True when the
     /// page changed.
     pub(super) fn poll_extras(&mut self) -> bool {
-        // taken only while the tab is on screen, as a report is: it rebinds the ticks
-        if !self.visible {
+        // The live bridge also publishes growth findings from a hidden Advisor.
+        if self.blocked.is_some() || !self.visible && !self.mcp_live {
             return false;
         }
         let Some(e) = self.extras.as_mut() else { return false };

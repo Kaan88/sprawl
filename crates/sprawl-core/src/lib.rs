@@ -856,8 +856,45 @@ pub fn treemap(tree: &Tree, start: usize, bounds: Rect, min_side: f64, max_tiles
 }
 
 #[cfg(test)]
+pub(crate) struct TestCleanup(crate::local::OwnedDir);
+
+#[cfg(test)]
+impl TestCleanup {
+    pub(crate) fn isolate(path: &mut std::path::PathBuf) -> Self {
+        let name = path.file_name().expect("fixture name").to_os_string();
+        let owned = crate::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-test").unwrap();
+        *path = owned.path().join(name);
+        Self(owned)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = self.0.path();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_fixture_leaves_existing_names_and_cleans_up_on_panic() {
+        let parent = local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-guard-test").unwrap();
+        let original = parent.path().join("fixture");
+        std::fs::write(&original, b"untouched").unwrap();
+        let mut fixture = original.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TestCleanup::isolate(&mut fixture);
+            std::fs::create_dir(&fixture).unwrap();
+            std::fs::write(fixture.join("child"), b"fixture").unwrap();
+            panic!("exercise cleanup on unwind");
+        }));
+        assert!(result.is_err());
+        assert!(!fixture.parent().unwrap().exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"untouched");
+    }
 
     fn vol_tree(volumes: &[(&str, u64)]) -> Tree {
         let volumes = volumes.iter().map(|(p, v)| (PathBuf::from(p), *v)).collect();
@@ -943,7 +980,8 @@ mod tests {
 
     #[test]
     fn scan_totals_and_stats() {
-        let dir = std::env::temp_dir().join(format!("sprawl-core-test-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-core-test-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup::isolate(&mut dir);
         let sub = dir.join("sub");
         fs::create_dir_all(&sub).unwrap();
         fs::write(dir.join("a.txt"), vec![0u8; 100]).unwrap();
@@ -979,7 +1017,6 @@ mod tests {
         let area: f64 = tiles.iter().map(|t| t.rect.area()).sum();
         assert!(close(area, 4500.0));
 
-        // Leaves the temp folder in place: deleting is left to the system's temp cleanup.
     }
 
     #[test]
@@ -1007,7 +1044,8 @@ mod tests {
 
     #[test]
     fn scan_many_and_subtree() {
-        let base = std::env::temp_dir().join(format!("sprawl-core-many-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("sprawl-core-many-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup::isolate(&mut base);
         let (a, b) = (base.join("a"), base.join("b"));
         fs::create_dir_all(a.join("inner")).unwrap();
         fs::create_dir_all(&b).unwrap();
