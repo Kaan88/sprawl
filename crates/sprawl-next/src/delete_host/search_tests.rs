@@ -169,6 +169,31 @@ fn notice(n: &Next) -> &str {
 }
 
 #[test]
+fn search_delete_and_free_space_wipe_keep_each_others_busy_refusals() {
+    let fx = Fixture::new(&[("item.bin", b"keep")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    n.page.toggle_all();
+    n.delete_command(true);
+    assert!(n.page.deleting.card());
+    let scene = n.wipe_scene();
+    assert_eq!(n.page.deleting.wipe_busy(&scene).as_deref(), Some(md::CHECKING));
+    until(&mut n, |n| n.page.deleting.modal());
+    assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Other { .. })));
+    assert!(n.page.deleting.modals.front().unwrap().two_buttons());
+
+    let (_tx, result) = mpsc::channel();
+    n.page.deleting.wipe = Some(crate::wiping::Run {
+        letter: "E:".into(), stop: Arc::default(), close_after: false, result,
+        cleanup: Default::default(), pending: None, mount_cleanup: Default::default(),
+    });
+    click_yes(&mut n);
+    assert!(n.page.deleting.run.is_none());
+    assert!(n.page.deleting.wipe.is_some());
+    assert_eq!(notice(&n), md::BUSY);
+    assert!(fx.files.join("item.bin").is_file());
+}
+
+#[test]
 fn live_drive_folder_and_picked_child_are_one_review_and_confirmed_gone_results_leave_search() {
     let fx = Fixture::new(&[(r"item-folder\item-child.bin", b"test"), ("item-other.bin", b"abc")], false);
     let place = fx.place(false);
@@ -304,7 +329,7 @@ fn changed_metadata_missing_and_reparse_targets_are_left_out_of_the_review() {
         assert!(text.contains(why), "{text}");
     }
     assert!(text.contains("Delete this file") && text.contains("item-ok"), "{text}");
-    n.delete_answer(Btn::No);
+    n.answer_delete_sheet(Btn::No, true, |_, _| panic!("cancelling Delete must not close the window"));
     assert!(fx.files.join("item-ok").exists());
 }
 

@@ -166,7 +166,7 @@ impl Next {
         if let Some(foot) = self.page.deleting.foot.take() {
             self.page.said = (!foot.is_empty()).then_some(foot);
         }
-        let running = self.page.deleting.run.is_some();
+        let running = self.page.deleting.is_running();
         if running != self.delete_file_op {
             self.delete_file_op = running;
             if let Some(b) = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body()) {
@@ -233,27 +233,18 @@ impl Next {
         }
     }
 
-    fn delete_answer(&mut self, btn: Btn) {
-        if matches!(self.page.deleting.modals.front(), Some(Modal::Other { .. })) {
-            let Some(Modal::Other { review, .. }) = self.page.deleting.modals.pop_front() else { unreachable!() };
-            if btn == Btn::Yes {
-                let scene = self.delete_scene_for_scan(false);
-                let why = self.page.deleting.busy(&scene)
-                    .or_else(|| self.page.search_mutation_refusal(&review.selection).map(str::to_owned))
-                    .or_else(|| search_delete::overlap_refusal(&self.page, &review));
-                if let Some(why) = why {
-                    self.page.deleting.notice("Not deleted", &why);
-                } else {
-                    self.page.clear_picks();
-                    self.page.cursor = None;
-                    self.page.deleting.start_other(&scene, *review, self.page.places.clone());
-                }
-            }
+    fn confirm_other_delete(&mut self, review: search_delete::Review) {
+        let scene = self.delete_scene_for_scan(false);
+        let why = self.page.deleting.busy(&scene)
+            .or_else(|| self.page.search_mutation_refusal(&review.selection).map(str::to_owned))
+            .or_else(|| search_delete::overlap_refusal(&self.page, &review));
+        if let Some(why) = why {
+            self.page.deleting.notice("Not deleted", &why);
         } else {
-            let scene = self.delete_scene();
-            self.page.deleting.answer(&scene, btn);
+            self.page.clear_picks();
+            self.page.cursor = None;
+            self.page.deleting.start_other(&scene, review, self.page.places.clone());
         }
-        self.delete_settle();
     }
 
     /// Esc while a check runs cancels it (1.0.16's `stop_scan`); leaving the tab does too.
@@ -278,9 +269,8 @@ impl Next {
             }
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
-                self.delete_answer(btn);
                 self.page.delete_bar.cancel();
-                self.delete_settle();
+                self.answer_delete_sheet(btn, !is_escape(event), |next, out| next.settings_outcome(cx, out));
             }
             cx.request_redraw_all();
             return true;
@@ -317,11 +307,36 @@ impl Next {
         }
     }
 
+    pub(crate) fn answer_delete_sheet(&mut self, btn: Btn, acknowledged: bool, effect: impl FnOnce(&mut Self, crate::settings_page::Outcome)) {
+        if matches!(self.page.deleting.modals.front(), Some(Modal::Recovery { .. })) {
+            if let Some(Modal::Recovery { ack, .. }) = self.page.deleting.modals.pop_front() {
+                if acknowledged && btn == Btn::No { self.acknowledge_wipe_recovery(ack); }
+            }
+            return;
+        }
+        if matches!(self.page.deleting.modals.front(), Some(Modal::Other { .. })) {
+            let Some(Modal::Other { review, .. }) = self.page.deleting.modals.pop_front() else { unreachable!() };
+            if btn == Btn::Yes {
+                self.confirm_other_delete(*review);
+            }
+            self.delete_settle();
+            return;
+        }
+        let scene = if matches!(self.page.deleting.modals.front(), Some(Modal::ConfirmWipe { .. })) {
+            self.wipe_scene()
+        } else {
+            self.delete_scene()
+        };
+        let close = self.page.deleting.answer(&scene, btn);
+        self.delete_settle();
+        self.close_after_operation(close, effect);
+    }
+
     /// An event on the sheet: the button it answers, if any. `double_click`: the system's
     /// double-click time (a press within it of the sheet's first drawing is not counted).
     pub(crate) fn delete_sheet_event(&mut self, event: &Event, now: Instant, double_click: std::time::Duration) -> Option<Btn> {
         let m = self.page.deleting.modals.front_mut()?;
-        let two = matches!(m, Modal::Confirm { .. } | Modal::Other { .. });
+        let two = m.two_buttons();
         let ui = m.ui();
         // the words' scroll bar first
         let (bars, mut vp) = crate::delete_draw::sheet_bars(ui);
@@ -372,6 +387,7 @@ pub(crate) fn is_escape(event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deleting::Modal;
     use crate::{find, Marks, Page};
     use sprawl_shell::settings::Settings;
     use std::sync::atomic::AtomicBool;
@@ -455,7 +471,7 @@ mod tests {
         assert_eq!(n.delete_sheet_event(&Event::Press { x, y, button: Button::Left, clicks: 1 }, now, dc), None);
         let btn = n.delete_sheet_event(&Event::Release { x, y, button: Button::Left }, now, dc);
         assert_eq!(btn, Some(Btn::Yes));
-        n.delete_answer(Btn::Yes);
+        n.answer_delete_sheet(Btn::Yes, true, |_, _| panic!("Delete confirmation must not close the window"));
     }
 
     /// While a Delete runs, the Cleaners tab's shared page is told (its ticks frozen, no

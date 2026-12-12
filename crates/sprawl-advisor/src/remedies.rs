@@ -458,99 +458,196 @@ fn shrink_record() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sprawl").join("shrink-attached.txt"))
 }
 
-/// The record, open in the Sprawl that wrote it for as long as that Sprawl runs: another Sprawl
-/// starting meanwhile can't open it alone, so it leaves the record (and the user) alone.
-static SHRINK_HELD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+const SHRINK_LOCK: &str = "shrink-attached.lock";
+const SHRINK_RECORD_LIMIT: u64 = 64 * 1024;
 
-/// The record's lines that can be a disk file's path: `X:\...`, nothing else (never a share, a
-/// device or a pipe: the record lies where any program of this account can write).
-fn shrink_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| {
-            let b = l.as_bytes();
-            b.len() > 3 && b.len() < 1024 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !l[2..].contains([':', '"', '*', '?', '<', '>', '|', '\0']) && !l.contains(r"\\")
-        })
-        .map(str::to_string)
-        .take(32)
-        .collect()
-}
-
-fn shrink_rewrite(record: &Path, lines: &[String], held: &mut Option<std::fs::File>) {
-    use std::os::windows::fs::OpenOptionsExt;
-    *held = None;
-    if lines.is_empty() {
-        let _ = crate::remove_local(record);
-        return;
+/// Check the raw components before Windows can normalize them, even if the drive is offline.
+fn shrink_line(line: &str) -> Option<PathBuf> {
+    let b = line.as_bytes();
+    if b.len() <= 3 || b.len() >= 1024 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\'
+        || line[3..].contains([':', '"', '*', '?', '<', '>', '|', '/'])
+        || line[3..].split('\\').any(|part| part.is_empty() || part.ends_with(['.', ' '])
+            || part.chars().any(char::is_control) || part.encode_utf16().count() > 255) {
+        return None;
     }
-    let _ = crate::write_local(record, lines.join("\r\n").as_bytes(), true);
-    // shared in full: only an open that asks to be alone (the next start's) is refused
-    *held = std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(0x0020_0000).open(record).ok();
+    let path = PathBuf::from(line);
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vhdx") || ext.eq_ignore_ascii_case("vhd")).then_some(path)
 }
 
-fn shrink_read(record: &Path) -> Vec<String> {
-    use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
+fn shrink_paths(file: &std::fs::File) -> std::io::Result<Vec<PathBuf>> {
+    use std::io::{self, Read};
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "The shrink record is malformed");
     let mut text = String::new();
-    if let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(0x0020_0000).open(record) {
-        if f.metadata().is_ok_and(|m| m.is_file()) {
-            let _ = f.take(64 * 1024).read_to_string(&mut text);
+    file.take(SHRINK_RECORD_LIMIT + 1).read_to_string(&mut text)?;
+    if text.is_empty() || text.len() as u64 > SHRINK_RECORD_LIMIT || text.lines().count() > 32 {
+        return Err(malformed());
+    }
+    text.lines().map(|line| shrink_line(line).ok_or_else(malformed)).collect()
+}
+
+fn shrink_file(dir: &sprawl_core::local::Directory, name: &str) -> std::io::Result<std::fs::File> {
+    use sprawl_core::local::{Disposition, Kind, DELETE, READ_DATA};
+    dir.open_in(name, READ_DATA | DELETE, 0, Disposition::Open, Kind::File, true)
+}
+
+fn write_shrink_paths(record: &Path, paths: &[PathBuf], replace: bool) -> std::io::Result<()> {
+    let lines = paths.iter().map(|path| path.to_str()).collect::<Option<Vec<_>>>()
+        .ok_or_else(|| std::io::Error::other("The shrink record has an invalid disk path"))?;
+    crate::write_local(record, lines.join("\r\n").as_bytes(), replace)
+}
+
+/// Held by the job as well as its caller, so delayed teardown keeps the record protected.
+pub(crate) struct ShrinkRun {
+    file: std::fs::File,
+    _lock: std::fs::File,
+    _dir: sprawl_core::local::Directory,
+    record: PathBuf,
+    paths: Vec<PathBuf>,
+    index: usize,
+    pub recorded_before: bool,
+}
+
+impl ShrinkRun {
+    pub fn retire(mut self) -> std::io::Result<()> {
+        self.paths.remove(self.index);
+        if self.paths.is_empty() {
+            return sprawl_core::local::dispose(&self.file);
         }
+        // Both writers and recovery take the sidecar first. Keep it across publication.
+        drop(self.file);
+        write_shrink_paths(&self.record, &self.paths, true)
     }
-    shrink_lines(&text)
 }
 
-/// Record that a shrink of `path` starts. True when the record already named it: an earlier
-/// shrink in this Sprawl left it attached, or couldn't say.
 #[cfg_attr(test, allow(dead_code))]
-pub(crate) fn shrink_begins(path: &Path) -> bool {
-    let Some(record) = shrink_record() else { return false };
-    let Ok(mut held) = SHRINK_HELD.lock() else { return false };
-    let me = path.display().to_string();
-    let mut lines = shrink_read(&record);
-    let was = lines.iter().any(|l| l.eq_ignore_ascii_case(&me));
-    if !was {
-        lines.push(me);
-    }
-    shrink_rewrite(&record, &lines, &mut held);
-    was
+pub(crate) fn prepare_shrink(path: &Path) -> std::io::Result<ShrinkRun> {
+    let record = shrink_record().ok_or_else(|| std::io::Error::other("Sprawl's local data folder was not found"))?;
+    prepare_shrink_at(&record, path)
 }
 
-/// The shrink of `path` is over. Its line goes only when the disk is known to be detached;
-/// lines of other disks stay.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn shrink_ended(path: &Path, detached: bool) {
-    if !detached {
-        return;
+pub(crate) fn prepare_shrink_at(record: &Path, path: &Path) -> std::io::Result<ShrinkRun> {
+    use sprawl_core::local::{Disposition, Kind, READ_DATA};
+    let invalid = || std::io::Error::other("The disk path cannot be stored in the shrink record");
+    let disk = path.to_str().and_then(shrink_line).ok_or_else(invalid)?;
+    let dir = crate::held_dir(record.parent().ok_or_else(invalid)?)?;
+    let name = record.file_name().and_then(|name| name.to_str()).ok_or_else(invalid)?;
+    let lock = dir.open_in(SHRINK_LOCK, READ_DATA, 0, Disposition::OpenOrCreate, Kind::File, true)?;
+    let old = match shrink_file(&dir, name) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut paths = old.as_ref().map(shrink_paths).transpose()?.unwrap_or_default();
+    let index = paths.iter().position(|old| old.as_os_str() == disk.as_os_str());
+    let recorded_before = index.is_some();
+    let index = index.unwrap_or(paths.len());
+    if !recorded_before {
+        if paths.len() == 32 { return Err(std::io::Error::other("The shrink record is full")); }
+        paths.push(disk);
     }
-    let Some(record) = shrink_record() else { return };
-    let Ok(mut held) = SHRINK_HELD.lock() else { return };
-    let me = path.display().to_string();
-    let lines: Vec<String> = shrink_read(&record).into_iter().filter(|l| !l.eq_ignore_ascii_case(&me)).collect();
-    shrink_rewrite(&record, &lines, &mut held);
+    let replace = old.is_some();
+    drop(old);
+    write_shrink_paths(record, &paths, replace)?;
+    let file = shrink_file(&dir, name)?;
+    if shrink_paths(&file)? != paths {
+        return Err(std::io::Error::other("The published shrink record changed"));
+    }
+    Ok(ShrinkRun { file, _lock: lock, _dir: dir, record: record.to_path_buf(), paths, index, recorded_before })
 }
 
 /// At start: the disk files an earlier Sprawl's shrink never finished with that are still held
-/// (so probably still attached). The record is removed either way, so it is said once; a record
-/// another running Sprawl holds is that Sprawl's, and is left as it is.
+/// (so probably still attached). A valid record is retired through its exclusive handle.
+/// An unreadable record or one another Sprawl still holds is left in place.
 pub fn shrink_left_attached() -> Vec<PathBuf> {
-    use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
-    let Some(record) = shrink_record() else { return Vec::new() };
-    // alone, and as itself (never through a link)
-    let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(0x0020_0000).open(&record) else { return Vec::new() };
-    let mut text = String::new();
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        let _ = (&f).take(64 * 1024).read_to_string(&mut text);
+    shrink_record().map_or_else(Vec::new, |record| shrink_left_attached_at(&record))
+}
+
+/// An interrupted shrink record held until the window's notice is acknowledged.
+pub struct ShrinkRecovery {
+    file: std::fs::File,
+    _lock: Option<std::fs::File>,
+    unverified: bool,
+    pub disks: Vec<PathBuf>,
+}
+
+impl ShrinkRecovery {
+    pub fn acknowledge(self) -> std::io::Result<()> {
+        if self.unverified { return Ok(()); }
+        sprawl_core::local::dispose(&self.file)
     }
-    drop(f);
-    let _ = crate::remove_local(&record);
-    shrink_lines(&text)
-        .into_iter()
-        .map(PathBuf::from)
-        .filter(|p| sprawl_core::local::lexical(p).is_ok())
-        .filter(|p| matches!(std::fs::OpenOptions::new().read(true).share_mode(0).open(p), Err(e) if matches!(e.raw_os_error(), Some(32 | 33))))
-        .collect()
+}
+
+pub fn review_shrink_recovery() -> Option<ShrinkRecovery> {
+    review_shrink_recovery_at(&shrink_record()?)
+}
+
+fn review_shrink_recovery_at(path: &Path) -> Option<ShrinkRecovery> {
+    let recovery = read_shrink_recovery(path, probe_shrink_disk)?;
+    if recovery.disks.is_empty() {
+        let _ = recovery.acknowledge();
+        return None;
+    }
+    Some(recovery)
+}
+
+fn shrink_left_attached_at(record: &Path) -> Vec<PathBuf> {
+    shrink_left_attached_with(record, |review| review.acknowledge())
+}
+
+fn shrink_left_attached_with(record: &Path, acknowledge: impl FnOnce(ShrinkRecovery) -> std::io::Result<()>) -> Vec<PathBuf> {
+    let Some(mut review) = read_shrink_recovery(record, probe_shrink_disk) else { return Vec::new() };
+    let disks = std::mem::take(&mut review.disks);
+    if let Err(e) = acknowledge(review) { eprintln!("Sprawl couldn't retire the shrink record ({e})."); }
+    disks
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShrinkDisk { Settled, Held, Unverified }
+
+fn read_shrink_recovery(record: &Path, mut probe: impl FnMut(&Path) -> ShrinkDisk) -> Option<ShrinkRecovery> {
+    use sprawl_core::local::{self, Disposition, Kind, READ_DATA};
+    crate::require_write().ok()?;
+    let dir = local::directory(record.parent()?).ok()?;
+    let lock = match dir.open_in(SHRINK_LOCK, READ_DATA, 0, Disposition::Open, Kind::File, true) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let file = shrink_file(&dir, record.file_name()?.to_str()?).ok()?;
+    let mut held = Vec::new();
+    let mut unverified = false;
+    for disk in shrink_paths(&file).ok()? {
+        match probe(&disk) {
+            ShrinkDisk::Settled => {}
+            ShrinkDisk::Held => held.push(disk),
+            ShrinkDisk::Unverified => unverified = true,
+        }
+    }
+    Some(ShrinkRecovery { file, _lock: lock, unverified, disks: held })
+}
+
+fn probe_shrink_disk(disk: &Path) -> ShrinkDisk {
+    use sprawl_core::local::{self, Disposition, Kind, READ_DATA};
+    probe_shrink_disk_with(
+        || local::directory(disk.parent().unwrap_or(disk)),
+        |parent| parent.open_in(disk.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+            READ_DATA, 0, Disposition::Open, Kind::File, false),
+    )
+}
+
+fn probe_shrink_disk_with<D, F>(open_parent: impl FnOnce() -> std::io::Result<D>, open_disk: impl FnOnce(D) -> std::io::Result<F>) -> ShrinkDisk {
+    use std::io::ErrorKind::NotFound;
+    match open_parent() {
+        Ok(parent) => match open_disk(parent) {
+            Ok(_) => ShrinkDisk::Settled,
+            Err(e) if e.kind() == NotFound => ShrinkDisk::Settled,
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => ShrinkDisk::Held,
+            Err(_) => ShrinkDisk::Unverified,
+        },
+        Err(e) if e.kind() == NotFound => ShrinkDisk::Settled,
+        Err(_) => ShrinkDisk::Unverified,
+    }
 }
 
 pub(crate) fn absence_probe(names: &str) -> String { format!("Get-Process {names} -ErrorAction Ignore") }
@@ -1972,9 +2069,127 @@ mod shrink_tests {
     /// plain `X:\` paths are read from it, never a share, a device or a pipe.
     #[test]
     fn the_record_of_attached_disks_takes_only_plain_drive_paths() {
-        let text = "C:\\Users\\a\\ext4.vhdx\r\n\\\\server\\share\\x.vhdx\r\n\\\\.\\pipe\\x\r\n\\\\?\\C:\\x.vhdx\r\nrelative.vhdx\r\nC:\\a\\\\b.vhdx\r\nC:\\a:stream\r\n  D:\\G\u{f6}khan\\data.vhdx  \r\n\r\n";
-        assert_eq!(shrink_lines(text), ["C:\\Users\\a\\ext4.vhdx", "D:\\G\u{f6}khan\\data.vhdx"]);
-        assert!(shrink_lines("").is_empty());
+        for path in [r"\\server\share\x.vhdx", r"\\.\pipe\x", r"\\?\C:\x.vhdx",
+            r"relative.vhdx", r"C:\a\\b.vhdx", r"C:\a:stream", "", r"C:\a\..\b.vhdx", r"C:\missing.vhdx\"] {
+            assert!(shrink_line(path).is_none(), "{path}");
+        }
+        assert!(shrink_line(r"C:\Users\a\ext4.vhdx").is_some());
+    }
+
+    #[test]
+    fn startup_leaves_a_live_shrink_record_and_reports_only_held_disks_afterward() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-recovery").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let attached = temp.path().join("attached.vhdx");
+        let detached = temp.path().join("detached.vhdx");
+        let missing = temp.path().join("missing.vhdx");
+        std::fs::write(&record, format!("{}\r\n{}\r\n{}", attached.display(), detached.display(), missing.display())).unwrap();
+        std::fs::write(&attached, b"held fixture").unwrap();
+        std::fs::write(&detached, b"unheld fixture").unwrap();
+        let live_record = std::fs::OpenOptions::new().read(true).share_mode(7).open(&record).unwrap();
+        let attached_hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&attached).unwrap();
+        assert!(shrink_left_attached_at(&record).is_empty());
+        assert!(record.is_file());
+        drop(live_record);
+
+        assert_eq!(shrink_left_attached_at(&record), [attached]);
+        assert!(!record.exists());
+        assert!(shrink_left_attached_at(&record).is_empty());
+        drop(attached_hold);
+    }
+
+    #[test]
+    fn startup_leaves_unrecognized_or_incomplete_shrink_records_intact() {
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-record").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let disk = temp.path().join("fixture.vhdx");
+        for contents in [Vec::new(), vec![0xff], vec![b'x'; 64 * 1024 + 1],
+            format!("{}\r\nunrelated contents", disk.display()).into_bytes(),
+            format!("{}", temp.path().join("notes.txt").display()).into_bytes(),
+            format!("{}\\", disk.display()).into_bytes(),
+        ] {
+            std::fs::write(&record, &contents).unwrap();
+            assert!(shrink_left_attached_at(&record).is_empty());
+            assert_eq!(std::fs::read(&record).unwrap(), contents);
+        }
+        let original = temp.path().join("other-name");
+        std::fs::write(&record, disk.to_str().unwrap()).unwrap();
+        std::fs::hard_link(&record, &original).unwrap();
+        assert!(shrink_left_attached_at(&record).is_empty());
+        assert!(record.is_file() && original.is_file());
+        std::fs::remove_file(original).unwrap();
+    }
+
+    #[test]
+    fn startup_preserves_an_invalid_leaf_even_when_its_parent_is_missing() {
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-invalid-leaf").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let missing = temp.path().join("missing");
+        let utf16_name = |count| format!("{}.vhdx", "📀".repeat(count));
+        assert!(shrink_line(missing.join(utf16_name(125)).to_str().unwrap()).is_some());
+        for name in ["bad\tleaf.vhdx".into(), "bad\u{7f}leaf.vhdx".into(), utf16_name(126)] {
+            let text = missing.join(name).to_str().unwrap().to_owned();
+            std::fs::write(&record, &text).unwrap();
+            assert!(review_shrink_recovery_at(&record).is_none());
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn shrink_notice_keeps_its_exact_record_until_acknowledged() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-notice").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let disk = temp.path().join("held.vhdx");
+        std::fs::write(&record, disk.to_str().unwrap()).unwrap();
+        std::fs::write(&disk, b"fixture").unwrap();
+        let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&disk).unwrap();
+        let review = review_shrink_recovery_at(&record).unwrap();
+        assert_eq!(review.disks, [disk]);
+        assert!(std::fs::rename(&record, temp.path().join("replacement")).is_err());
+        drop(review);
+        assert!(record.is_file());
+        review_shrink_recovery_at(&record).unwrap().acknowledge().unwrap();
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn an_unavailable_disk_does_not_hide_another_and_keeps_the_record() {
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-offline").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let offline = temp.path().join("offline.vhdx");
+        let attached = temp.path().join("attached.vhdx");
+        let text = format!("{}\r\n{}", offline.display(), attached.display());
+        std::fs::write(&record, &text).unwrap();
+        let review = read_shrink_recovery(&record, |path| {
+            assert!(path == offline || path == attached);
+            if path == offline { ShrinkDisk::Unverified } else { ShrinkDisk::Held }
+        }).unwrap();
+        assert_eq!(review.disks, [attached]);
+        review.acknowledge().unwrap();
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), text);
+    }
+
+    #[test]
+    fn a_sharing_error_only_indicates_attachment_at_the_leaf() {
+        let sharing = || std::io::Error::from_raw_os_error(32);
+        assert_eq!(probe_shrink_disk_with::<(), ()>(|| Err(sharing()), |_| panic!("no parent opened")), ShrinkDisk::Unverified);
+        assert_eq!(probe_shrink_disk_with(|| Ok(()), |_| Err::<(), _>(sharing())), ShrinkDisk::Held);
+    }
+
+    #[test]
+    fn winui_still_reports_held_disks_when_retiring_the_record_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-disposition").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let disk = temp.path().join("held.vhdx");
+        std::fs::write(&record, disk.to_str().unwrap()).unwrap();
+        std::fs::write(&disk, b"fixture").unwrap();
+        let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&disk).unwrap();
+        let disks = shrink_left_attached_with(&record, |_| Err(std::io::Error::other("fixture disposition failure")));
+        assert_eq!(disks, [disk]);
+        assert!(record.is_file());
     }
 
     fn disk_finding(path: &Path, bytes: u64, id: &str) -> Finding {

@@ -978,9 +978,15 @@ fn system_cipher_args(review: &WipeReview, system: &SystemVolume, env_drive: Opt
 
 /// Do not create a directory, touch normal profile paths, or detach anything in screenshot mode.
 pub fn sweep_wipe_mounts() {
-    if ensure_wipe_allowed().is_err() { return; }
+    let _ = sweep_wipe_mounts_report();
+}
+
+pub fn sweep_wipe_mounts_report() -> Vec<String> {
+    if ensure_wipe_allowed().is_err() { return Vec::new(); }
     let system = wipe_mount::system_volume().ok();
-    wipe_mount::sweep(wipe_data_dir().ok().as_deref(), system.as_ref());
+    let mut unresolved = Vec::new();
+    wipe_mount::sweep(wipe_data_dir().ok().as_deref(), system.as_ref(), |path, error| unresolved.push(mount_left_note(path, error)));
+    unresolved
 }
 
 /// What a wipe finds before it starts: the coordination marker and cipher's scratch path.
@@ -1040,6 +1046,33 @@ pub struct Wiped {
 /// Wipe the approved volume: directly for the running Windows volume, privately mounted for
 /// everything else. A failed system check never falls back to a mount or a different letter.
 pub fn wipe_free_space(review: &WipeReview, data: &Path, stop: &AtomicBool) -> Wiped {
+    wipe_free_space_with_pin(review, data, stop, (), MountCleanup::default())
+}
+
+/// A private mount's cleanup can finish after the worker returns. The window reads this
+/// after the job has released its pin.
+#[derive(Clone, Default)]
+pub struct MountCleanup(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl MountCleanup {
+    pub fn take_note(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn remember(&self, note: String) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn fixture_note(&self, note: String) {
+        self.remember(note);
+    }
+}
+
+/// The caller's pin remains with the native cipher job until Windows confirms it is empty.
+/// It is released after the marker and private mount guards held by the job.
+pub fn wipe_free_space_with_pin(review: &WipeReview, data: &Path, stop: &AtomicBool, pin: impl Send + Sync + 'static, cleanup: MountCleanup) -> Wiped {
     if let Err(why) = ensure_wipe_allowed() { return not_wiped(why); }
     let plan = match wipe_plan(review, data) {
         Ok(plan) => plan,
@@ -1048,15 +1081,15 @@ pub fn wipe_free_space(review: &WipeReview, data: &Path, stop: &AtomicBool) -> W
     if review.uses_system_drive() {
         let check = || system_cipher_args(review, &wipe_mount::system_volume()?, std::env::var_os("SystemDrive").as_deref());
         return wipe_system_in(review, plan, stop, check, |_, marker, pins| {
-            crate::clean::run_wipe_cipher(check, stop, pins, &marker.pins().collect::<Vec<_>>())
+            crate::clean::run_wipe_cipher(check, stop, crate::clean::ToolPins::hold((pins, pin)), &marker.pins().collect::<Vec<_>>())
         });
     }
     let system = wipe_mount::system_volume().ok();
-    wipe_free_in(review, plan, stop, || NativeMount::prepare(data, system.as_ref(), &review.volume),
+    wipe_free_in_tracked(review, plan, stop, cleanup, || NativeMount::prepare(data, system.as_ref(), &review.volume),
         |mount, args, marker, pins| {
             let mut share = mount.pins();
             share.extend(marker.pins());
-            crate::clean::run_wipe_cipher(|| Ok(args.to_owned()), stop, pins, &share)
+            crate::clean::run_wipe_cipher(|| Ok(args.to_owned()), stop, crate::clean::ToolPins::hold((pins, pin)), &share)
         })
 }
 
@@ -1092,7 +1125,7 @@ fn wipe_system_in(review: &WipeReview, plan: WipePlan, stop: &AtomicBool,
 
 struct MountGuard<M: Mount> {
     mount: M,
-    cleanup_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    cleanup_error: MountCleanup,
 }
 
 impl<M: Mount> Drop for MountGuard<M> {
@@ -1100,12 +1133,20 @@ impl<M: Mount> Drop for MountGuard<M> {
         if let Err(e) = self.mount.cleanup() {
             let note = mount_left_note(self.mount.path(), &e);
             eprintln!("{note}");
-            *self.cleanup_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+            self.cleanup_error.remember(note);
         }
     }
 }
 
+#[cfg(test)]
 fn wipe_free_in<M: Mount>(review: &WipeReview, plan: WipePlan, stop: &AtomicBool,
+    prepare: impl FnOnce() -> std::io::Result<M>,
+    run: impl FnOnce(&M, &str, &MarkerHold, crate::clean::ToolPins) -> crate::clean::Outcome,
+) -> Wiped {
+    wipe_free_in_tracked(review, plan, stop, MountCleanup::default(), prepare, run)
+}
+
+fn wipe_free_in_tracked<M: Mount>(review: &WipeReview, plan: WipePlan, stop: &AtomicBool, cleanup_error: MountCleanup,
     prepare: impl FnOnce() -> std::io::Result<M>,
     run: impl FnOnce(&M, &str, &MarkerHold, crate::clean::ToolPins) -> crate::clean::Outcome,
 ) -> Wiped {
@@ -1113,7 +1154,6 @@ fn wipe_free_in<M: Mount>(review: &WipeReview, plan: WipePlan, stop: &AtomicBool
         Ok(h) => h,
         Err(why) => return not_wiped(why),
     };
-    let cleanup_error = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mount = match prepare() {
         Ok(mount) => mount,
         Err(e) => return not_wiped(format!("Sprawl couldn't prepare a private mount for the reviewed volume ({e}).")),
@@ -1144,7 +1184,7 @@ fn wipe_free_in<M: Mount>(review: &WipeReview, plan: WipePlan, stop: &AtomicBool
             wipe_finished(outcome, &plan.scratch)
         }
     };
-    if let Some(note) = cleanup_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(note) = cleanup_error.take_note() {
         result.outcome.notes.push(note);
     }
     result
@@ -1785,6 +1825,26 @@ mod tests {
         let note = result.outcome.notes.iter().find(|n| n.contains("private mount")).expect("the failed detach is said");
         assert!(note.contains("detach fixture failed") && note.contains("mount-1-2-3"), "{note}");
         assert!(note.contains("don't delete or empty that folder yourself") && note.contains("what the volume holds goes with it"), "{note}");
+    }
+
+    #[test]
+    fn a_deferred_detach_failure_is_available_after_the_worker_returns() {
+        let base = temp("wipe-mount-deferred");
+        let review = fixture_review(1);
+        let plan = wipe_plan_in(base.join("wipe-E.txt"), &base);
+        let cleanup = MountCleanup::default();
+        let mut held = None;
+        let result = wipe_free_in_tracked(&review, plan, &AtomicBool::new(false), cleanup.clone(),
+            || Ok(FakeMount { fail_cleanup: true, ..FakeMount::new(review.volume.clone(), Trace::default()) }),
+            |_, _, _, pins| {
+                held = Some(pins);
+                crate::clean::Outcome { tool_unconfirmed: true, ..Default::default() }
+            });
+        assert!(result.outcome.notes.iter().all(|note| !note.contains("detach fixture failed")));
+        assert!(cleanup.take_note().is_none());
+        drop(held);
+        assert!(cleanup.take_note().is_some_and(|note| note.contains("detach fixture failed")));
+        assert!(cleanup.take_note().is_none());
     }
 
     /// Review P2-2: a stopped wipe that left cipher's folder says what the folder is (the

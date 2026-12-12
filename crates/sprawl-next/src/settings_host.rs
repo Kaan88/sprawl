@@ -103,16 +103,13 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
 }
 
 /// What the page shows of the system, from what the window already has (the fixed drives it
-/// read on its thread after the first frame) and from the machine, read only: the AI provider,
-/// whether a key is saved for it, the five administrator permissions. Explorer's menu is read
+/// read on its thread after the first frame) and from the machine, read only: the five
+/// administrator permissions. Explorer's menu is read
 /// by the caller, through the window's [`MenuIo`](settings_data::MenuIo). A picture uses
 /// [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
     env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
-    env.ai = sprawl_advisor::config::AiConfig::load();
-    // read only: `has_key` would move a key kept under the app's old name
-    env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
     // the registry backups, read once here as 1.0.16 reads them when the page shows them (never
     // in a run that reads none of the user's)
     env.backups = (!crate::clean_flow::process_sealed()).then(sprawl_advisor::regclean::backups);
@@ -414,6 +411,12 @@ impl Next {
             body.hide();
         }
         let mut env = env(&self.page);
+        env.ai_io = env.ai_io.or(self.ai_io);
+        // the Keep list as the Advisor's memory has it (read now, when no read has: 1.0.16's
+        // `memory_ready`); a picture's stand-ins stay
+        if env.kept.is_none() {
+            env.kept = self.keep_list();
+        }
         if let Some(status) = self.community_status() {
             env.community_status = status;
         }
@@ -442,6 +445,9 @@ impl Next {
             sp.draft.history.base = sprawl_advisor::history::base_dir();
             sp.draft.history.wake = self.history_disk_wake.clone();
         }
+        if let Some(proxy) = self.proxy.clone() {
+            sp.ai_wake = Some(std::sync::Arc::new(move || { proxy.send(Msg::SettingsAi); }));
+        }
         self.settings_open = Some(sp);
         self.load_settings_keep_list();
         self.settings_alert_read_id += 1;
@@ -458,20 +464,24 @@ impl Next {
         self.page.slots.get(self.page.tab).is_some_and(|s| s.sheet_open()).then_some(SETTINGS_OVER_REVIEW)
     }
 
-    /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
-    fn close_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// Leave the Settings page and restore the saved appearance.
+    fn leave_settings(&mut self) {
         // a Clear History still running goes on; the window waits for it at its close
         self.keep_history_clears();
         self.settings_open = None;
-        cx.cancel_timer(SCROLL);
-        cx.cancel_timer(FIND_TIMER);
         if let Some(t) = self.title_before.take() {
             self.page.title = t;
         }
+        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
+        self.mode = saved_mode(&self.page.settings);
+    }
+
+    fn show_settings_closed(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.cancel_timer(SCROLL);
+        cx.cancel_timer(FIND_TIMER);
         let root = self.page.tree.as_ref().map(|t| t.root_path.clone());
         self.set_title(cx, root.as_deref());
-        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
-        self.set_mode(cx, saved_mode(&self.page.settings));
+        self.set_mode(cx, self.mode);
         cx.request_redraw_all();
     }
 
@@ -489,14 +499,18 @@ impl Next {
     /// (the caption's Close, Alt+F4 and the taskbar's Close, a timed close), and a page with
     /// changes not saved asks to save them, close without them, or stay.
     pub(crate) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.hold_setup_close() {
+        self.close_after_operation(true, |next, out| next.settings_outcome(cx, out));
+    }
+
+    pub(crate) fn close_after_operation(&mut self, requested: bool, effect: impl FnOnce(&mut Self, Outcome)) {
+        if !requested || self.hold_setup_close() {
             return;
         }
         let out = match self.settings_open.as_mut() {
             Some(sp) => sp.ask_close(),
             None => Outcome::Quit,
         };
-        self.settings_outcome(cx, out);
+        effect(self, out);
     }
 
     /// What the page asked of the window.
@@ -514,6 +528,10 @@ impl Next {
             Outcome::Quit => {
                 self.quit_saved(view);
                 Outcome::Quit
+            }
+            Outcome::Closed | Outcome::DiscardAndQuit => {
+                self.leave_settings();
+                out
             }
             Outcome::Saved(keys) => self.take_saved(view, &keys).map_or(Outcome::Redraw, Outcome::Mode),
             Outcome::AskPutBack(i) => {
@@ -625,7 +643,11 @@ impl Next {
         match out {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
-            Outcome::Closed => return self.close_settings(cx),
+            Outcome::Closed => return self.show_settings_closed(cx),
+            Outcome::DiscardAndQuit => {
+                self.show_settings_closed(cx);
+                return self.quit_window(cx);
+            }
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
@@ -714,6 +736,9 @@ impl Next {
         // the store as written (the store that does nothing reads off, the safe way)
         if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
             sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.ai_io.is_some() && keys.contains(&crate::settings_ai::CLI_ADMIN_KEY) {
+            sprawl_advisor::ELEVATED_CLAUDE_CODE.store((self.admin_io.get)(crate::settings_ai::CLI_ADMIN_KEY), std::sync::atomic::Ordering::Relaxed);
         }
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
@@ -846,6 +871,9 @@ impl Next {
             }
             Event::Focus(true) => {
                 self.refresh_settings_alert_status();
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.refresh_ai_offline();
+                }
                 return false;
             }
             Event::CloseRequested => {
