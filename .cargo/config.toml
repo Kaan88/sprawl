@@ -2,3 +2,8 @@
 # (release builds use full LTO, which is memory-hungry).
 [build]
 jobs = 4
+
+# Link the C runtime statically, so sprawl.exe starts on a clean Windows
+# without the VC++ redistributable (1.0.16 users may not have it).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

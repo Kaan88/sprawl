@@ -122,7 +122,16 @@ pub fn check_program(exe: &[u8], v: &str) -> Result<(), String> {
     if exe.windows(22).any(|w| w == b"MddBootstrapInitialize") {
         return Err(format!("{PROGRAM} starts the Windows App Runtime: it is the WinUI front end, not the port"));
     }
+    if let Some(dll) = dynamic_crt(exe) {
+        return Err(format!("{PROGRAM} needs {dll}: it would not start on a Windows without the VC++ redistributable (build it with +crt-static)"));
+    }
     Ok(())
+}
+
+/// The first C-runtime DLL the program names (an import), if any: a release links it statically.
+fn dynamic_crt(exe: &[u8]) -> Option<&'static str> {
+    const DLLS: [&str; 4] = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "api-ms-win-crt-"];
+    DLLS.into_iter().find(|d| exe.windows(d.len()).any(|w| w.eq_ignore_ascii_case(d.as_bytes())))
 }
 
 /// The bootstrap DLL is the one 1.0.16 shipped.
@@ -434,6 +443,12 @@ pub(crate) mod tests {
         // no version block at all (no rc.exe), or not a program
         assert!(check_program(&pe(MACHINE_X64), "2.0.0").unwrap_err().contains("no version block"));
         assert!(check_program(&port("2.0.0")[2..], "2.0.0").is_err());
+        let mut dynamic = port("2.0.0");
+        dynamic.extend_from_slice(b"\0VCRUNTIME140.dll\0");
+        assert!(check_program(&dynamic, "2.0.0").unwrap_err().contains("redistributable"));
+        let mut ucrt = port("2.0.0");
+        ucrt.extend_from_slice(b"\0api-ms-win-crt-runtime-l1-1-0.dll\0");
+        assert!(check_program(&ucrt, "2.0.0").unwrap_err().contains("redistributable"));
     }
 
     #[test]
