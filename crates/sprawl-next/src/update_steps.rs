@@ -25,8 +25,9 @@ use std::time::Duration;
 
 use sprawl_shell::update_apply::{self as apply, after_setup, AfterSetup, HeldSetup, Staged};
 use sprawl_shell::update_logic::{self as logic, Avail};
+use sprawl_install::processes::{self, UpdatePeer};
 
-use crate::updates::Answer;
+use crate::updates::{Answer, NetworkReader, Permit};
 use crate::{Msg, Next};
 
 /// What an update step asks of the host, which alone can do it.
@@ -45,8 +46,9 @@ pub(crate) enum Effect {
 }
 
 type Shared<F> = Arc<F>;
-type FetchFn = dyn Fn(&str, usize) -> Result<Vec<u8>, String> + Send + Sync;
-type CountFn = dyn Fn() -> Result<usize, String> + Send + Sync;
+type FetchFn = dyn Fn(&str, usize, &mut Permit<'_>) -> Result<Vec<u8>, String> + Send + Sync;
+type ReviewFn = dyn Fn() -> Result<Vec<UpdatePeer>, String> + Send + Sync;
+type StopFn = dyn Fn(&[UpdatePeer]) -> Result<usize, String> + Send + Sync;
 type WaitFn = dyn Fn(Duration) -> Result<usize, String> + Send + Sync;
 type HandOffFn = dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync;
 type SetupFn = dyn Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync;
@@ -69,10 +71,10 @@ pub(crate) struct Machine {
     pub all_users: Shared<dyn Fn() -> bool + Send + Sync>,
     /// The installed copy, whose Apps entry gets the new version.
     pub installed: Shared<dyn Fn() -> bool + Send + Sync>,
-    /// The other Sprawl processes of this installation: how many, stopping them, and waiting
-    /// for those this copy can't stop (an elevated one closing).
-    pub count_others: Shared<CountFn>,
-    pub stop_others: Shared<CountFn>,
+    /// Review other Sprawl processes of this installation, stop the reviewed peers and wait
+    /// for peers this copy can't stop (an elevated one closing).
+    pub review_others: Shared<ReviewFn>,
+    pub stop_others: Shared<StopFn>,
     pub wait_for_admin: Shared<WaitFn>,
     /// Start `exe` without administrator rights to install `version`.
     pub hand_off: Shared<HandOffFn>,
@@ -95,12 +97,12 @@ impl Machine {
         Machine {
             exe: std::env::current_exe().ok(),
             setup_parent: apply::setup_parent(),
-            fetch: Arc::new(logic::fetch),
+            fetch: Arc::new(|url, max, permit| logic::fetch_checked(url, max, permit)),
             elevation: Arc::new(|| sprawl_core::elevation().ok()),
             all_users: Arc::new(apply::all_users_copy),
             installed: Arc::new(apply::installed_copy),
-            count_others: Arc::new(apply::count_others),
-            stop_others: Arc::new(apply::stop_others),
+            review_others: Arc::new(processes::review_update_peers),
+            stop_others: Arc::new(processes::stop_reviewed_update_peers),
             wait_for_admin: Arc::new(apply::wait_for_admin),
             hand_off: Arc::new(apply::hand_off_unelevated),
             run_setup: Arc::new(apply::run_elevated_process),
@@ -115,12 +117,12 @@ impl Machine {
         Machine {
             exe: None,
             setup_parent: None,
-            fetch: Arc::new(|url, _| Err(format!("a test never fetches {url}"))),
+            fetch: Arc::new(|url, _, _| Err(format!("a test never fetches {url}"))),
             elevation: Arc::new(|| Some(false)),
             all_users: Arc::new(|| false),
             installed: Arc::new(|| false),
-            count_others: Arc::new(|| Ok(0)),
-            stop_others: Arc::new(|| Err("a test never stops a process".into())),
+            review_others: Arc::new(|| Ok(Vec::new())),
+            stop_others: Arc::new(|_| Err("a test never stops a process".into())),
             wait_for_admin: Arc::new(|_| Ok(0)),
             hand_off: Arc::new(|_, _| Err("a test never starts a copy".into())),
             run_setup: Arc::new(|_, _, _| None),
@@ -142,6 +144,44 @@ impl Default for Machine {
         }
     }
 }
+
+fn saved_download_allowed(read: Option<&NetworkReader>) -> Result<(), String> {
+    if read.is_some_and(|read| read().offline()) {
+        return Err(sprawl_advisor::OFFLINE_MSG.into());
+    }
+    Ok(())
+}
+
+/// Both production download paths use this callback. `fetch_checked` calls its permit at each hop.
+fn asset_fetch<'a>(machine: &'a Machine, read: Option<&'a NetworkReader>) -> impl FnMut(&str, usize) -> Result<Vec<u8>, String> + 'a {
+    move |url, max| (machine.fetch)(url, max, &mut || saved_download_allowed(read))
+}
+
+#[cfg(test)]
+#[test]
+fn the_real_asset_fetcher_checks_saved_work_offline_before_its_request() {
+    let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-real-asset-policy").unwrap();
+    let folder = dir.path().join("Sprawl");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("settings.ini");
+    let mut settings = crate::Settings::default();
+    settings.set_bool("offline", true);
+    settings.save_unstamped_to(&path).unwrap();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let read = move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        crate::Settings::load_from(&path)
+    };
+    let machine = Machine::real();
+    let mut fetch = asset_fetch(&machine, Some(&read));
+    let url = "https://sprawl-offline-policy-fixture.githubusercontent.com/asset";
+    assert_eq!(fetch(url, 1024), Err(sprawl_advisor::OFFLINE_MSG.into()));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
+const UPDATE_EDITOR_OPEN: &str = "Close Settings or finish setup before updating Sprawl.";
 
 impl Next {
     /// A run that may change files: it writes settings and reads the profile, and is no
@@ -184,10 +224,22 @@ impl Next {
 
     /// Update and restart (the bar's button, or a handed-over update going on).
     pub(crate) fn update_now(&mut self) -> Effect {
+        self.update_now_with_policy(None, false)
+    }
+
+    fn update_editor_open(&self) -> bool {
+        self.settings_open.is_some() || self.setup_wizard.is_some() || self.setup_save_pending()
+    }
+
+    fn update_now_with_policy(&mut self, reviewed: Option<Vec<UpdatePeer>>, policy_checked: bool) -> Effect {
         if self.updater.applying || self.updater.running || self.updater.working {
             return Effect::None;
         }
         if !self.update_may_change() {
+            return Effect::None;
+        }
+        if self.update_editor_open() {
+            self.update_say(UPDATE_EDITOR_OPEN);
             return Effect::None;
         }
         if self.update_busy() {
@@ -195,6 +247,24 @@ impl Next {
             return Effect::None;
         }
         let Some(a) = self.updater.avail.clone() else { return Effect::None };
+        if self.update_offline() {
+            self.update_say(sprawl_advisor::OFFLINE_MSG);
+            return Effect::None;
+        }
+        if !policy_checked {
+            if let (Some(read), Some(post)) = (self.updater.network_settings.clone(), self.post.clone()) {
+                self.updater.working = true;
+                std::thread::spawn(move || {
+                    let answer = if read().offline() {
+                        Answer::ApplyFailed(sprawl_advisor::OFFLINE_MSG.into())
+                    } else {
+                        Answer::ApplyAllowed { reviewed }
+                    };
+                    post.send(Msg::Update(answer));
+                });
+                return Effect::None;
+            }
+        }
         let m = self.updater.machine.clone();
         match (m.elevation)() {
             // nothing is written while elevated: a copy as the user takes it over
@@ -237,29 +307,42 @@ impl Next {
         }
         // the other Sprawl processes are closed for the swap: asked first, since one may be mid
         // clean-up or serving an AI app
-        let others = (m.count_others)().unwrap_or(0);
-        if others > 0 && !self.updater.others_ok {
-            let (title, text, button) = apply::others_question(others);
-            if (m.ask)(self.updater.owner, title, &text, button) {
-                self.updater.others_ok = true;
-                return self.update_now();
-            }
-            return Effect::None;
-        }
+        let reviewed = match reviewed {
+            Some(reviewed) => reviewed,
+            None => match (m.review_others)() {
+                Ok(peers) if peers.is_empty() => peers,
+                Ok(peers) => {
+                    let (title, text, button) = apply::others_question(peers.len());
+                    if (m.ask)(self.updater.owner, title, &text, button) {
+                        return self.update_now_with_policy(Some(peers), false);
+                    }
+                    return Effect::None;
+                }
+                Err(why) => {
+                    self.update_say(&why);
+                    return Effect::None;
+                }
+            },
+        };
         let Some(dir) = m.dir() else { return Effect::None };
         let Some(post) = self.post.clone() else { return Effect::None };
         self.updater.applying = true;
         self.updater.working = true;
         let cleaning = self.updater.cleaning.take();
+        let network_settings = self.updater.network_settings.clone();
         std::thread::spawn(move || {
             // the start's clean-up of an earlier update's leftovers is done first
             if let Some(c) = cleaning {
                 let _ = c.join();
             }
             let progress = post.clone();
-            let r = logic::guarded(|| apply::stage(&a, &dir, &mut |url, max| (m.fetch)(url, max), &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
+            let mut fetch = asset_fetch(&m, network_settings.as_deref());
+            let r = logic::guarded(|| {
+                saved_download_allowed(network_settings.as_deref())?;
+                apply::stage(&a, &dir, &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s))))
+            });
             post.send(Msg::Update(match r {
-                Ok(staged) => Answer::Staged(a.version.clone(), staged),
+                Ok(staged) => Answer::Staged(a.version.clone(), staged, reviewed),
                 Err(e) => Answer::ApplyFailed(e),
             }));
         });
@@ -268,18 +351,28 @@ impl Next {
 
     /// Download and check Setup on a worker.
     pub(crate) fn update_start_setup(&mut self, a: Avail) {
+        if self.update_offline() {
+            self.update_say(sprawl_advisor::OFFLINE_MSG);
+            self.updater.all_users = false;
+            return;
+        }
         let Some(post) = self.post.clone() else { return };
         self.updater.applying = true;
         self.updater.working = true;
         let m = self.updater.machine.clone();
         let cleaning = self.updater.cleaning.take();
+        let network_settings = self.updater.network_settings.clone();
         std::thread::spawn(move || {
             // the start's clean-up of old Setup downloads is done first: it could take this one
             if let Some(c) = cleaning {
                 let _ = c.join();
             }
             let progress = post.clone();
-            let r = logic::guarded(|| apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut |url, max| (m.fetch)(url, max), &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
+            let mut fetch = asset_fetch(&m, network_settings.as_deref());
+            let r = logic::guarded(|| {
+                saved_download_allowed(network_settings.as_deref())?;
+                apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s))))
+            });
             post.send(Msg::Update(match r {
                 Ok(held) => Answer::SetupReady(held),
                 Err(e) => Answer::ApplyFailed(e),
@@ -308,9 +401,9 @@ impl Next {
                 self.update_progress(&what);
                 Effect::None
             }
-            Answer::Staged(version, staged) => {
+            Answer::Staged(version, staged, reviewed) => {
                 self.updater.working = false;
-                self.update_swap(&version, &staged)
+                self.update_swap(&version, &staged, &reviewed)
             }
             Answer::SetupReady(held) => {
                 self.updater.working = false;
@@ -319,7 +412,6 @@ impl Next {
             Answer::ApplyFailed(why) => {
                 self.updater.working = false;
                 self.updater.applying = false;
-                self.updater.others_ok = false;
                 if self.updater.all_users {
                     self.update_say(&crate::updates::all_users_failed(&why));
                     self.updater.all_users = false;
@@ -327,6 +419,10 @@ impl Next {
                     self.update_say(&apply::failed_words(&why));
                 }
                 Effect::None
+            }
+            Answer::ApplyAllowed { reviewed } => {
+                self.updater.working = false;
+                self.update_now_with_policy(reviewed, true)
             }
             Answer::Resume => {
                 self.updater.working = false;
@@ -346,16 +442,15 @@ impl Next {
                     }
                 }
             }
-            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::ForAllUsers(_) => Effect::None,
+            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::Deferred | Answer::ForAllUsers(_) => Effect::None,
         }
     }
 
     /// Put the checked files in place and start the new version (on the window's thread, as
     /// 1.0.16 does).
-    fn update_swap(&mut self, version: &str, staged: &Staged) -> Effect {
+    fn update_swap(&mut self, version: &str, staged: &Staged, reviewed: &[UpdatePeer]) -> Effect {
         let fail = |n: &mut Next, why: &str| {
             n.updater.applying = false;
-            n.updater.others_ok = false;
             n.update_say(why);
             Effect::None
         };
@@ -368,6 +463,9 @@ impl Next {
         if !self.update_may_change() {
             return fail(self, apply::DISABLED);
         }
+        if self.update_editor_open() {
+            return fail(self, UPDATE_EDITOR_OPEN);
+        }
         if self.update_busy() {
             return fail(self, apply::BUSY_SWAP);
         }
@@ -375,7 +473,17 @@ impl Next {
         if let Err(why) = apply::swappable(&exe) {
             return fail(self, &why);
         }
-        let installed = apply::install(&dir, version, staged, (m.installed)(), &mut || (m.stop_others)(), &mut |said| self.update_progress(said));
+        let owner = self.updater.owner;
+        let installed = apply::install(&dir, version, staged, (m.installed)(), &mut || {
+            let peers = (m.review_others)()?;
+            if peers.iter().any(|peer| !reviewed.contains(peer)) {
+                let (title, text, button) = apply::others_question(peers.len());
+                if !(m.ask)(owner, title, &text, button) {
+                    return Err("Update was cancelled. The other Sprawl processes are still open.".into());
+                }
+            }
+            (m.stop_others)(&peers)
+        }, &mut |said| self.update_progress(said));
         let _launch = match installed {
             Ok(held) => held,
             Err(e) => return fail(self, &e),
@@ -397,6 +505,12 @@ impl Next {
     /// Run the checked Setup as administrator (Windows asks), then hide: Setup starts the new
     /// Sprawl when it is done.
     fn update_run_setup(&mut self, held: HeldSetup) -> Effect {
+        if self.update_editor_open() {
+            self.updater.applying = false;
+            self.update_say(UPDATE_EDITOR_OPEN);
+            self.updater.all_users = false;
+            return Effect::None;
+        }
         if self.update_busy() {
             self.updater.applying = false;
             self.update_say(apply::BUSY_SETUP);

@@ -122,6 +122,7 @@ impl Editor {
             Some(Ok(Some(saved))) => (saved, false, false),
             Some(Ok(None)) => (wizard_config(settings), true, false),
             Some(Err(_)) => (AiConfig::default(), false, true),
+            None if settings.get(crate::settings_data::WIZARD_PROVIDER).is_some() => (wizard_config(settings), false, false),
             None => (fixture.clone(), false, false),
         };
         let mut editor = Self {
