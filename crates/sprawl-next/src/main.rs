@@ -2514,6 +2514,7 @@ impl Next {
         }
         self.page.tree = Some(Arc::new(t));
         if self.page.filtered.is_some() || self.page.filtering.is_some() {
+            self.page.rereads.unpublished_patch = true;
             self.apply_filter(true);
         } else {
             self.tree_changed();
@@ -3084,7 +3085,7 @@ impl Next {
     }
 
     fn tree_changed(&mut self) {
-        self.page.rereads.updating_filter = false;
+        self.page.rereads.unpublished_patch = false;
         self.clear_mutation_wait_note();
         self.page.tree_changed();
         self.read_scan_place();
@@ -3261,7 +3262,7 @@ impl Next {
                 // a filter being made or a new scan held for one the box no longer asks for:
                 // the whole scan is shown, and the status line says so again
                 let was_filtering = self.page.filtering.take().is_some();
-                if std::mem::take(&mut self.page.held) || (again && was_filtering) {
+                if std::mem::take(&mut self.page.held) || self.page.rereads.unpublished_patch {
                     self.tree_changed();
                     self.facts_follow_view();
                     self.scan_status();
@@ -3932,11 +3933,7 @@ impl Next {
             return self.delete_tile(tile, permanent);
         }
         if let Some(s) = &target.search {
-            if (s.gen, s.place_gen) != (self.page.hits.gen, self.page.place_gen) || !self.page.live() {
-                self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
-                return;
-            }
-            self.delete_search_rows(&s.rows, permanent);
+            self.delete_search_rows(s, permanent);
             return self.delete_settle();
         }
         self.delete_command(permanent);
@@ -4001,12 +3998,13 @@ impl Next {
         // the menu runs its own loop until it closes: no press of this window is held after it
         self.let_go(cx);
         let shift = self.mods.shift;
+        let scan = self.page.scan_id;
         let shown = row.show_windows_with(drives::volume_stamp, |path, recheck| {
             shellmenu::show_with_recheck(owner, path, allowed, SHELL_MENU_WHAT, || shift, recheck)
         });
         match shown {
             Ok(Shown::Closed) => {}
-            Ok(Shown::Ran(verb)) => self.reread_after_shell_verb(cx, row, on_scan, &verb),
+            Ok(Shown::Ran(verb)) => self.reread_after_shell_verb(cx, scan, row, on_scan, &verb),
             Err(why) => self.page.said = Some(format!("Windows menu: {why}")),
         }
     }

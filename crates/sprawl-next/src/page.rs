@@ -1023,18 +1023,35 @@ impl Page {
     /// of one file are two), whether all are of the scan on screen, and the answer they are of.
     /// Their paths are made when a command is chosen and its limit is known.
     pub fn search_target(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::Target {
-        let primary = self.cursor.and_then(|i| self.hits.rows.get(i)).copied();
         crate::rowmenu::Target {
             surface: Surface::Search,
             paths: Vec::new(),
             picked: rows.len(),
             on_scan: self.rows_on_scan(&rows),
             tile: None,
-            search: Some(crate::rowmenu::SearchRows {
-                rows, primary, primary_on_scan: primary.is_some_and(|row| self.search_node(row).is_some()),
-                gen: self.hits.gen, place_gen: self.place_gen,
-            }),
+            search: Some(self.search_selection(rows)),
         }
+    }
+
+    pub(crate) fn search_selection(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::SearchRows {
+        let primary = self.cursor.and_then(|i| self.hits.rows.get(i)).copied();
+        crate::rowmenu::SearchRows {
+            rows, primary, primary_on_scan: primary.is_some_and(|row| self.search_node(row).is_some()),
+            gen: self.hits.gen, place_gen: self.place_gen, scan_id: self.scan_id,
+        }
+    }
+
+    /// A checked mutation can only keep using a selection from this scan and Search answer.
+    /// Use the row origins from that answer to check freshness, even for mixed selections.
+    pub(crate) fn search_mutation_refusal(&self, selection: &crate::rowmenu::SearchRows) -> Option<&'static str> {
+        if !self.live() || (selection.gen, selection.place_gen, selection.scan_id) != (self.hits.gen, self.place_gen, self.scan_id) {
+            return Some("The results changed since that selection was made, so nothing was done.");
+        }
+        let listed: HashSet<_> = self.hits.rows.iter().copied().collect();
+        if selection.rows.iter().chain(&self.picks).any(|r| !listed.contains(r)) {
+            return Some(sprawl_shell::manual_delete::pick_words(false).1);
+        }
+        self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
     }
 
     /// An index ID identifies a node only when its tree is still on screen.

@@ -18,7 +18,7 @@ use sprawl_shell::manual_delete::{self as md, Picked};
 
 use crate::deleting::{Btn, Modal, Scene};
 use crate::page;
-use crate::rowmenu::MapTile;
+use crate::rowmenu::{MapTile, SearchRows};
 use crate::tabs::DeleteRows;
 use crate::{search_ui, Msg, Next};
 
@@ -31,7 +31,7 @@ impl Next {
         let sealed = !self.saves || crate::clean_flow::process_sealed();
         // an update being applied is a file operation too (1.0.16's `delete_busy_refusal`)
         let busy = (sealed || self.page.header.job.is_some() || file_op || reads || self.updater.applying).then(|| md::BUSY.to_string());
-        let busy = busy.or_else(|| self.page.rereads.refusal(true, []).map(str::to_owned));
+        let busy = busy.or_else(|| self.page.rereads.scan_refusal().map(str::to_owned));
         let busy = busy.or_else(|| self.page.date_reading.then(|| md::READING_TIMES.to_string()));
         Scene {
             shown: self.page.shown_tree().cloned(),
@@ -48,8 +48,8 @@ impl Next {
     pub(crate) fn delete_command(&mut self, permanent: bool) {
         match self.page.tab {
             page::SEARCH_TAB => {
-                let rows = self.page.target_rows();
-                self.delete_search_rows(&rows, permanent);
+                let selection = self.page.search_selection(self.page.target_rows());
+                self.delete_search_rows(&selection, permanent);
             }
             page::TREE_TAB | page::FILES_TAB => self.delete_view(self.page.tab, permanent),
             _ => self.refuse("Delete works in Tree View, File View and Search (on rows of this scan)"),
@@ -86,24 +86,17 @@ impl Next {
 
     /// A Delete of Search's results `rows` (the picks, or the keyboard's row): only what is
     /// listed and picked, and only while every one is a row of the scan on screen.
-    pub(crate) fn delete_search_rows(&mut self, rows: &[(u32, u32)], permanent: bool) {
-        let (none, stale) = md::pick_words(false);
-        if rows.is_empty() {
+    pub(crate) fn delete_search_rows(&mut self, selection: &SearchRows, permanent: bool) {
+        let (none, _) = md::pick_words(false);
+        if selection.rows.is_empty() {
             self.page.said = Some(none.into());
             return;
         }
-        // a tick left on a row no longer listed: nothing from an earlier list is deleted
-        let listed: std::collections::HashSet<(u32, u32)> = self.page.hits.rows.iter().copied().collect();
-        if self.page.picks.iter().any(|r| !listed.contains(r)) {
-            self.page.said = Some(stale.into());
-            return;
-        }
-        let places = rows.iter().filter_map(|&r| self.page.hits.item(r).map(|(place, _)| place));
-        if let Some(why) = self.page.rereads.refusal(places.clone().any(|place| place.scan), places) {
+        if let Some(why) = self.page.search_mutation_refusal(selection) {
             self.page.said = Some(why.into());
             return;
         }
-        let nodes: Option<Vec<usize>> = rows.iter().map(|&r| self.page.search_node(r)).collect();
+        let nodes: Option<Vec<usize>> = selection.rows.iter().map(|&r| self.page.search_node(r)).collect();
         let Some(nodes) = nodes else {
             self.page.said = Some(search_ui::NOT_HERE_OTHER_DELETE.into());
             return;
@@ -548,9 +541,9 @@ mod tests {
         }
         n.page.cursor = Some(0);
         n.delete_command(true);
-        n.delete_search_rows(&[n.page.hits.rows[0]], false);
+        n.delete_search_rows(&n.page.search_selection(vec![n.page.hits.rows[0]]), false);
         let two = n.page.hits.rows[..2].to_vec();
-        n.delete_search_rows(&two, false);
+        n.delete_search_rows(&n.page.search_selection(two), false);
         let tree = n.page.tree.clone().unwrap();
         n.delete_tile(&MapTile { tree, node: 1 }, true);
         // the Advisor's: of its finding, and of a row no longer the finding's (no refusal queued)
@@ -588,6 +581,29 @@ mod tests {
         assert_eq!(n.page.said.as_deref(), Some(md::pick_words(false).1));
         assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn review57_search_delete_refuses_rows_from_an_invalidated_answer() {
+        let (mut n, _) = crate::tests::dispatching();
+        let tree = Arc::new(crate::listing::tests::tree_of(&[("a.bin", 0, 8, false)]));
+        n.page.tree = Some(tree.clone());
+        n.page.places.push(Arc::new(find::of_scan(tree)));
+        n.page.tab = page::SEARCH_TAB;
+        n.set_launch_query(Some("ext:bin"));
+        let hits = find::search(&n.page.places, "ext:bin", Default::default(), n.page.sort(), 1, &AtomicBool::new(false)).unwrap();
+        assert!(n.page.set_hits(hits, 1));
+        let old = n.page.search_selection(n.page.hits.rows.clone());
+        n.page.places_changed();
+        n.delete_search_rows(&old, true);
+        assert!(!n.page.deleting.checking());
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("results changed")));
+        let hits = find::search(&n.page.places, "ext:bin", Default::default(), n.page.sort(), 2, &AtomicBool::new(false)).unwrap();
+        assert!(n.page.set_hits(find::Hits { place_gen: n.page.place_gen, ..hits }, 2));
+        assert_eq!(n.page.hits.rows, old.rows, "row numbers can be reused by the next answer");
+        n.delete_search_rows(&old, true);
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("results changed")));
+        assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
     }
 
     /// Results from another drive or a saved scan (here: a place that isn't the scan on screen)
