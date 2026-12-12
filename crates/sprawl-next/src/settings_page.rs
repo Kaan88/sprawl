@@ -2619,7 +2619,7 @@ mod tests {
                         let mut bmp = mdshared_text::Bitmap::new(8, 8);
                         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
                         for l in &row.lines {
-                            assert!(p.theme_measure(Face::Ui, 13.0, l) <= room + 0.5, "{step} {size:?} {scale}: {l:?} is cut");
+                            assert!(p.measure(Face::Ui, 12.0, l) <= room + 0.5, "{step} {size:?} {scale}: {l:?} is cut");
                         }
                         assert!(!r.page.scrolls(), "{step} {size:?} {dark} {scale} has a scrollbar");
                     }

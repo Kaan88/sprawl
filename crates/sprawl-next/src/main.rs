@@ -9807,6 +9807,48 @@ mod tests {
     }
 
     #[test]
+    fn density_keeps_the_scrolled_selection_and_painted_hits_in_search() {
+        let names: Vec<_> = (0..64).map(|i| format!("file-{i:02}.bin")).collect();
+        let items: Vec<_> = names.iter().enumerate().map(|(i, name)| (name.as_str(), ROOT, i as u64 + 1, false)).collect();
+        let tree = Arc::new(tree_of(&items));
+        let (mut n, rx) = dispatching();
+        n.page.tab = page::SEARCH_TAB;
+        n.page.places.push(Arc::new(find::of_scan(tree)));
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.hits.rows.len(), 64);
+
+        let scrolled_rows = 12.25;
+        let picked_row = 21;
+        let picked = n.page.hits.rows[picked_row];
+        n.page.scroll = scrolled_rows * page::ROW_H;
+        n.press_result(picked_row, false, 1);
+        let mut picks = n.page.looks.clone();
+        assert!(picks.set("density", "roomy"));
+        n.page.set_looks(picks);
+        assert_eq!(n.page.cursor.map(|row| n.page.hits.rows[row]), Some(picked));
+        assert_eq!(n.page.scroll, scrolled_rows * 36.0);
+
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        n.page.paint(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &WINDOW, None);
+        let rows = n.page.lay(WINDOW.w, WINDOW.h).rows;
+        let cy = rows.y + (picked_row as f32 - scrolled_rows + 0.5) * 36.0;
+        let at = (cy as usize * bitmap.width as usize + (rows.x + 5.0) as usize) * 4;
+        let [r, g, b] = n.page.pal.on;
+        assert_eq!(&bitmap.pixels[at..at + 4], &[b, g, r, 255], "the selected result is painted here");
+
+        for (y, expected) in [(cy + 36.0, picked_row + 1), (cy, picked_row)] {
+            let Some(Hover::Row(row)) = n.target(WINDOW.w, WINDOW.h, rows.cx(), y) else {
+                panic!("no result under the pointer at {y}");
+            };
+            assert_eq!(row, expected);
+            n.press_result(row, false, 1);
+            assert_eq!(n.page.cursor, Some(expected));
+        }
+    }
+
+    #[test]
     fn a_pending_search_says_so_and_nothing_acts_on_the_rows_of_the_last_one() {
         let dir = folder_of("pending", &[("a.bin", 10), ("b.bin", 20), ("c.bin", 30)]);
         let (mut n, rx) = dispatching();

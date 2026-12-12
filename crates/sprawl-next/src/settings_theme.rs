@@ -332,8 +332,9 @@ impl ThemeUi {
         p.theme_text(Face::Ui, 14.0, x + 24.0 + name_w + 10.0, y + 10.0, "12.4 GB", ink.accent_text, left_w);
         y += 31.0;
         // how an explanation reads
-        for line in wrap(p, Face::Ui, 12.0, left_w, "Installers you ran once. This is how an explanation reads.") {
-            p.theme_note(pal, 12.0, x, y + 7.0, &line, pal.faint, left_w);
+        let note_size = crate::theme_style::Style::current().note_size();
+        for line in wrap(p, Face::Ui, note_size, left_w, "Installers you ran once. This is how an explanation reads.") {
+            p.theme_note(pal, x, y + 7.0, &line, pal.faint, left_w);
             y += 16.0;
         }
         y += 6.0;

@@ -868,7 +868,7 @@ impl Built {
             let row = self.form.rows().iter().position(|row| row.id() == Some(*id))?;
             let slot = self.form.rect_of_row(row);
             let width = (slot.w - 28.0).max(1.0);
-            let size = 13.0 * style.text_scale;
+            let size = style.note_size() * style.text_scale;
             let lines = text.lines().flat_map(|line| {
                 let lines = p.paragraph_lines_wrapped(Face::Ui, size, width, line, pal.muted, Wrap::Anywhere);
                 lines.into_iter().map(|part| line[part.range].trim().to_string())
@@ -921,7 +921,7 @@ impl Built {
             let line_h = PARAGRAPH_LINE * style.text_scale;
             let cy = (first.y + last.bottom() - (block.lines.len() as f32 - 1.0) * line_h) / 2.0;
             for (i, line) in block.lines.iter().enumerate() {
-                p.theme_note(pal, 13.0, first.x + 14.0, cy + i as f32 * line_h, line, pal.muted, first.w - 28.0);
+                p.theme_note(pal, first.x + 14.0, cy + i as f32 * line_h, line, pal.muted, first.w - 28.0);
             }
         }
         if style.filled_switches() {

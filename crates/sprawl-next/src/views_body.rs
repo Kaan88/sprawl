@@ -1322,6 +1322,49 @@ mod tests {
         b.view.grid_mut().layout(&g);
     }
 
+    #[test]
+    fn density_keeps_the_scrolled_selection_and_painted_hits_in_tree_and_file_views() {
+        fn check<V: Listing>(mut body: ViewBody<V>, tree: &Arc<Tree>) {
+            with_frame(Some(tree), |frame| wait_for_scan(&mut body, frame));
+            let rows = listing::geo(listing::panes(PANE).0).rows;
+            let scrolled_rows = 12.25;
+            let picked_row = 21;
+            let picked_node = body.view.node_at(picked_row).unwrap();
+            let next_node = body.view.node_at(picked_row + 1).unwrap();
+            body.view.grid_mut().scroll = scrolled_rows * listing::ROW_H;
+            body.view.click(picked_row, false, false);
+
+            let mut picks = sprawl_shell::theme_options::Picks::default();
+            assert!(picks.set("density", "roomy"));
+            let style = crate::theme_style::Style::from_picks(&picks, false, false);
+            body.set_table_row_height(style.row_height(listing::ROW_H));
+            assert_eq!(body.primary_node(), Some(picked_node));
+            assert_eq!(body.view.grid().scroll, scrolled_rows * 32.0);
+
+            let cy = rows.y + (picked_row as f32 - scrolled_rows + 0.5) * 32.0;
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut bitmap = mdshared_text::Bitmap::new(1280, 640);
+            with_frame(Some(tree), |frame| {
+                let _theme = style.scope();
+                body.paint(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), PANE, frame);
+                let at = (cy as usize * bitmap.width as usize + (rows.x + 5.0) as usize) * 4;
+                let [r, g, b] = frame.pal.on;
+                assert_eq!(&bitmap.pixels[at..at + 4], &[b, g, r, 255], "the selected row is painted here");
+            });
+
+            let x = rows.cx();
+            send(&mut body, press(x, cy + 32.0, Button::Left, 1), Mods::default(), tree);
+            assert_eq!(body.primary_node(), Some(next_node));
+            send(&mut body, press(x, cy, Button::Left, 1), Mods::default(), tree);
+            assert_eq!(body.primary_node(), Some(picked_node));
+        }
+
+        let items: Vec<_> = (0..64).map(|i| (format!("file-{i:02}.bin"), ROOT, i + 1, false)).collect();
+        let tree = Arc::new(tree_of_names(&items));
+        check(super::tree(&Settings::default(), ScanCache::queued()), &tree);
+        check(super::files(&Settings::default(), ScanCache::queued()), &tree);
+    }
+
     fn send<V: Listing>(b: &mut ViewBody<V>, e: Event, mods: Mods, tree: &Arc<Tree>) -> Handled {
         with_frame(Some(tree), |fr| b.handle(&e, mods, Instant::now(), PANE, fr))
     }

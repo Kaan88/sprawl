@@ -1883,7 +1883,7 @@ impl Page {
             None => FOOT_TIP.to_string(),
         };
         if !hides_footer {
-            p.theme_note(&pal, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+            p.theme_note(&pal, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
         }
 
         if let Some(bar) = &mut self.update_bar {

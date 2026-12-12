@@ -342,7 +342,7 @@ impl Header {
         }
         // the status line 10 px under the row, and the 3 px bar 7 px under that
         let line = Rect::new(content.x, row.bottom() + 10.0, content.w, LINE_H);
-        p.theme_note(pal, 12.0, line.x, line.cy(), &self.status_line(look.now), pal.muted, line.w);
+        p.theme_note(pal, line.x, line.cy(), &self.status_line(look.now), pal.muted, line.w);
         let bar = Rect::new(content.x, line.bottom() + 7.0, content.w, 3.0);
         let thin = bar_look(3.0, 3.0, pal, look.high_contrast);
         if scanning {

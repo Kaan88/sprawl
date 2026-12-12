@@ -251,6 +251,13 @@ impl Style {
         self.corners.card(original)
     }
 
+    pub fn note_size(self) -> f32 {
+        match self.small_text {
+            SmallText::Grey => 12.0,
+            SmallText::Plain | SmallText::LeadWords => 13.0,
+        }
+    }
+
     pub fn row_height(self, original: f32) -> f32 {
         // Search's existing compact rows are taller than the other tables.
         let base = self.row_base + (original - 24.0);
@@ -597,7 +604,7 @@ pub(crate) trait DrawTheme {
     fn theme_text_center(&mut self, face: Face, size: f32, r: Rect, text: &str, ink: Rgb);
     fn theme_text_right(&mut self, face: Face, size: f32, x: f32, y: f32, text: &str, ink: Rgb) -> f32;
     fn theme_frame(&mut self, r: Rect, radius: f32, fill: Rgb, stroke: Rgb);
-    fn theme_note(&mut self, pal: &Palette, size: f32, x: f32, y: f32, text: &str, ink: Rgb, width: f32);
+    fn theme_note(&mut self, pal: &Palette, x: f32, y: f32, text: &str, ink: Rgb, width: f32);
 }
 
 impl DrawTheme for Painter<'_> {
@@ -623,8 +630,9 @@ impl DrawTheme for Painter<'_> {
         self.frame(r, radius, fill, stroke);
     }
 
-    fn theme_note(&mut self, pal: &Palette, size: f32, x: f32, y: f32, text: &str, ink: Rgb, width: f32) {
+    fn theme_note(&mut self, pal: &Palette, x: f32, y: f32, text: &str, ink: Rgb, width: f32) {
         let style = Style::current();
+        let size = style.note_size();
         if style.small_text == SmallText::Grey || style.high_contrast {
             self.theme_text(Face::Ui, size, x, y, text, ink, width);
             return;
@@ -632,11 +640,11 @@ impl DrawTheme for Painter<'_> {
         let lead = [": ", ". "].iter().filter_map(|part| text.find(part).map(|at| at + 1)).min();
         if let Some(at) = lead.filter(|&at| style.small_text == SmallText::LeadWords && at <= 40 && at + 1 < text.len()) {
             let (lead, tail) = text.split_at(at);
-            let lead_width = self.theme_measure(Face::Semibold, 13.0, lead);
-            self.theme_text(Face::Semibold, 13.0, x, y, lead, pal.text, width);
-            self.theme_text(Face::Ui, 13.0, x + lead_width, y, tail, pal.muted, (width - lead_width).max(0.0));
+            let lead_width = self.theme_measure(Face::Semibold, size, lead);
+            self.theme_text(Face::Semibold, size, x, y, lead, pal.text, width);
+            self.theme_text(Face::Ui, size, x + lead_width, y, tail, pal.muted, (width - lead_width).max(0.0));
         } else {
-            self.theme_text(Face::Ui, 13.0, x, y, text, pal.muted, width);
+            self.theme_text(Face::Ui, size, x, y, text, pal.muted, width);
         }
     }
 }
@@ -655,6 +663,36 @@ pub(crate) fn card(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, fill: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_text_uses_its_chosen_size_at_each_text_scale() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        use mdshared_ui::theme::LIGHT;
+
+        let mut gfx = Gfx::new();
+        let note = "Scan history is stored on this PC.";
+        for (choice, size, ink) in [
+            ("grey12", 12.0, LIGHT.faint),
+            ("plain", 13.0, LIGHT.muted),
+            ("leadwords", 13.0, LIGHT.muted),
+        ] {
+            for (text, scale) in [("aswritten", 1.0), ("110", 1.10), ("125", 1.25)] {
+                let mut picks = Picks::default();
+                assert!(picks.set("smalltext", choice));
+                assert!(picks.set("text", text));
+                let _style = Style::from_picks(&picks, false, false).scope();
+                let mut actual = Bitmap::new(256, 32);
+                let mut expected = Bitmap::new(256, 32);
+                Painter::new(&mut actual, &mut gfx, 1.0)
+                    .theme_note(&LIGHT, 4.0, 16.0, note, LIGHT.faint, 248.0);
+                Painter::new(&mut expected, &mut gfx, 1.0)
+                    .text(Face::Ui, size * scale, 4.0, 16.0, note, ink, 248.0);
+                assert!(expected.pixels.iter().any(|&byte| byte != 0));
+                assert!(actual.pixels == expected.pixels, "{choice} at {text}");
+            }
+        }
+    }
 
     #[test]
     fn every_theme_choice_resolves_to_a_distinct_style() {
