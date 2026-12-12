@@ -1517,10 +1517,11 @@ impl CleanersPage {
             self.read_again();
             return true;
         }
-        if p.redraw {
+        let redraw = self.flow.poll_space(self.cleanup.is_reviewing(), self.cleanup.done().is_some()) || p.redraw;
+        if redraw {
             self.touch();
         }
-        p.redraw
+        redraw
     }
 
     /// Preview: what the ticks would remove, counted off the UI thread by the clean-up's own

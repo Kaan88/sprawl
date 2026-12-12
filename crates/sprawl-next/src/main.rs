@@ -2868,6 +2868,9 @@ impl Next {
         let progress = Progress::new();
         let swapping = proxy.clone();
         let volume_path = (!matches!(source, Source::Csv(_) | Source::Folders(_))).then(|| subject.clone());
+        let drive = volume_path.as_deref().and_then(map::scan_drive);
+        let known_space = drive.as_deref().and_then(|root| self.known_scan_space(root));
+        self.page.map.scan_started(drive.as_deref().map(Path::new), known_space, drives::disk_space);
         let csv_path = matches!(source, Source::Csv(_)).then(|| subject.clone());
         let combined = if let Source::Folders(paths) = &source { Some(paths.clone()) } else { None };
         let read = self.scan_worker(source, progress.clone(), move |own, skips| {
@@ -5060,6 +5063,13 @@ impl Next {
             let space = drives::disk_space(&subject);
             proxy.send(Msg::Space(subject, asked, space));
         });
+    }
+
+    fn known_scan_space(&self, root: &str) -> Option<(u64, u64)> {
+        let hd = &self.page.header;
+        hd.space.filter(|_| hd.subject().and_then(map::scan_drive).as_deref() == Some(root)).or_else(|| {
+            self.page.welcome.drives.iter().find(|card| card.drive.root == root).and_then(|card| card.space)
+        })
     }
 }
 

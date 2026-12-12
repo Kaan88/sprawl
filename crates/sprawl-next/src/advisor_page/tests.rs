@@ -2155,10 +2155,8 @@ fn some_plans_page() -> AdvisorPage {
     a.bytes = 600 << 20;
     let mut b = finding("b", Risk::Amber, Action::Clear { days: 0 });
     b.bytes = 700 << 20;
-    let mut pg = page(vec![a, b]);
-    pg.destinations = |_| Vec::new();
     // the report's drive is the test tree's: findings on C:
-    pg
+    page(vec![a, b])
 }
 
 #[test]
@@ -2485,7 +2483,6 @@ fn the_controls_take_one_line_and_two_rows_show_under_them_at_the_smallest_windo
 #[test]
 fn the_dropdowns_lists_open_whole_inside_the_window_and_the_more_menu_runs_its_actions() {
     let mut pg = page(vec![green("a"), green("b")]);
-    pg.destinations = |_| Vec::new();
     for (w, h) in [(900.0f32, 560.0f32), (1100.0, 760.0)] {
         for hit in [Hit::SortMenu, Hit::ShowMenu, Hit::MoreMenu] {
             drawn(&mut pg, w, h, true);
@@ -3244,7 +3241,6 @@ fn not_recommended_again_rows_are_listed_and_ticked_only_by_hand() {
     let mut q = green("quiet");
     q.bytes = 700 << 20;
     let mut pg = page(vec![a, q]);
-    pg.destinations = |_| Vec::new();
     let k1 = k(&pg, 1);
     let mut r = pg.report.take().unwrap();
     r.quiet.insert(k1.clone());
