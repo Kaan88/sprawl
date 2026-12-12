@@ -598,17 +598,11 @@ pub fn is_admin(key: &str) -> bool {
     ADMIN.contains(&key)
 }
 
-/// The draft leaves 1.0.16's Search column settings alone. The table uses its own column menu.
-pub fn not_wired(key: &str) -> bool {
-    key == "searchColumns"
-}
+/// All preference rows are connected to the draft.
+pub fn not_wired(_key: &str) -> bool { false }
 
-/// Settings 2.0 does not show at all; their rows return in Sprawl 2.1. Search columns: the
-/// results table keeps its own columns, shown and hidden from its column menu (a right-click on
-/// its titles), and 1.0.16's `searchColsHidden` is left as it is.
-pub fn left_out(key: &str) -> bool {
-    key == "searchColumns"
-}
+/// Every preference is available in Settings.
+pub fn left_out(_key: &str) -> bool { false }
 
 pub(crate) fn setup_only(key: &str) -> bool {
     matches!(key, "aiWebLookup" | "communityFetch")
@@ -1583,14 +1577,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn settings_the_page_is_not_wired_to_are_not_written() {
+    fn search_columns_are_persisted_and_restored() {
         let (root, file, _cleanup) = scratch("unwired");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
-        d.set("searchColumns", "1");
-        d.set("decimal", "1");
-        assert_eq!(d.save().unwrap(), ["decimal"]);
+        d.set("searchColumns", "alloc,folder");
+        assert_eq!(d.save().unwrap(), ["searchColumns"]);
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!text.contains("searchColumns"), "{text}");
+        assert!(text.contains("searchColsHidden=alloc,folder"), "{text}");
+        let mut again = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
+        assert_eq!(again.get("searchColumns"), "alloc,folder");
+        again.restore_all();
+        assert_eq!(again.get("searchColumns"), "");
+        again.save().unwrap();
+        assert_eq!(Settings::load_from(&file).get("searchColsHidden"), Some(""));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1867,7 +1866,7 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        assert!(not_wired("searchColumns"));
+        assert!(!not_wired("searchColumns"));
         for k in ADMIN.into_iter().chain(["oAlwaysAdmin", "oExplorer", "oTreemap", "searchDrivesOn", "uninstaller", "ai", "aiWebLookup", "communityFetch", "tuneCommunityDays"]) {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
@@ -2013,7 +2012,7 @@ pub(crate) mod tests {
         let restore = find("restore preference defaults");
         assert_eq!((restore[0].2, Sec::ALL[restore[0].0]), (RECOVERY, Sec::Data));
         // the rows a list is made into, and the Data section's buttons
-        assert!(find("search columns").iter().all(|h| h.2 != "searchColumns"), "not shown in 2.0: not found");
+        assert!(find("search columns").iter().any(|h| h.2 == "searchColumns"));
         assert_eq!(find("open local data")[0].2, OPEN_LOCAL);
         assert_eq!(find("open roaming")[0].2, OPEN_ROAMING);
         // every setting a hit can name is on a page
