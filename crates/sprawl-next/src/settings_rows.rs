@@ -570,7 +570,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
-            if let Some(status) = d.env.alert_task.status(&d.settings) {
+            if let Some(status) = d.env.alert_task.status() {
                 r.describe(name, status);
             }
         }
@@ -633,6 +633,13 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn set_alert_status(&mut self, status: &str) {
+        for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
+            status.clone_into(text);
+            self.form.describe_group(group, text.clone());
+        }
+    }
+
     /// A form opens with the keyboard on its first control, which would show a text field as
     /// being typed in. The page opens with it nowhere: the first control is disabled for a
     /// moment (the keyboard leaves a row that stops being a control) and enabled again.

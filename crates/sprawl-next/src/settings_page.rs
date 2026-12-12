@@ -451,6 +451,7 @@ impl SettingsPage {
         self.group = 0;
         self.first_page();
         self.close_find();
+        self.refresh_alert_status();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
@@ -550,6 +551,22 @@ impl SettingsPage {
             self.remake();
         }
         changed
+    }
+
+    /// Another window may have saved alert switches since these forms were built.
+    pub(crate) fn refresh_alert_status(&mut self) {
+        if self.section_of() != Sec::History || self.built[self.sec].is_none() {
+            return;
+        }
+        let Some(status) = self.draft.env.alert_task.status() else { return };
+        if let Some(form) = self.built[self.sec].as_mut() {
+            form.set_alert_status(status);
+        }
+        for ((sec, _), form) in &mut self.one {
+            if *sec == self.sec {
+                form.set_alert_status(status);
+            }
+        }
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -1318,11 +1335,11 @@ impl SettingsPage {
             Hit::CloseSave => {
                 self.closing = false;
                 match self.save() {
-                    Outcome::Saved(keys) => {
+                    Outcome::Saved(keys) if self.draft.alert_warning.is_none() => {
                         self.saved_on_close = keys;
                         Outcome::Quit
                     }
-                    // not saved: the bar says why, and the window stays
+                    // Keep the window open for the task warning or a failed save.
                     other => other,
                 }
             }
@@ -1890,12 +1907,10 @@ impl SettingsPage {
                     // 1.0.16's words for what was saved but not applied
                     (format!("Not all settings could be applied: {}.", self.draft.unapplied.join("; ")), true)
                 };
-                if keys.iter().copied().any(crate::alert_task::changes_task) {
-                    if let Some(warning) = self.draft.env.alert_task.warning(&self.draft.settings) {
-                        note.push(' ');
-                        note.push_str(warning);
-                        bad = true;
-                    }
+                if let Some(warning) = self.draft.alert_warning {
+                    note.push(' ');
+                    note.push_str(warning);
+                    bad = true;
                 }
                 self.note = Some((note, bad));
                 Outcome::Saved(keys)
@@ -1908,11 +1923,11 @@ impl SettingsPage {
     }
 
     pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings, follow_theme: bool) {
-        let alert_changed = attempt.keys().any(crate::alert_task::changes_task);
+        let alert_warning = attempt.alert_warning;
         if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;
             if latest && self.note().is_some_and(|(why, bad)| bad && why.starts_with(crate::SAVE_WAIT_TIMEOUT)) {
-                if let Some(warning) = alert_changed.then(|| self.draft.env.alert_task.warning(written)).flatten() {
+                if let Some(warning) = alert_warning {
                     self.say(&format!("Settings saved. {warning}"), true);
                 } else {
                     self.say("Settings saved.", false);
@@ -3350,7 +3365,7 @@ mod tests {
         assert_eq!(r.page.draft.get("alertFreeGb"), "2");
         assert_eq!(r.page.draft.get("alertGrowGb"), "3");
         assert_eq!(r.page.draft.get("alertDailyScan"), "1");
-        assert_eq!(r.page.draft.get("alertDailyScan"), "1");
+        assert_eq!(r.page.draft.get("alertGrowth"), "1");
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 

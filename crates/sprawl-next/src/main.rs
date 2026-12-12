@@ -932,13 +932,13 @@ impl SettingsWriter {
 
     /// Writes the staged keys and handles any history clear before returning the Save result.
     /// A failed Save whose caller stopped waiting is posted and kept for the close note.
-    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>, alert_task: alert_task::Task) -> Result<Settings, settings_data::WriteError> {
+    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>, alert_task: alert_task::Task) -> Result<settings_data::WrittenSettings, settings_data::WriteError> {
         use settings_data::WriteError;
         let (answer, done) = std::sync::mpsc::sync_channel(0);
         let revision = self.scope_revision.clone();
         let tracker = self.tracker.clone();
         let job = move || {
-            let (mut staged, attempt) = draft;
+            let (mut staged, mut attempt) = draft;
             let stamp = sprawl_shell::settings::SEARCH_HISTORY_AT;
             let requested_keep = staged.bool("searchHistory").filter(|_| staged.has_pending_key(stamp));
             let scope_changed = ["searchDrivesOn", "searchDrivesOff", "oSearchDrives"].iter().any(|key| staged.has_pending_key(key));
@@ -957,14 +957,16 @@ impl SettingsWriter {
                     post.send(Msg::HistoryLanded(Ok(landed)));
                 }
             }
-            if let Ok(s) = &written {
-                alert_task.saved(s, attempt.keys());
-            }
+            let written = written.map(|settings| {
+                let alert_warning = alert_task.saved(&settings, attempt.keys());
+                settings_data::WrittenSettings { settings, alert_warning }
+            });
             if let Err(std::sync::mpsc::SendError(late)) = answer.send(written) {
                 match late {
                     Ok(written) => {
                         if let Some(post) = &post {
-                            post.send(Msg::SettingsSavedLate(attempt, written, scope));
+                            attempt.alert_warning = written.alert_warning;
+                            post.send(Msg::SettingsSavedLate(attempt, written.settings, scope));
                         }
                     }
                     Err(why) => {
@@ -7400,6 +7402,25 @@ mod tests {
         sp.late_saved(attempt, &written, false);
         assert_eq!(Settings::load_from(&file).bool("alertGrowth"), Some(true));
         assert!(sp.note().is_some_and(|(note, bad)| bad && note.contains("Windows couldn't schedule the alert task")));
+    }
+
+    #[test]
+    fn save_and_close_keeps_the_window_open_to_show_an_alert_task_warning() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-alert-close").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        n.alert_task = alert_task::Task::fixture(|_| false);
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("alertLow", "1");
+        assert_eq!(sp.ask_close(), settings_page::Outcome::Redraw);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(sp.key(&KeyName::Char('s'), ctrl, None), settings_page::Outcome::Saved(vec!["alertLow"]));
+        assert!(!sp.draft.dirty());
+        assert!(sp.note().is_some_and(|(note, bad)| bad && note.contains("Windows couldn't schedule the alert task")));
+        assert_eq!(Settings::load_from(&file).bool("alertLow"), Some(true));
+        assert_eq!(sp.ask_close(), settings_page::Outcome::Quit, "the user can close once the warning is visible");
     }
 
     /// Options > Sizes in GB is still waiting in the window's writer when Settings' Save of KB is

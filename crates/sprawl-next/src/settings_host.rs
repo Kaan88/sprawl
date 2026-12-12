@@ -705,6 +705,12 @@ impl Next {
                 }
                 return false;
             }
+            Event::Focus(true) => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.refresh_alert_status();
+                }
+                return false;
+            }
             Event::CloseRequested => {
                 self.close_window(cx);
                 return true;

@@ -243,7 +243,12 @@ pub struct Invalid {
 /// settings are written in their turn with the window's other writes, and the settings as
 /// written come back (a list another window changed meanwhile holds both windows' items), or
 /// why they were not.
-pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, WriteError>>;
+pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<WrittenSettings, WriteError>>;
+
+pub struct WrittenSettings {
+    pub settings: Settings,
+    pub alert_warning: Option<&'static str>,
+}
 
 pub enum WriteError {
     Failed(String),
@@ -281,6 +286,7 @@ struct SaveDraft {
 pub struct SaveAttempt {
     draft: Arc<SaveDraft>,
     pub sequence: u64,
+    pub alert_warning: Option<&'static str>,
     values: Vec<(&'static str, String)>,
     retries: Vec<&'static str>,
     history: Option<HistoryChoice>,
@@ -346,6 +352,7 @@ pub struct Draft {
     /// What the last Save could not apply (Explorer's menu, a permission the store refused), in
     /// 1.0.16's words; empty after a Save that applied everything.
     pub unapplied: Vec<String>,
+    pub(crate) alert_warning: Option<&'static str>,
 }
 
 /// Where History on disk counts and clears, and how its worker tells the window it is done.
@@ -583,7 +590,7 @@ impl Draft {
         let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
             settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
-            looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(),
+            looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(), alert_warning: None,
             history,
         }
     }
@@ -690,6 +697,7 @@ impl Draft {
     /// in [`unapplied`](Self::unapplied).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
         self.unapplied.clear();
+        self.alert_warning = None;
         if let Some(bad) = self.invalid() {
             return Err(bad.message);
         }
@@ -774,6 +782,7 @@ impl Draft {
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
+            alert_warning: None,
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
             history: self.history_edit,
@@ -794,10 +803,11 @@ impl Draft {
             (Store::File(path), None) => {
                 // a refusal by the save's own checks is a sentence of its own, said as it is
                 staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
-                staged
+                WrittenSettings { settings: staged, alert_warning: None }
             }
         };
-        self.settings = written;
+        self.settings = written.settings;
+        self.alert_warning = written.alert_warning;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
         self.looks = Picks::from_settings(|k| self.settings.get(k));
