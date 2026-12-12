@@ -287,7 +287,8 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     // closing mid clean-up asks first (what is gone stays gone; the rest is left as it was)
     // (Sprawl's own box doesn't block: the close is called off, and "Close anyway" exits)
     win32::on_close(hwnd, || {
-        if with(|s| s.advisor.cleanup.running().is_some() || s.advisor.deleting.is_some() || s.advisor.wiping.is_some()) == Some(true) {
+        let blocked = with(|s| s.dialogs.requires_acknowledgement() || s.advisor.cleanup.running().is_some() || s.advisor.deleting.is_some() || s.advisor.wiping.is_some());
+        if blocked != Some(false) {
             with(|s| s.ask_close());
             return false;
         }
@@ -716,7 +717,8 @@ pub(crate) fn bind(root: &FrameworkElement) -> windows_core::Result<SwapChainPan
     keep(root.cast::<UIElement>()?.PreviewKeyDown(|_, e| {
         let Some(e) = e.as_ref() else { return };
         let Ok(k) = e.Key() else { return };
-        if with(|st| st.dialog_key(k.0) || st.wizard_key(k.0)).unwrap_or(false) {
+        let repeat = e.KeyStatus().map_or(true, |status| status.WasKeyDown);
+        if with(|st| st.dialog_key(k.0, repeat) || st.wizard_key(k.0)).unwrap_or(false) {
             let _ = e.SetHandled(true);
         }
     })?);

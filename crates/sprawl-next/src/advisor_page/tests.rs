@@ -20,6 +20,9 @@ use sprawl_shell::advisor_logic::{Only, Sort};
 use crate::clean_flow::tests::{finding, report, tree, with_fixture};
 use crate::cleaners_page::Policy;
 
+#[path = "uninstall_tests.rs"]
+mod uninstall_tests;
+
 /// A run's policy that may write (the red button is not refused as a picture's), with nothing
 /// wired to write with: the memory is never saved anywhere.
 const WRITES: Policy = Policy { persist: true, profile: false };

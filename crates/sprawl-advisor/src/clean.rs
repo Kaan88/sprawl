@@ -247,6 +247,8 @@ pub struct Outcome {
     /// Bytes sent to the Recycle Bin (freed only when the bin is emptied), and their files.
     pub recycled: u64,
     pub recycled_files: u64,
+    /// Names changed by a checked manual Delete, including empty folders and zero-byte files.
+    pub removed: Vec<PathBuf>,
     /// A tool finished without a problem, but what it saved couldn't be measured (its folder
     /// couldn't be read completely before or after): nothing is credited, and it isn't a failure.
     pub saving_unknown: bool,
@@ -933,12 +935,23 @@ pub enum Shown {
 /// [`run_with`] for a privacy part bound to what its review showed (`shown`, see [`Shown`]);
 /// None runs as [`run_with`] does.
 pub fn run_shown(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, shown: Option<&Shown>, progress: &mut dyn FnMut(u64)) -> Outcome {
-    run_bound(path, action, spare, bin, stop, &mut RunCtx::default(), shown, progress)
+    run_bound(path, action, spare, bin, stop, &mut RunCtx::default(), shown, None, progress)
 }
 
 /// [`run_with`] as one of several items of the same Delete, which share `ctx`.
 pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, progress: &mut dyn FnMut(u64)) -> Outcome {
-    run_bound(path, action, spare, bin, stop, ctx, None, progress)
+    run_bound(path, action, spare, bin, stop, ctx, None, None, progress)
+}
+
+/// A checked Delete can revalidate its selection at the root and its protections at each change.
+#[derive(Clone, Copy)]
+pub enum DeleteStep { Root, Change }
+
+pub type OpenedCheck<'a> = dyn FnMut(&Path, &std::fs::File, DeleteStep) -> Option<String> + 'a;
+
+#[allow(clippy::too_many_arguments)]
+pub fn remove_ctx_checked(path: &Path, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, check: &mut OpenedCheck<'_>, progress: &mut dyn FnMut(u64)) -> Outcome {
+    run_bound(path, &Action::Remove, spare, bin, stop, ctx, None, Some(check), progress)
 }
 
 /// Why a part bound to its review is held before it is opened: bound to nothing, or to what
@@ -953,7 +966,7 @@ fn shown_refusal(action: &Action, shown: Option<&Shown>) -> Option<&'static str>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, progress: &mut dyn FnMut(u64)) -> Outcome {
+fn run_bound(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, check: Option<&mut OpenedCheck<'_>>, progress: &mut dyn FnMut(u64)) -> Outcome {
     let mut o = Outcome::default();
     if let Some(why) = shown_refusal(action, shown) {
         o.problem(path, why);
@@ -1073,7 +1086,7 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
                 o.problem(path, "left alone: not the copies Sprawl found")
             }
         }
-        _ => tree(path, action, spare, bin.as_deref_mut(), stop, ctx, &mut o, progress),
+        _ => tree(path, action, spare, bin, stop, ctx, check, &mut o, progress),
     }
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
@@ -2168,7 +2181,7 @@ fn arrived(p: &Path, listed: Option<&Listed>, stop: &AtomicBool, o: &mut Outcome
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
+fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, mut check: Option<&mut OpenedCheck<'_>>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
         return;
@@ -2196,10 +2209,25 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     if let (Some(ft), Some(now)) = (ft, parent_now()) {
         ctx.met(parent, now, ft);
     }
-    let (h, info) = match win::open(path) {
+    let (h, mut info) = match win::open(path) {
         Ok(x) => x,
         Err(e) => return o.problem(path, e),
     };
+    let checked = check.is_some();
+    if let Some(check) = check.as_deref_mut() {
+        if let Some(why) = win::check_opened(&h, |file| check(path, file, DeleteStep::Root)) {
+            return o.problem(path, format!("not deleted, {why}"));
+        }
+        if stop.load(Ordering::Relaxed) {
+            o.stopped = true;
+            return;
+        }
+        // The review may have waited for the window. Read again for the engine's time checks.
+        info = match win::info(&h) {
+            Ok(info) => info,
+            Err(e) => return o.problem(path, e),
+        };
+    }
     let (mut root_new, mut root_took) = (false, false);
     if spare.replaced(path, &info) {
         if !spare.take_root_replaced.is_some_and(|(id, volume)| id == info.id && volume == info.volume) {
@@ -2250,9 +2278,22 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 // a file to the bin
                 (Ok(_), Some(b)) => {
                     ctx.before_ours(parent, parent_now(), ft);
-                    if let Err(why) = recycle_one(path, &h, info.size, 1, b, o, progress) {
+                    let mut before_move = || {
+                        if let Some(check) = check.as_deref_mut() {
+                            if let Some(why) = win::check_opened(&h, |file| check(path, file, DeleteStep::Change)) {
+                                return Err(why);
+                            }
+                            let current = win::info(&h).map_err(|err| err.to_string())?;
+                            if stop.load(Ordering::Relaxed) || current.newest != info.newest || current.size != info.size {
+                                return Err("the item changed or the Delete was stopped".into());
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Err(why) = recycle_checked(path, &h, info.size, 1, b, o, progress, &mut before_move) {
                         o.problem(path, why);
                     } else {
+                        if checked { o.removed.push(path.to_path_buf()); }
                         if root_took { o.took(path, spare); }
                         ctx.took_a_name(&info);
                         ctx.changed_by_us(parent, parent_now());
@@ -2260,7 +2301,12 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 (Ok(_), None) => {
                     ctx.before_ours(parent, parent_now(), ft);
+                    if !allow_change(&mut check, path, &h, o) { return; }
+                    if checked && !win::info(&h).is_ok_and(|now| now.newest == info.newest && now.size == info.size) {
+                        return o.problem(path, "the item changed while Sprawl checked it");
+                    }
                     if delete_one(path, &h, &info, o, progress) {
+                        if checked { o.removed.push(path.to_path_buf()); }
                         if root_took { o.took(path, spare); }
                         // a delete is done when its handle closes: only then is the folder's time new
                         drop(h);
@@ -2277,6 +2323,11 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     // a cloud or offline folder is not listed: listing it can download it
     if info.attrs & crate::dupes::NOT_LOCAL != 0 {
         return o.problem(path, "left alone: a cloud or offline folder");
+    }
+    if checked && bin.is_some() {
+        // Windows cannot make enumerating a directory and renaming it to the bin atomic.
+        // Falling back to files on a refused folder could remove more than the old operation.
+        return o.problem(path, "Sprawl can't safely move this folder to the Recycle Bin from a search result. Scan the folder first");
     }
     // to the bin: the whole folder when nothing in it must stay. One move, one record that
     // Explorer can put back; 1.0 recycled every file alone, flushing a record for each and
@@ -2390,6 +2441,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             // a folder taken as new that is left now: counted only if it, or something in it, went
             let owed_here = owed.take_if(|(at, _)| *at == stack.len());
             if f.remove {
+                if !allow_change(&mut check, &f.path, &f.h, o) { continue; }
                 match stack.last() {
                     Some(t) => ctx.before_ours(&t.path, now_of(&t.h), ft),
                     None => ctx.before_ours(parent, parent_now(), ft),
@@ -2403,6 +2455,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 let (fpath, _) = (f.path, drop(f.h));
                 if gone.is_ok() {
+                    if checked { o.removed.push(fpath.clone()); }
                     if let Some((_, p)) = owed_here {
                         o.took(&p, spare);
                     }
@@ -2435,13 +2488,23 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             o.kept(keep);
             continue;
         }
-        let (h, info) = match win::open(&k) {
+        let (h, mut info) = match win::open(&k) {
             Ok(x) => x,
             Err(e) => {
                 o.problem(&k, e);
                 continue;
             }
         };
+        if checked {
+            if !allow_change(&mut check, &k, &h, o) { continue; }
+            info = match win::info(&h) {
+                Ok(info) => info,
+                Err(e) => {
+                    o.problem(&k, e);
+                    continue;
+                }
+            };
+        }
         if let Some(slot) = top.listed.as_mut().and_then(|l| l.get_mut(&name_key(&k))) {
             *slot = Some(Opened::of(&info));
         }
@@ -2560,6 +2623,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 (Ok(_), None) => delete_one(&k, &h, &info, o, progress),
             };
             if gone {
+                if checked { o.removed.push(k.clone()); }
                 settle(&mut owed, o, spare);
                 if took_here { o.took(&k, spare); }
                 drop(h);
@@ -2569,6 +2633,14 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         }
     }
+}
+
+fn allow_change(check: &mut Option<&mut OpenedCheck<'_>>, path: &Path, handle: &win::Handle, out: &mut Outcome) -> bool {
+    if let Some(why) = check.as_deref_mut().and_then(|check| win::check_opened(handle, |file| check(path, file, DeleteStep::Change))) {
+        out.problem(path, format!("not deleted, {why}"));
+        return false;
+    }
+    true
 }
 
 /// Something went inside the folder taken as new that `owed` holds: it is counted as taken now.
@@ -2810,6 +2882,11 @@ impl std::fmt::Display for Moved {
 /// Move one opened item (a file, or a folder with everything in it) into `bin`, with the bin's
 /// record beside it so Explorer can put it back.
 fn recycle_one(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Result<crate::recycle::Bin, String>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) -> Result<(), Moved> {
+    recycle_checked(p, h, bytes, files, bin, o, progress, &mut || Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recycle_checked(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Result<crate::recycle::Bin, String>, o: &mut Outcome, progress: &mut dyn FnMut(u64), before_move: &mut dyn FnMut() -> Result<(), String>) -> Result<(), Moved> {
     let b = match bin {
         Ok(b) => b,
         Err(why) => return Err(Moved::Held(format!("not sent to the Recycle Bin, {why}; left as it is"))),
@@ -2835,6 +2912,10 @@ fn recycle_one(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Resu
         if let Err(e) = record_file.write_all(&crate::recycle::record(p, bytes, now)).and_then(|_| record_file.sync_all()) {
             let _ = win::delete_file(&record_file);
             return Err(Moved::Held(format!("not sent to the Recycle Bin, its record couldn't be saved ({e}); left as it is")));
+        }
+        if let Err(why) = before_move() {
+            let _ = win::delete_file(&record_file);
+            return Err(Moved::Held(why));
         }
         return match win::rename(h, &to) {
             Ok(()) => {
@@ -3277,9 +3358,6 @@ pub(crate) mod win {
         fn SetEndOfFile(h: H) -> i32;
         fn ReOpenFile(h: H, access: u32, share: u32, flags: u32) -> H;
         fn DeviceIoControl(h: H, code: u32, inbuf: *const c_void, inlen: u32, outbuf: *mut c_void, outlen: u32, returned: *mut u32, overlapped: *mut c_void) -> i32;
-        fn FindFirstStreamW(name: *const u16, level: u32, data: *mut c_void, flags: u32) -> H;
-        fn FindNextStreamW(find: H, data: *mut c_void) -> i32;
-        fn FindClose(find: isize) -> i32;
         pub(super) fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
         fn GetModuleHandleW(name: *const u16) -> H;
@@ -3398,6 +3476,13 @@ pub(crate) mod win {
     }
 
     pub(crate) struct Handle(H);
+
+    pub(super) fn check_opened<T>(handle: &Handle, check: impl FnOnce(&std::fs::File) -> T) -> T {
+        use std::os::windows::io::FromRawHandle;
+        // The ManuallyDrop view only borrows the handle for this call. Handle still closes it.
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle.0.cast()) });
+        check(&file)
+    }
 
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -3552,60 +3637,7 @@ pub(crate) mod win {
         Ok((h, info))
     }
 
-    /// The names of the file's named data streams, each as Windows writes it (":name:$DATA"),
-    /// the unnamed one (its ordinary content) left out. An empty list for a file with none, and
-    /// for a volume that has no named streams at all (FAT32, exFAT): there the call answers
-    /// "unsupported" rather than "no streams", which is not a problem to report. The volume's
-    /// flags are asked through `h`, the open handle, so a FAT volume mounted inside a folder of
-    /// another drive is told right.
-    pub(crate) fn streams(p: &Path, h: &Handle) -> std::io::Result<Vec<String>> {
-        // WIN32_FIND_STREAM_DATA { LARGE_INTEGER StreamSize; WCHAR cStreamName[MAX_PATH + 36] }
-        #[repr(C)]
-        struct Data {
-            size: i64,
-            name: [u16; 296],
-        }
-        let has_streams = volume_has_streams(h);
-        let w = wide(p);
-        let mut data = Data { size: 0, name: [0; 296] };
-        // SAFETY: `data` is one WIN32_FIND_STREAM_DATA; level 0 is FindStreamInfoStandard.
-        let find = unsafe { FindFirstStreamW(w.as_ptr(), 0, (&mut data as *mut Data).cast(), 0) };
-        if find as isize == -1 {
-            let e = std::io::Error::last_os_error();
-            if no_named_streams(e.raw_os_error(), has_streams) {
-                return Ok(Vec::new());
-            }
-            return Err(e);
-        }
-        let find = Handle(find);
-        let mut names = Vec::new();
-        loop {
-            let n = data.name.iter().position(|&c| c == 0).unwrap_or(data.name.len());
-            let name = String::from_utf16_lossy(&data.name[..n]);
-            if !name.is_empty() && name != "::$DATA" {
-                names.push(name);
-            }
-            // SAFETY: the find handle came from FindFirstStreamW; `data` is its buffer.
-            if unsafe { FindNextStreamW(find.0, (&mut data as *mut Data).cast()) } == 0 {
-                let e = std::io::Error::last_os_error();
-                // ERROR_HANDLE_EOF: the last stream has been listed
-                if e.raw_os_error() != Some(38) {
-                    return Err(e);
-                }
-                break;
-            }
-        }
-        // SAFETY: `find` is an open find handle, closed once by FindClose (not CloseHandle).
-        let h = std::mem::ManuallyDrop::new(find);
-        unsafe { FindClose(h.0 as isize) };
-        Ok(names)
-    }
-
-    /// Whether a file-listing error means there are no named streams to list: exFAT and FAT32
-    /// answer `FindFirstStreamW` with "invalid parameter", "invalid function" or "not supported",
-    /// which is only "no streams" on a volume whose flags lack FILE_NAMED_STREAMS; a volume that
-    /// has them must not have a real failure pass for an empty list. A folder answers "end of
-    /// file", which is always no streams.
+    /// Only a volume that advertises no streams can treat unsupported queries as empty.
     pub(crate) fn no_named_streams(code: Option<i32>, volume_has_streams: Option<bool>) -> bool {
         match code {
             Some(38) => true,
@@ -3623,6 +3655,61 @@ pub(crate) mod win {
         // SAFETY: only `flags` is written; the other buffers are null and of length 0.
         let ok = unsafe { GetVolumeInformationByHandleW(h.0, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) };
         (ok != 0).then_some(flags & FILE_NAMED_STREAMS != 0)
+    }
+
+    /// Data streams on the object named by the held handle. A truncated inventory, an invalid
+    /// name or an unrecognized filesystem response cannot authorize removing the object.
+    pub(crate) fn data_stream_names(h: &Handle) -> std::io::Result<Vec<String>> {
+        let has_streams = volume_has_streams(h);
+        if has_streams == Some(false) {
+            return Ok(Vec::new());
+        }
+        let mut data = vec![0u64; 512];
+        loop {
+            if unsafe { GetFileInformationByHandleEx(h.0, 7, data.as_mut_ptr().cast(), std::mem::size_of_val(data.as_slice()) as u32) } != 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if no_named_streams(err.raw_os_error(), has_streams) {
+                return Ok(Vec::new());
+            }
+            match err.raw_os_error() {
+                Some(122 | 234) if data.len() < 8192 => data.resize(data.len() * 2, 0),
+                _ => return Err(err),
+            }
+        }
+        let bytes = std::mem::size_of_val(data.as_slice());
+        let mut offset = 0;
+        let mut names = Vec::new();
+        loop {
+            // FILE_STREAM_INFO has a 24-byte header followed by the UTF-16 stream name.
+            let invalid = || std::io::Error::other("Windows returned an incomplete stream inventory");
+            if offset + 24 > bytes {
+                return Err(invalid());
+            }
+            let header = data[offset / 8];
+            let next = header as u32 as usize;
+            let length = (header >> 32) as usize;
+            if length == 0 || !length.is_multiple_of(2) || length > bytes - offset - 24 {
+                return Err(invalid());
+            }
+            // SAFETY: offset is aligned, the header is 24 bytes, and length is bounded and even.
+            let name = unsafe { std::slice::from_raw_parts(data.as_ptr().add(offset / 8 + 3).cast::<u16>(), length / 2) };
+            let name = String::from_utf16(name).map_err(|_| invalid())?;
+            if name != "::$DATA" {
+                if !name.starts_with(':') || !name.ends_with(":$DATA") || name.contains('\0') {
+                    return Err(invalid());
+                }
+                names.push(name);
+            }
+            if next == 0 {
+                return Ok(names);
+            }
+            if !next.is_multiple_of(8) || next < 24 + length || next > bytes - offset {
+                return Err(invalid());
+            }
+            offset += next;
+        }
     }
 
     /// Tests: whether the volume holding the open item can hold junctions and links
@@ -4104,12 +4191,10 @@ pub(crate) mod win {
 
     /// Delete exactly the opened item (an empty folder, a file, a link), read-only or not.
     pub(crate) fn delete(h: &Handle) -> std::io::Result<()> {
-        // POSIX semantics (the name goes at once) and read-only ignored: Windows 10 1809 and later
-        let flags: u32 = 0x1 | 0x2 | 0x10;
-        if unsafe { SetFileInformationByHandle(h.0, 21, (&flags as *const u32).cast(), 4) } != 0 {
-            return Ok(());
-        }
-        let first = std::io::Error::last_os_error();
+        let first = match mark_posix_delete(h) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
         // 87 (an older Windows, or a volume without it): clear read-only, then delete on close
         if first.raw_os_error() != Some(87) && first.raw_os_error() != Some(1) {
             return Err(first);
@@ -4122,6 +4207,18 @@ pub(crate) mod win {
         }
         let yes: u8 = 1;
         if unsafe { SetFileInformationByHandle(h.0, 4, (&yes as *const u8).cast(), 1) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Mark for POSIX unlink. The caller must keep writer-excluding handles until this
+    /// delete handle has closed and the name is out of the namespace.
+    pub(crate) fn mark_posix_delete(h: &Handle) -> std::io::Result<()> {
+        // FileDispositionInfoEx, DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+        let flags: u32 = 0x1 | 0x2 | 0x10;
+        if unsafe { SetFileInformationByHandle(h.0, 21, (&flags as *const u32).cast(), 4) } != 0 {
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
@@ -4150,7 +4247,7 @@ pub(crate) mod win {
 
     /// Mark the opened item to be deleted when its handle closes (`on`), or take the mark back.
     /// Not POSIX semantics: the name stays until the handle closes, so the mark can be undone.
-    pub(super) fn mark_delete(h: &Handle, on: bool) -> std::io::Result<()> {
+    pub(crate) fn mark_delete(h: &Handle, on: bool) -> std::io::Result<()> {
         // FILE_DISPOSITION_INFO_EX: DELETE and IGNORE_READONLY, or DO_NOT_DELETE (0)
         let flags: u32 = if on { 0x1 | 0x10 } else { 0 };
         if unsafe { SetFileInformationByHandle(h.0, 21, (&flags as *const u32).cast(), 4) } != 0 {
@@ -6400,7 +6497,7 @@ pub(crate) mod tests {
         let partly = Spare { seen: Some(no_id), ..spare.clone() };
         assert_eq!(preview(&base, &m, &partly, 0).unwrap().bytes, 200, "a.log stays; sub's c.log (its folder unchanged) goes");
         let mut o = Outcome::default();
-        tree(&base, &m, &partly, None, &AtomicBool::new(false), &mut RunCtx::default(), &mut o, &mut |_| {});
+        tree(&base, &m, &partly, None, &AtomicBool::new(false), &mut RunCtx::default(), None, &mut o, &mut |_| {});
         assert!(base.join("a.log").exists() && !base.join("sub").join("c.log").exists(), "{:?}", o.problems);
         assert_eq!(o.freed, 200);
         old(&base.join("sub").join("c.log"), 200);

@@ -103,8 +103,7 @@ pub fn foot_progress(verb: DeleteVerb, so_far: &str) -> String {
 
 /// The running card's title: "Deleting 3 items...".
 pub fn card_title(verb: DeleteVerb, count: usize) -> String {
-    let what = if count == 1 { "1 item".to_string() } else { format!("{count} items") };
-    format!("{} {what}...", verb.doing())
+    format!("{} {}...", verb.doing(), plural(count as u64, "item"))
 }
 
 /// The running card's line under the bar, and the bar's share (0 to 1). `size` writes bytes.
@@ -139,6 +138,16 @@ pub fn end_message(damaged: Vec<String>, notes: Vec<String>, late: &str) -> Opti
         Some(("Deleted, with items that appeared meanwhile", late.to_string()))
     } else {
         None
+    }
+}
+
+/// A Stop is part of the outcome, so it stays visible even when the ordinary notes are capped.
+pub fn overwrite_end_message(damaged: Vec<String>, notes: Vec<String>, stopped: Option<&Path>) -> Option<(&'static str, String)> {
+    let report = end_message(damaged, notes, "");
+    match (report, stopped) {
+        (Some((title, text)), Some(path)) => Some((title, format!("{text}\n\n{}: the run was stopped before this item finished", path.display()))),
+        (None, Some(path)) => Some(("Some items were left alone", format!("{}: the run was stopped before this item finished", path.display()))),
+        (report, None) => report,
     }
 }
 
@@ -321,6 +330,10 @@ pub trait Effects: Send + Sync {
     fn exclusions(&self) -> Vec<PathBuf> {
         sprawl_advisor::exclusions::configured()
     }
+    /// The overwrite worker needs a checked read of the complete exclusion settings.
+    fn overwrite_exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(self.exclusions())
+    }
     /// The Keep list as saved now ([`sprawl_advisor::memory::refresh_keeps`]).
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         sprawl_advisor::memory::refresh_keeps(keep)
@@ -338,7 +351,11 @@ pub trait Effects: Send + Sync {
 /// The app's [`Effects`].
 pub struct Live;
 
-impl Effects for Live {}
+impl Effects for Live {
+    fn overwrite_exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        sprawl_advisor::exclusions::for_overwrite()
+    }
+}
 
 /// `p` as it is now: a fresh scan of it, `Some(None)` when it is gone, None when it couldn't
 /// be read.
@@ -358,6 +375,8 @@ pub struct Finished {
     pub results: Vec<(PathBuf, Option<Tree>)>,
     pub notes: Vec<String>,
     pub touched: Vec<PathBuf>,
+    /// Exact changed names from the checked Delete. A partial removal may leave its root.
+    pub removed: Vec<PathBuf>,
     pub took_new: u64,
     pub late: Late,
 }
@@ -370,6 +389,12 @@ pub struct Finished {
 /// bytes so far, at most every 200 ms.
 #[allow(clippy::too_many_arguments)]
 pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: Vec<PathBuf>, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, progress: &mut dyn FnMut(u64)) -> Finished {
+    run_with_opened_check(paths, permanent, basis, confirmed, skipped_at_confirmation, stop, fx, None, progress)
+}
+
+/// Run the manual Delete with an additional check on the handle the engine will act on.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_opened_check(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: Vec<PathBuf>, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, mut opened: Option<&mut sprawl_advisor::clean::OpenedCheck<'_>>, progress: &mut dyn FnMut(u64)) -> Finished {
     use sprawl_advisor::clean::{self, Action, Spare};
     let DeleteBasis { since, seen, total: _, precheck, more, warned, take } = basis;
     // what the question listed by name goes too
@@ -410,15 +435,24 @@ pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: 
             f.notes.push(format!("{}: not deleted, {why}", path.display()));
             continue;
         }
+        if stop.load(Ordering::Relaxed) {
+            f.notes.push(format!("{}: not deleted, the Delete was stopped", path.display()));
+            continue;
+        }
         let take_root_replaced = replaced_root(&take, &path);
         let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone(), plan_roots: None };
         let mut bin = (!permanent).then(|| fx.bin_for(&path));
-        let outcome = clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), stop, &mut ctx, &mut |n| {
+        let mut item_progress = |n| {
             if last.elapsed().as_millis() >= 200 {
                 last = std::time::Instant::now();
                 progress(before + n);
             }
-        });
+        };
+        let outcome = if let Some(check) = opened.as_deref_mut() {
+            clean::remove_ctx_checked(&path, &spare, bin.as_mut(), stop, &mut ctx, check, &mut item_progress)
+        } else {
+            clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), stop, &mut ctx, &mut item_progress)
+        };
         before += outcome.freed + outcome.recycled;
         f.notes.extend(outcome.problems.iter().cloned());
         if let Some(keep) = &outcome.first_kept_path {
@@ -435,9 +469,15 @@ pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: 
         if let Some(why) = left_note(&outcome) {
             f.notes.push(format!("{}: {why}", path.display()));
         }
+        if more && outcome.stopped {
+            f.notes.push(format!("{}: the Delete stopped while working on this item", path.display()));
+        }
         if more {
             // not in the scan on screen: nothing to read back into it
-            f.touched.push(path);
+            if opened.is_none() || !outcome.removed.is_empty() {
+                f.touched.push(path);
+                f.removed.extend(outcome.removed);
+            }
         } else if let Some(now) = fx.read_now(&path) {
             f.results.push((path, now));
         } else {
@@ -890,6 +930,16 @@ pub fn named_warning_left(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwrite_report_keeps_the_stop_even_when_notes_are_capped() {
+        let notes = (0..20).map(|n| format!("fixture note {n}")).collect();
+        let (title, body) = overwrite_end_message(vec!["damaged fixture".into()], notes, Some(Path::new("last folder"))).unwrap();
+        assert_eq!(title, "Some files were damaged");
+        assert!(body.starts_with("damaged fixture"));
+        assert!(!body.contains("fixture note 19"));
+        assert!(body.ends_with("last folder: the run was stopped before this item finished"));
+    }
 
     /// A hand-picked Delete on a leftover test browser profile outside AppData (here in the
     /// repository's target folder): warned about (up to twenty items, then how many more stay),

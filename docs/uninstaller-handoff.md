@@ -20,6 +20,10 @@ as a flag. When Sprawl itself runs as administrator, it doesn't start the uninst
 uninstaller"** is on (off by default), because the uninstaller
 will run as administrator too.
 
+Sprawl verifies the local `.exe` before asking you to confirm and checks that the saved path
+still names the same file when you confirm. It holds the executable against writes and replacement
+until Windows starts it.
+
 | Argument | Meaning |
 |---|---|
 | `--sprawl-uninstall` | Always first. It marks the call as coming from Sprawl. |

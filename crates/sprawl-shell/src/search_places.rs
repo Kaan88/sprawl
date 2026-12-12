@@ -1,7 +1,7 @@
 //! The Search scope, reads and result ordering across drives and saved scans.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -179,6 +179,19 @@ impl Places {
         self.reading.len()
     }
 
+    /// A read that was already running when a rename completed can contain the old
+    /// name. Keep its last published index and allow a fresh read of the drive.
+    pub fn cancel_overlapping_drive_reads(&mut self, changed: &[PathBuf]) {
+        let changed: Vec<_> = changed.iter().map(|path| norm(path)).collect();
+        self.reading.retain(|read| {
+            let overlaps = read.drive.as_deref().is_some_and(|drive| overlaps_roots(&norm(Path::new(drive)), &changed));
+            if overlaps {
+                if let Some(progress) = &read.progress { progress.cancel(); }
+            }
+            !overlaps
+        });
+    }
+
     /// Drives to read for the remembered scope.
     pub fn drives_to_read(&self, fixed: &[String], cur: Option<&str>) -> Vec<String> {
         let busy = |d: &str| {
@@ -239,7 +252,7 @@ impl Places {
                         let _ = tx.send(Err("The drive changed while reading it.".into()));
                         return;
                     }
-                    let Some(ix) = CompactIndex::build_until(&t, || !p2.is_cancelled()) else { return };
+                    let Some(ix) = CompactIndex::build_live_until(&t, || !p2.is_cancelled()) else { return };
                     let ix = Arc::new(ix);
                     Ok(Place { volume: after, ix, as_of: None, read_at: SystemTime::now(), errors: t.errors, drive: Some(r2) })
                 }

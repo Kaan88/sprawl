@@ -464,7 +464,7 @@ impl<'a> Rows<'a> {
         }
         if p.key == "uninstaller" {
             // Browse picks the file with the system's dialog, which a picture and a test do not
-            // open; the page tells the host to (Outcome::Browse) when the button is pressed.
+            // open; the page tells the host to (Outcome::BrowseUninstaller) when the button is pressed.
             self.mark(id, Mark::Suffix(FieldSuffix::new().button("Browse\u{2026}")));
         }
     }

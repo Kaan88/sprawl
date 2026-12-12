@@ -243,7 +243,7 @@ pub static PREFS: &[Pref] = &[
     p("tuneCommunityDays", Sec::Ai, "Fetch community definitions every", "Only when community fetching is on.", Kind::Number(&tuning::COMMUNITY_DAYS, "days")),
     p("oldScanMinutes", Sec::Cleaning, "Old scan warning after", "A clean-up says so when its scan is older than this.", Kind::Number(&tuning::OLD_SCAN_MINUTES, "minutes")),
     // Advisor
-    p("uninstaller", Sec::Cleaning, "Uninstaller", "\"Hand to...\" in Advisor uses this instead of Windows' own uninstaller.", Kind::Text("Full path to an .exe (optional)")),
+    p("uninstaller", Sec::Cleaning, "Uninstaller", "Advisor can hand an app to this program after you confirm.", Kind::Text("Full path to an .exe (optional)")),
     p("mcp", Sec::Ai, "Use Sprawl from your own Claude Code", "Run this once in a terminal; Claude Code can then ask Sprawl about your disk while Sprawl is open.", Kind::Custom),
     p("tuneFindingMinMb", Sec::Cleaning, "Smallest finding listed", "", Kind::Number(&tuning::FINDING_MIN_MB, "MiB")),
     p("tunePartMinKb", Sec::Cleaning, "Smallest cleaner part listed", "", Kind::Number(&tuning::PART_MIN_KB, "KiB")),

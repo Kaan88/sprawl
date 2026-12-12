@@ -10,16 +10,28 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - `--from-setup` de-elevation: done in code (`main.rs` `installed_copy_steps` calls `lifecycle::drop_admin_after_setup`); still needs the hand check after a real Setup-driven update (the copy Setup starts must reopen as the user). `oUpdates` is wired (batch 22).
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
 - Batch 12 native Explorer hand check. Use disposable files in Tree View, File View and Search. Open the row menu with Menu and Shift+F10, then try direct Shift+right-click. Cancel once, then try Rename, Delete and a Properties change. Check the totals and Search after each read, including with a filter on. Exercise the administrator permission switch and a Cut followed by a late paste.
+- Batch 15 Search rename hand check. Use disposable files and folders. Try F2, Enter, Escape and the mouse buttons in the dialog. Check the stem selection and retry after a name collision. Confirm the on-scan reread and other-drive Refresh, including a case-only rename.
+- PR 66 native Recycle Bin hand check before release. Use disposable files and a second fixed NTFS drive on real Windows.
+  - Select a file from the other drive's index in Search. Cancel the Recycle Bin confirmation and verify the file stays in place. Confirm on the next attempt and verify Explorer lists the right original location, name, and size. Check that Search drops the recycled file. Restore it in Explorer, verify its contents at the original path, and refresh Search to find it again.
+  - On the test volume, try a disabled Recycle Bin, a bin with insufficient capacity, and a file held open without delete sharing. For each, verify Sprawl reports what it left alone and the source stays in place. Restore the volume's original Recycle Bin settings after the check.
+  - Verify the refusals for external folders on the Recycle Bin route and for saved-scan rows. On removable media with verifiable file IDs, cancel the explicit permanent confirmation once before confirming on a disposable file. With fixed-drive and removable files selected together, verify the Recycle Bin action leaves the removable file alone.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
 - Verify batch 17 in an elevated Windows VM with a disposable volume. Cover Stop and close with leftover scratch, cleanup of a verified private mount, and the notice after an interrupted virtual disk shrink.
 - Batch 10 hand checks: walk the wizard on a fresh profile, then test an upgrade with `wizard_done=1`. Verify Explorer's verb after Finish, the all-users elevation prompt on the next launch, and the update check after Finish or Skip with automatic checks enabled. The tests use fixture settings and fake registry and update actions.
 - MCP (batch 21): check a mixed-integrity session on Windows with one elevated Sprawl window and an unelevated Claude Code client. With the switch off, check the published scan and refuse a fresh read with Sprawl's rights. Enable and save the switch in Settings, retry without restarting, then turn it off again. Check that Setup hands the pipe to the replacement window, and that the original reclaims it if Setup fails.
+- Advisor uninstall handoff (batch 23): on Windows, check that Installed apps opens and the clipboard contains the app name. On a Steam test account, verify that Steam opens its uninstall prompt and dismiss it. Use a harmless argument-recording executable to check Settings Browse, the default No button, and the HKLM switch in an elevated window.
 
 ## Wipe and shrink follow-ups
 
 - PR 61 H2. Protect shrink-record publication against a different process replacing the validated file after its handle is released and before the replace-enabled rename. Cover both publication and retirement of an individual entry.
 - PR 61 M1. Verify the durability of shrink-record publication across power loss. The staged file is flushed before rename. Establish what guarantees the published name survives, then test recovery on a disposable VM volume.
 - PR 61 WinUI parity. Deliver private mount detach errors to the legacy wipe result when cleanup finishes after the worker has already returned.
+
+## PR 67 Search rename follow-ups for 2.1
+
+- Close the narrow race between the final folder-contents check and the rename. Windows can require releasing descendant handles before moving the folder, which leaves time for another process to change what moves with it.
+- Review theoretical file-ID reuse. The recorded volume and file ID protect against ordinary replacement. A reused ID on the same volume could make a later item look like the one scanned.
+- Reconcile overlapping Search indexes whose root paths differ in case. Keep exact item spellings on case-sensitive volumes while recognizing root aliases that name the same folder.
 
 ## Setup wizard follow-ups
 
@@ -61,8 +73,9 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 
 - Batch 23a hand check before release. Open AI settings in a 1.0.16 test profile with an Anthropic key and OpenAI-compatible keys on two ports. Verify each key is recognised, Test connection works with a test credential, and forgetting one host leaves the other alone. Automated tests inject credentials and transport.
 - Batch 23b hand check before release. With a disposable Windows profile, check streaming replies, web consent and Stop on a hosted provider, plus the in-app Claude Code snapshot tools and the report-only fallback. Verify approved rules appear after a fresh check and the request log opens in Notepad. Automated tests use fixture replies and temporary data.
-- Batch 23 follow-ups. Restore reuse of the saved Find more result on a subsequent scan, and the reply summaries shown directly on a finding or cleaner part. The cleanup review’s **Scan again** action and uninstaller handoff remain separate.
+- Batch 23 follow-ups. Restore reuse of the saved Find more result on a subsequent scan, and the reply summaries shown directly on a finding or cleaner part. The cleanup review’s **Scan again** action remains separate. Uninstaller handoff is implemented, with Windows hand checks above.
 - Batches 14–16 can call `Next::reread_after_mutation` in `crates/sprawl-next/src/mutation_reread.rs` after a mutation. Pass the original scan ID, scan branches with their original `RowPath` volume identities, every known affected area, and whether the scan coverage leaves an uncertain outcome. Pass an empty branch list for an operation on an other-place Search result. Capture `Page::search_selection` before an asynchronous check or prompt and use `Page::search_mutation_refusal` before preparing and committing the mutation. For scan-only routes use `Rereads::scan_refusal` along with the route's own scan identity check. The window owns both read rounds, filter publication, Search indexing, and scan replacement. A scan or overlapping drive Refresh that started before the final round can miss a delayed shell effect and remains stale. Saved or startup search indexes can be replaced for mutation purposes by scanning the folder. Mixed scan methods and standalone file rereads can make totals approximate. Explorer extensions and a later paste can affect paths outside the bounded branch.
+- Batch 14 requires a fresh scan and reselection for rows from History. Snapshots lack the original volume and item IDs. Revisit saved-scan Delete if History starts retaining those IDs. Moving an external Search folder to the Recycle Bin is held because a new entry can arrive between an inventory and a folder rename.
 - PR 57 follow-up. Real reread patches restore surviving Tree View and File View selections, expanded folders and scroll anchors. Repeated branch replacements still accumulate detached nodes in the scan's backing storage. Measure that growth and compact when warranted, preserving node references held by the index, treemap and asynchronous readers.
 - Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
 - Sprawl 25: headless map tests bypass outer App callbacks/native routing; default page reads reduced-motion; CI runs WinUI tests that spawn cmd/children without CREATE_NO_WINDOW.
@@ -106,12 +119,19 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
 - Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
 - PR 52 (2.0 blockers), for 2.1:
-  - The row menu's "Overwrite and delete..." (`rowmenu.rs:187`) is greyed. Say when it returns, as Settings' greyed rows do.
-  - Search: F2 (rename) does nothing and says nothing.
-  - Extend Restore preference defaults as the remaining settings are wired (`uninstaller`, Search's column switches and the elevated handoff permission).
+  - The Tree View and File View inline rename editor can have its own PR if the owner still wants it.
+  - Extend Restore preference defaults to Search's column switches when they are wired. The configured uninstaller and eligible elevated handoff permission now reset through Settings.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
+- 2.1, PR 65 (low). In `sprawl-advisor/src/overwrite.rs`, the final `same_streams` inventory compares names and count. A replacement under the same stream name between that check and `mark_posix_delete` can escape detection. Verify stream identity through deletion and leave the file alone if continuity cannot be established.
+- 2.1, PR 65 test gaps.
+  - Exercise a real concurrent writer between the checked handle closing and the data handle being released.
+  - Exercise replacement of an NTFS alternate data stream under the same name.
+  - Exercise WinUI native close, Escape and explicit overwrite report acknowledgment in one integration test.
+  - Deliver a delayed WinUI close-confirmation callback after another operation starts.
+  - Measure reconciliation of a large batch of siblings.
+- 2.1, PR 64 (low). `remove_single_keys` in `sprawl-advisor/src/config.rs` (~509–525) can repeat a successful legacy credential delete on retry after a partial failure. Keep track of which deletion succeeded so the retry only attempts the remaining work.
 - PR 53 (batch 24) reviews, for 2.1:
   - The full review of the whole port, moved to 2.1 by the owner.
   - Check that the files inside Setup (its embedded payload) are the same bytes as the standalone `sprawl.exe` and DLL the manifest lists (`sprawl-release build` hashes the standalone copies only).

@@ -61,8 +61,7 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Overwrite and delete, AI, and Search's rename (F2) are still
-//! pending for 2.1. Their menu rows are greyed.
+//! Advisor and Cleaners AI are pending for 2.1.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -101,6 +100,7 @@ mod ai_proposals;
 mod advisor_more_draw;
 mod advisor_remembered_draw;
 mod advisor_page;
+mod advisor_uninstall;
 mod alert;
 mod alert_notice;
 mod alert_task;
@@ -111,6 +111,7 @@ mod community_downloads;
 mod clock;
 mod delete_draw;
 mod delete_host;
+mod search_delete;
 mod deleting;
 pub(crate) mod file_view;
 pub(crate) mod find;
@@ -136,10 +137,12 @@ mod updates_tests;
 mod update_steps_tests;
 pub(crate) mod menus;
 mod mutation_reread;
+mod overwriting;
 pub(crate) mod page;
 mod question;
 mod row_action;
 mod search_explorer;
+mod search_rename;
 pub(crate) mod rowmenu;
 pub(crate) mod search_ui;
 mod table_keys;
@@ -303,6 +306,8 @@ pub(crate) enum Msg {
     Reading(String),
     /// A place was read, or could not be: its name while reading, and the result.
     Place(String, Result<Place, String>),
+    /// Every startup place has sent its result. Rename history can now be retired.
+    StartupPlacesFinished,
     /// A search's answer.
     Hits(Hits),
     /// The worker exited, possibly with a search still awaiting its answer.
@@ -440,6 +445,8 @@ enum KeyAct {
     Open,
     /// Copy the results as files.
     CopyFiles,
+    /// Rename one Search result.
+    Rename,
     /// Reveal the focused result in Tree View or Explorer.
     Reveal,
 }
@@ -1176,7 +1183,7 @@ impl Next {
     fn shortcut(&self, event: &Event) -> Option<(Cmd, bool)> {
         // a box's edit menu, or the manual Delete's sheet (which takes every event first): the
         // keys are theirs
-        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() {
+        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() || self.page.rename.is_some() {
             return None;
         }
         // Delete and Shift+Delete are a box's own editing keys while it has the keyboard: the
@@ -1543,9 +1550,11 @@ impl Next {
             p.as_ref().map(|p| {
                 let mut place = Place::of_slot(k, p);
                 place.read_since = self.page.more.read_started(k);
+                place.gone = self.page.more.gone_ranges().iter().filter_map(|(slot, range)| (*slot == k).then_some(range.clone())).collect();
                 Arc::new(place)
             })
         }));
+        self.page.rereads.retire_rename_indexes();
         self.page.touch();
     }
 
@@ -1565,6 +1574,25 @@ impl Next {
     fn other_search_places_changed(&mut self) {
         self.sync_search_places();
         if self.page.ui.reads.dates.is_empty() {
+            self.page.places_changed();
+            self.search();
+        }
+    }
+
+    fn forget_gone_search_results(&mut self, gone: &[find::Gone]) {
+        let mut changed = false;
+        for place in self.page.places.iter_mut().filter(|p| !p.scan) {
+            let ix = place.ix.clone();
+            for range in gone.iter().filter(|g| Arc::ptr_eq(&g.ix, &ix)).flat_map(|g| &g.ranges) {
+                if place.gone.contains(range) { continue; }
+                if let Some(slot) = place.slot {
+                    let _ = self.page.more.record_gone(slot, range.clone());
+                }
+                Arc::make_mut(place).gone.push(range.clone());
+                changed = true;
+            }
+        }
+        if changed {
             self.page.places_changed();
             self.search();
         }
@@ -1647,7 +1675,7 @@ impl Next {
             let path = path.clone();
             let identity = self.local_inventory.get(&root).cloned().flatten();
             let stamp = drives::VolumeStamp { root: root.clone(), identity, network: None };
-            self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |_| sprawl_core::scan_std(&path, |_| {}));
+            self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |progress| sprawl_core::walk::inventory(&path, progress));
         }
         #[cfg(not(test))]
         self.page.more.read_drive(root);
@@ -1831,7 +1859,7 @@ impl Next {
     }
 
     fn file_operation_running(&self) -> bool {
-        self.page.deleting.wipe.is_some() || self.export_running()
+        self.page.deleting.is_running() || self.export_running()
     }
 
     fn export_running(&self) -> bool {
@@ -1845,6 +1873,7 @@ impl Next {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.page.invalidate();
+        self.cancel_changed_search_delete();
     }
 
     /// The one thread that searches, made when first asked: a search sent while it runs one waits,
@@ -2314,6 +2343,9 @@ impl Next {
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
         }
+        if let Some(rename) = &mut p.rename {
+            rename.release_presses();
+        }
         if let Some(m) = p.deleting.modals.front_mut() {
             m.ui().armed = None;
         }
@@ -2566,14 +2598,22 @@ impl Next {
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
-        (self.page.deleting.wipe.is_some() || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
+        (self.delete_file_op || self.page.deleting.is_running() || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
     }
 
     /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
     /// scan brought up to date with what a clean-up removed, and the window closed when a
     /// clean-up asked to stop for a close has stopped.
-    fn background(&mut self, effect: impl FnOnce(&mut Self, settings_page::Outcome)) {
-        let close = self.take_background();
+    fn background(&mut self, cx: &mut Cx<'_, Msg>) {
+        let (close, overwrite) = self.take_background(Some(cx));
+        if let Some(change) = overwrite {
+            self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
+        }
+        self.settle_background(close, |next, out| next.settings_outcome(cx, out));
+    }
+
+    /// Refresh Settings after worker changes and review any request to finish closing.
+    fn settle_background(&mut self, close: bool, effect: impl FnOnce(&mut Self, settings_page::Outcome)) {
         if !close && self.settings_open.is_some() {
             let status = self.community_status();
             if let (Some(sp), Some(status)) = (&mut self.settings_open, status) {
@@ -2583,12 +2623,12 @@ impl Next {
         self.close_after_operation(close, effect);
     }
 
-    /// [`background`](Self::background) up to the close: true when a clean-up asked to stop
-    /// for a close has stopped.
-    fn take_background(&mut self) -> bool {
+    /// Poll file workers and apply cleanup observations. Return a request to finish closing
+    /// and any overwrite changes that need freshness rereads first.
+    fn take_background(&mut self, cx: Option<&mut Cx<'_, Msg>>) -> (bool, Option<overwriting::Change>) {
         let mut rescans = Vec::new();
         // the manual Delete's check and run first (its rescans go in as it ends)
-        let mut close = self.delete_background();
+        let (mut close, overwrite) = self.delete_background(cx);
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -2608,7 +2648,7 @@ impl Next {
             self.page.rereads.supersede(Instant::now());
             self.apply_rescans(&rescans);
         }
-        close
+        (close, overwrite)
     }
 
     /// What the bodies ask the window to say ([`tabs::Body::take_said`]), in the footer, which
@@ -2640,6 +2680,9 @@ impl Next {
         self.page.tree = Some(Arc::new(t));
         self.page.rereads.unpublished_patch = true;
         if self.page.filtered.is_some() || self.page.filtering.is_some() {
+            self.scan_pending = true;
+            self.page.places_changed();
+            self.invalidate_search();
             self.apply_filter(true);
         } else {
             self.tree_changed();
@@ -3228,6 +3271,9 @@ impl Next {
                     self.page.reading.remove(at);
                 }
                 match result {
+                    Ok(place) if self.page.rereads.read_precedes_rename(&place) => {
+                        self.page.failed.push((label, "This folder changed while it was being read. Scan it again to see the current results.".into()));
+                    }
                     Ok(place) if place.volume.as_ref().is_some_and(|stamp| {
                         stamp.network.is_none()
                             && (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root))
@@ -3250,10 +3296,12 @@ impl Next {
                     self.search();
                 }
             }
+            Msg::StartupPlacesFinished => self.page.rereads.startup_reads_finished(),
             Msg::Hits(hits) => {
                 if !self.page.set_hits(hits, self.gen) {
                     return None;
                 }
+                self.page.rereads.retire_rename_indexes();
             }
             Msg::Folder(Some(dir)) => {
                 let text = self.page.field.text().to_string();
@@ -3911,6 +3959,9 @@ impl Next {
         if self.page.focus == Focus::Rows && action == Some(Action::CopyFiles) && !mods.shift && !mods.alt {
             return if repeat { KeyAct::Done } else { KeyAct::CopyFiles };
         }
+        if self.page.focus == Focus::Rows && action == Some(Action::Rename) {
+            return if repeat { KeyAct::Done } else { KeyAct::Rename };
+        }
         let rows = self.page.live() && !self.page.hits.rows.is_empty();
         if !rows && self.page.focus == Focus::Rows && name != KeyName::Escape {
             return KeyAct::Unused;
@@ -4082,8 +4133,8 @@ impl Next {
             target.paths
         };
         match cmd {
-            // the deletes go through the manual Delete before this (`delete_row_menu`)
-            RowCmd::Off | RowCmd::Delete(_) => RowRun::Nothing,
+            // destructive commands are handled by the manual Delete route in `run_row`
+            RowCmd::Delete(_) | RowCmd::Overwrite => RowRun::Nothing,
             RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             _ if paths.is_empty() => RowRun::Nothing,
@@ -4125,13 +4176,14 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
-        if let RowCmd::Delete(permanent) = cmd {
-            self.delete_row_menu(permanent, target);
-            cx.request_redraw_all();
-            return;
+        match cmd {
+            RowCmd::Delete(permanent) => self.delete_row_menu(permanent, target),
+            RowCmd::Overwrite => self.overwrite_row_menu(target),
+            _ => {
+                let action = self.resolve_row(cmd, target);
+                self.run_row_action(cx, action);
+            }
         }
-        let action = self.resolve_row(cmd, target);
-        self.run_row_action(cx, action);
         cx.request_redraw_all();
     }
 
@@ -4143,6 +4195,10 @@ impl Next {
             return self.delete_tile(tile, permanent);
         }
         if let Some(s) = &target.search {
+            if s.primary.is_some_and(|row| !s.rows.contains(&row)) {
+                self.page.deleting.notice("Not deleted", "The keyboard is on a result outside the picks. Move to a picked result, or press Delete to act on the picks.");
+                return;
+            }
             self.delete_search_rows(s, permanent);
             return self.delete_settle();
         }
@@ -4255,7 +4311,7 @@ impl Next {
         if !self.page.live() {
             return None;
         }
-        if !self.page.picks.contains(&row) {
+        if !by_key && !self.page.picks.contains(&row) {
             self.page.clear_picks();
         }
         self.page.cursor = Some(i);
@@ -5199,16 +5255,22 @@ impl Next {
             return;
         }
         let (folders, profile) = (std::mem::take(&mut self.folders), self.saves);
+        self.page.rereads.startup_reads_started();
         std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, profile) {
-                if !send(Msg::Reading(label.clone())) {
-                    return;
+            std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for Pending { label, read } in find::pending(&folders, profile) {
+                    if !send(Msg::Reading(label.clone())) {
+                        break;
+                    }
+                    let send = send.clone();
+                    workers.push(scope.spawn(move || {
+                        send(Msg::Place(label, read()));
+                    }));
                 }
-                let send = send.clone();
-                std::thread::spawn(move || {
-                    send(Msg::Place(label, read()));
-                });
-            }
+                for worker in workers { let _ = worker.join(); }
+            });
+            send(Msg::StartupPlacesFinished);
         });
     }
 
@@ -5284,6 +5346,9 @@ impl Next {
                     return;
                 }
             }
+        }
+        if self.rename_event(cx, &event) {
+            return;
         }
         // the update bar, when no popup is over it
         self.updater.owner = winicon::hwnd(cx.window());
@@ -5627,6 +5692,10 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
+                    KeyAct::Rename => {
+                        self.rename_command();
+                        if self.page.rename.is_some() || self.page.deleting.modal() { cx.forget_click(); }
+                    }
                     KeyAct::CopyFiles => self.search_copy_files(drives::scan_stamp, |paths, recheck| {
                         let Some(owner) = winicon::hwnd(cx.window()) else { return Ok(false) };
                         sprawl_shell::clipboard::copy_files_checked(owner, paths, recheck)
@@ -5712,6 +5781,7 @@ impl App for Next {
                 cx.timer_at("map-layer", cx.now());
             }
             app.window_event(cx, event);
+            app.watch_search_delete(cx);
         });
         self.publish_mcp();
     }
@@ -5769,7 +5839,7 @@ impl App for Next {
                     self.page.welcome = welcome;
                 }
                 Msg::Welcome(..) => return,
-                Msg::Prepared => self.background(|next, out| next.settings_outcome(cx, out)),
+                Msg::Prepared => self.background(cx),
                 Msg::McpFilters => {
                     if self.take_mcp_filter() {
                         self.apply_filter(false);
@@ -5837,6 +5907,18 @@ impl App for Next {
         }
         match name {
             "close" => return self.close_window(cx),
+            search_rename::FIELD_TIMER => {
+                if let Some(rename) = &mut self.page.rename {
+                    rename.timer(cx);
+                }
+                return;
+            }
+            search_delete::TIMER => {
+                self.background(cx);
+                self.watch_search_delete(cx);
+                cx.request_redraw_all();
+                return;
+            }
             mutation_reread::TIMER => {
                 self.poll_mutation_rereads(cx);
                 cx.request_redraw_all();
@@ -5891,29 +5973,16 @@ impl App for Next {
         self.watch_sync();
         let l = self.page.lay(w, h);
         let popup = self.popup_open();
-        let typing = self.typing_box();
-        let focused = typing && active;
-        // a box of the tab's page has the keyboard (the Cleaners goal box): its caret blinks
-        let body_caret = self.body_caret(cx.anim(), popup, active);
-        let body_box = body_caret.map(|(r, _)| r);
-        let caret_on = if let Some((_, on)) = body_caret {
-            on
-        } else if self.page.focus == Focus::Filter {
-            self.page.filter.field_mut().blink_caret(cx.anim(), "filter", self.blink, focused)
-        } else {
-            self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused)
-        };
+        let focused = self.typing_box() && active;
+        let (body_box, caret_on) = self.frame_caret(cx.anim(), active);
         let view = View { w, h, active, maximized: cx.maximized(), caret_on, bar_active: self.bar.active().0 };
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
             settings_host::paint(&self.page, sp, p, &view);
-            let modal = self.page.deleting.modal();
-            if modal || self.page.deleting.wipe.is_some() {
-                crate::delete_draw::paint(&mut self.page.deleting, &mut self.page.delete_card, &self.page.delete_bar,
-                    p, Rect::new(0.0, 0.0, w, h), &self.page.pal, &self.page.ink, self.page.high_contrast, cx.now());
-            }
-            cx.set_ime_focus(if modal { None } else { sp.ime_rect() });
+            let ime = sp.ime_rect();
+            let modal = self.page.paint_settings_file_operation(p, &view, cx.now());
+            cx.set_ime_focus(if modal { None } else { ime });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
@@ -5948,7 +6017,9 @@ impl App for Next {
         self.map_paint(cx, p, &view, map);
         self.publish_mcp();
         if let Some(wizard) = &mut self.setup_wizard {
-            wizard.paint(p, &self.page, &view);
+            if !self.page.deleting.overwrite_report_pending() {
+                wizard.paint(p, &self.page, &view);
+            }
         } else if !popup && self.settings_refused().is_none() {
             if let Some(offer) = &mut self.setup_offer {
                 offer.paint(p, &self.page, &view);
@@ -5961,6 +6032,9 @@ impl App for Next {
         if focused {
             // the caret's blink redraws its box only
             cx.animating(ime_rect);
+        }
+        if let Some(r) = self.page.rename.as_ref().and_then(search_rename::Dialog::ime_rect).filter(|_| active) {
+            cx.animating(r);
         }
         if let Some(r) = body_box.filter(|_| active) {
             cx.animating(r);
@@ -6081,7 +6155,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        self.setup_wizard.is_some() || p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        self.setup_wizard.is_some() || p.help_card.is_some() || p.rename.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -6095,6 +6169,22 @@ impl Next {
         }
     }
 
+    fn frame_caret(&mut self, anim: &mut mdshared_ui::anim::Animator, active: bool) -> (Option<Rect>, bool) {
+        if let Some(dialog) = &mut self.page.rename {
+            return (None, dialog.blink_caret(anim, self.blink, active));
+        }
+        if let Some((rect, on)) = self.body_caret(anim, self.popup_open(), active) {
+            return (Some(rect), on);
+        }
+        let focused = self.typing_box() && active;
+        let (field, name) = if self.page.focus == Focus::Filter {
+            (&mut self.page.filter, "filter")
+        } else {
+            (&mut self.page.field, "search")
+        };
+        (None, field.field_mut().blink_caret(anim, name, self.blink, focused))
+    }
+
     #[cfg(test)]
     fn draw_main_page(&mut self, p: &mut Painter, view: &View, l: &page::Lay, host: &mut impl PageDrawHost) {
         self.page.paint(p, view, host.animation());
@@ -6104,6 +6194,9 @@ impl Next {
     fn main_ime_rect(&mut self, view: &View, l: &page::Lay, body_box: bool) -> Option<Rect> {
         if !view.active || self.page.help_card.is_some() {
             return None;
+        }
+        if let Some(rename) = &self.page.rename {
+            return rename.ime_rect();
         }
         if body_box { self.body_ime() } else { self.ime_rect(l) }
     }
@@ -9926,11 +10019,13 @@ mod tests {
                 assert_eq!(out, settings_page::Outcome::Redraw);
                 asked = true;
             };
+            let (close, overwrite) = n.take_background(None);
+            assert!(overwrite.is_none());
             if note.is_some() {
-                n.background(|_, _| panic!("closed before the wipe result was read"));
+                n.settle_background(close, |_, _| panic!("closed before the wipe result was read"));
                 n.answer_delete_sheet(deleting::Btn::Yes, true, &mut review);
             } else {
-                n.background(&mut review);
+                n.settle_background(close, &mut review);
             }
             assert!(asked);
             let settings = n.settings_open.as_ref().unwrap();
@@ -12314,7 +12409,7 @@ mod tests {
         let mut n = next();
         n.page.tab = page::SEARCH_TAB;
         n.page.slots[page::FILES_TAB] = tabs::Slot::built(CalledOff(Some("Uncompress didn't finish: the drive is full.".into())));
-        assert!(!n.take_background());
+        assert!(!n.take_background(None).0);
         assert_eq!(n.page.said.as_deref(), Some("Uncompress didn't finish: the drive is full."));
     }
 
@@ -13040,7 +13135,7 @@ mod tests {
             cl.flow.run_scan = Some(5);
             cl.flow.rescans = vec![(gone.clone(), None)];
             drop(cl);
-            assert!(!n.take_background());
+            assert!(!n.take_background(None).0);
             n.page.tree.as_ref().unwrap().nodes[0].size
         };
         assert_eq!(ran(&mut n, 5), 20, "into the scan it ran on");

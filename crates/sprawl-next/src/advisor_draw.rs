@@ -447,7 +447,7 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         y = note(k, y, if pg.whole.is_none() { "Nothing to look at yet: scan a drive or a folder." } else { "The findings come once the scan is looked at." });
     } else {
         match pg.entry {
-            Entry::Group(Group::Uninstall) | Entry::Group(Group::Howto) => y = note(k, y, "Sprawl doesn't run these: each says how, and the size is about what it would win back. Nothing here is ticked for you; a tip about a folder can be ticked with a second click on its box."),
+            Entry::Group(Group::Uninstall) | Entry::Group(Group::Howto) => y = note(k, y, "Each finding explains what you can do and how much space it could free. A tip about a folder can be ticked with a second click on its box."),
             Entry::Group(Group::Know) => y = note(k, y, "Nothing to do here, or nothing safe to do. Listed so the space is accounted for."),
             Entry::Growth => y = crate::advisor_more_draw::growth(pg, k, view, y),
             Entry::Caches => y = note(k, y, "Application caches are ticked on the Cleaners tab."),
@@ -970,6 +970,9 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
     }
     if f.command.is_some() && why.is_none() {
         places.push((if pg.show_command { "Hide the command" } else { "Show the command" }.into(), Some(glyph::CODE), Kind::Subtle, Hit::ShowCommand, false));
+    }
+    if let (Some(pick), Some(handoff)) = (&pg.sel, pg.uninstall_action()) {
+        places.push((handoff.label(), None, Kind::Secondary, Hit::Uninstall(pick.clone(), handoff), false));
     }
     let mut left = x;
     for (label, icon, kind, hit, gated) in places {
