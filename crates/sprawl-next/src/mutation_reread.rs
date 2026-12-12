@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use sprawl_core::{Tree, ROOT};
@@ -32,7 +33,11 @@ pub(crate) struct Rereads {
     approximate: bool,
     pub(crate) unpublished_patch: bool,
     changed_areas: BTreeMap<String, Instant>,
+    /// Paths are needed only while startup reads may still deliver older results.
     completed_renames: BTreeMap<String, Instant>,
+    startup_reads_pending: bool,
+    /// Published indexes keep their stale status for the life of that index.
+    renamed_indexes: Vec<Weak<sprawl_core::compact::CompactIndex>>,
     changed_anywhere: Option<Instant>,
     rename_note: Option<String>,
 }
@@ -113,7 +118,9 @@ impl Rereads {
         self.supersede(Instant::now());
         self.unpublished_patch = false;
         self.approximate = false;
-        self.stale_scan = roots.iter().any(|root| self.overlaps_change(root, Some(began)) || self.overlaps_rename(root, Some(began)));
+        // Rename refuses while a scan runs. Only delayed shell effects can
+        // overlap a replacement scan's read.
+        self.stale_scan = roots.iter().any(|root| self.overlaps_change(root, Some(began)));
     }
 
     fn mark_changed(&mut self, area: &Area, when: Instant) {
@@ -138,15 +145,32 @@ impl Rereads {
     fn stale_place(&self, place: &Place) -> bool {
         let read_since = place.read_since.filter(|_| place.saved.is_none() && place.errors == 0);
         let root = search_places::norm(&place.root);
-        !place.scan && (self.overlaps_change(&root, read_since) || self.overlaps_rename(&root, place.read_since))
+        !place.scan && (self.overlaps_change(&root, read_since) || self.index_was_renamed(place))
     }
 
-    fn overlaps_rename(&self, root: &str, read_since: Option<Instant>) -> bool {
-        self.completed_renames.iter().any(|(path, changed)| read_since.is_none_or(|started| started <= *changed) && overlaps(path, root))
+    fn index_was_renamed(&self, place: &Place) -> bool {
+        let index = Arc::as_ptr(&place.ix);
+        self.renamed_indexes.iter().any(|old| old.as_ptr() == index)
+    }
+
+    pub(super) fn retire_rename_indexes(&mut self) {
+        self.renamed_indexes.retain(|index| index.strong_count() != 0);
+    }
+
+    pub(super) fn startup_reads_started(&mut self) {
+        self.startup_reads_pending = true;
+    }
+
+    pub(super) fn startup_reads_finished(&mut self) {
+        self.startup_reads_pending = false;
+        self.completed_renames.clear();
     }
 
     pub(super) fn read_precedes_rename(&self, place: &Place) -> bool {
-        place.read_since.is_some_and(|started| self.overlaps_rename(&search_places::norm(&place.root), Some(started)))
+        place.read_since.is_some_and(|started| {
+            let root = search_places::norm(&place.root);
+            self.completed_renames.iter().any(|(path, changed)| started <= *changed && overlaps(path, &root))
+        })
     }
 
     pub(crate) fn scan_refusal(&self) -> Option<&'static str> {
@@ -359,8 +383,19 @@ impl Next {
         let uncovered = targets.is_empty() && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| area.overlaps(root));
         self.page.rereads.stale_scan |= (same_scan && uncertain) || uncovered;
         self.page.more.cancel_overlapping_drive_reads(areas);
-        for path in areas {
-            self.page.rereads.completed_renames.insert(search_places::norm(path), now);
+        let rereads = &mut self.page.rereads;
+        rereads.retire_rename_indexes();
+        for place in self.page.places.iter().filter(|place| !place.scan && area.overlaps(&search_places::norm(&place.root))) {
+            if !rereads.index_was_renamed(place) {
+                rereads.renamed_indexes.push(Arc::downgrade(&place.ix));
+            }
+        }
+        // Overlapping drive reads lost their receivers above. With no startup
+        // read left, the only older results are the indexes we just marked.
+        if rereads.startup_reads_pending {
+            for path in areas {
+                rereads.completed_renames.insert(search_places::norm(path), now);
+            }
         }
         self.page.rereads.enqueue(now, self.page.scan_id, targets, Area::Paths(Vec::new()));
         self.page.touch();
@@ -494,8 +529,11 @@ mod tests {
         dormant.scan = false;
         dormant.read_since = Some(now - Duration::from_millis(1));
         dormant.root = r"X:\Parent".into();
-        let sibling = Place { root: r"X:\Parent\Sibling".into(), ..dormant.clone() };
-        let refreshed = Place { read_since: Some(now + Duration::from_millis(1)), errors: 1, ..dormant.clone() };
+        let fresh_index = || Arc::new(sprawl_core::compact::CompactIndex::default());
+        let sibling = Place { root: r"X:\Parent\Sibling".into(), ix: fresh_index(), ..dormant.clone() };
+        let refreshed = Place { read_since: Some(now + Duration::from_millis(1)), errors: 1, ix: fresh_index(), ..dormant.clone() };
+        n.page.places = vec![Arc::new(dormant.clone()), Arc::new(sibling.clone())];
+        n.page.rereads.startup_reads_started();
         n.record_completed_rename(now, n.page.scan_id, Vec::new(), &[old, new], false);
         assert_eq!(n.page.rereads.next_wake(now), None, "a completed rename creates no fence");
         assert!(n.page.rereads.stale_place(&dormant));
@@ -503,6 +541,21 @@ mod tests {
         assert!(!n.page.rereads.stale_place(&sibling));
         assert!(!n.page.rereads.read_precedes_rename(&sibling));
         assert!(!n.page.rereads.stale_place(&refreshed));
+        assert_eq!(n.page.rereads.completed_renames.len(), 2);
+
+        n.page.rereads.startup_reads_finished();
+        assert!(n.page.rereads.completed_renames.is_empty(), "no older startup read can arrive");
+        assert!(n.page.rereads.stale_place(&dormant), "published results still need Refresh");
+        for item in 0..20 {
+            let file = PathBuf::from(format!(r"X:\Parent\file{item}.txt"));
+            n.record_completed_rename(now, n.page.scan_id, Vec::new(), &[file], false);
+        }
+        assert!(n.page.rereads.completed_renames.is_empty());
+        assert_eq!(n.page.rereads.renamed_indexes.len(), 1, "one marker per stale index");
+        n.page.places.clear();
+        drop(dormant);
+        n.page.rereads.retire_rename_indexes();
+        assert!(n.page.rereads.renamed_indexes.is_empty());
     }
 
     #[test]

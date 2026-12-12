@@ -300,6 +300,8 @@ pub(crate) enum Msg {
     Reading(String),
     /// A place was read, or could not be: its name while reading, and the result.
     Place(String, Result<Place, String>),
+    /// Every startup place has sent its result. Rename history can now be retired.
+    StartupPlacesFinished,
     /// A search's answer.
     Hits(Hits),
     /// The worker exited, possibly with a search still awaiting its answer.
@@ -1546,6 +1548,7 @@ impl Next {
                 Arc::new(place)
             })
         }));
+        self.page.rereads.retire_rename_indexes();
         self.page.touch();
     }
 
@@ -3258,10 +3261,12 @@ impl Next {
                     self.search();
                 }
             }
+            Msg::StartupPlacesFinished => self.page.rereads.startup_reads_finished(),
             Msg::Hits(hits) => {
                 if !self.page.set_hits(hits, self.gen) {
                     return None;
                 }
+                self.page.rereads.retire_rename_indexes();
             }
             Msg::Folder(Some(dir)) => {
                 let text = self.page.field.text().to_string();
@@ -5184,16 +5189,22 @@ impl Next {
             return;
         }
         let (folders, profile) = (std::mem::take(&mut self.folders), self.saves);
+        self.page.rereads.startup_reads_started();
         std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, profile) {
-                if !send(Msg::Reading(label.clone())) {
-                    return;
+            std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for Pending { label, read } in find::pending(&folders, profile) {
+                    if !send(Msg::Reading(label.clone())) {
+                        break;
+                    }
+                    let send = send.clone();
+                    workers.push(scope.spawn(move || {
+                        send(Msg::Place(label, read()));
+                    }));
                 }
-                let send = send.clone();
-                std::thread::spawn(move || {
-                    send(Msg::Place(label, read()));
-                });
-            }
+                for worker in workers { let _ = worker.join(); }
+            });
+            send(Msg::StartupPlacesFinished);
         });
     }
 

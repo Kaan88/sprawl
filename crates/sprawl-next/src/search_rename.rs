@@ -1,6 +1,6 @@
 //! F2 in Search: review a single row and rename its live entry in the same folder.
 
-use std::{fs::File, io, ops::Range, path::{Path, PathBuf}, sync::Arc, time::SystemTime};
+use std::{collections::HashSet, fs::File, io, ops::Range, path::{Path, PathBuf}, sync::Arc, time::SystemTime};
 
 use sprawl_advisor::safety::{self, Never};
 use sprawl_core::{compact::CompactIndex, local, ScanMethod, MULTIPLE, ROOT};
@@ -135,7 +135,7 @@ impl Source<'_> {
         self.check(&file)
     }
 
-    fn rename(&self, expected: Identity, name: &str, before_move: impl FnOnce(&Path, &File) -> Result<Option<local::RenameFolders>, String>) -> Result<(), Bad> {
+    fn rename(&self, expected: Identity, name: &str, before_move: impl FnOnce(&Path, &File) -> Result<Option<local::RenameFolders>, String>) -> Result<local::Directory, Bad> {
         let parent = self.parent().map_err(Bad::Stop)?;
         let access = local::DELETE | if self.is_dir { local::READ_DATA } else { 0 };
         let file = self.open(&parent, access, local::SHARE_READ | local::SHARE_WRITE).map_err(Bad::Stop)?;
@@ -158,7 +158,8 @@ impl Source<'_> {
         // and destination folder are the handles already checked, even for a case change.
         parent.rename_in(&file, name, false).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { Bad::Stop(windows_said(e)) }
-        })
+        })?;
+        Ok(parent)
     }
 }
 
@@ -231,12 +232,19 @@ fn exact_item(ix: &CompactIndex, path: &Path) -> Option<u32> {
     Some(item)
 }
 
-fn rename_in_tree(tree: &mut sprawl_core::Tree, node: usize, old: &Path, to: &Path, name: &str) {
+fn rename_in_tree(tree: &mut sprawl_core::Tree, node: usize, old: &Path, to: &Path, name: &str, names: Option<&HashSet<String>>) {
     let parent = tree.nodes[node].parent.expect("a rename has a parent");
-    if let Some(collision) = tree.nodes[parent].children.iter().copied().find(|&i| i != node && tree.nodes[i].name == name) {
-        // The move could only succeed because the destination was free on disk.
-        sprawl_shell::tree_edit::detach(tree, collision);
+    // Compare names as listed by the filesystem. If it still lists a differently
+    // cased sibling, it is a distinct entry and stays in the tree.
+    let stale: Vec<_> = tree.nodes[parent].children.iter().copied().filter(|&sibling| {
+        let sibling_name = &tree.nodes[sibling].name;
+        sibling != node && (sibling_name == name || names.is_some_and(|names| !names.contains(sibling_name)))
+    }).collect();
+    for &sibling in &stale {
+        let path = tree.path_of(sibling);
+        tree.volumes.retain(|(root, _)| !root.starts_with(&path));
     }
+    sprawl_shell::tree_edit::detach_many(tree, stale, None);
     let moved: Vec<_> = tree.volumes.iter().filter_map(|(path, volume)| {
         let tail = path.strip_prefix(old).ok()?;
         let path = if tail.as_os_str().is_empty() { to.to_path_buf() } else { to.join(tail) };
@@ -431,7 +439,7 @@ impl Next {
         let target = &dialog.target;
         let path = target.row.named_path();
         match self.rename_checked(target, dialog.typed()) {
-            Ok((name, review)) => self.rename_refresh(target, &name, review, reread),
+            Ok((name, review, parent)) => self.rename_refresh(target, &name, review, &parent, reread),
             Err(Bad::Name { why, initial }) => {
                 dialog.edit(&initial, why);
                 self.page.rename = Some(dialog);
@@ -441,7 +449,7 @@ impl Next {
         self.page.touch();
     }
 
-    fn rename_checked(&mut self, target: &Target, typed: &str) -> Result<(String, Review), Bad> {
+    fn rename_checked(&mut self, target: &Target, typed: &str) -> Result<(String, Review, local::Directory), Bad> {
         let path = target.row.named_path();
         let review = self.rename_review(&target.selection, &target.row, target.is_dir).map_err(Bad::Stop)?;
         let source = Source { path, is_dir: target.is_dir, folder_read: review.folder_read };
@@ -450,7 +458,7 @@ impl Next {
         }
         let name = new_name(source.name().map_err(Bad::Stop)?, target.is_dir, typed)
             .map_err(|why| Bad::Name { why, initial: typed.into() })?;
-        source.rename(target.identity, &name, |to, file| {
+        let parent = source.rename(target.identity, &name, |to, file| {
             let kept = self.rename_keeps()?;
             if let Some(why) = path_refusal(path, &kept).or_else(|| path_refusal(to, &kept)) {
                 return Err(why);
@@ -460,10 +468,10 @@ impl Next {
             self.rename_fresh(&target.selection)?;
             Ok(reviewed)
         })?;
-        Ok((name, review))
+        Ok((name, review, parent))
     }
 
-    fn rename_refresh(&mut self, target: &Target, name: &str, review: Review, reread: impl FnOnce(&mut Self, u64, Vec<RowPath>, &[PathBuf], bool)) {
+    fn rename_refresh(&mut self, target: &Target, name: &str, review: Review, parent: &local::Directory, reread: impl FnOnce(&mut Self, u64, Vec<RowPath>, &[PathBuf], bool)) {
         let old = target.row.named_path();
         let to = old.with_file_name(name);
         let old_name = old.file_name().expect("renamed a named item").to_string_lossy();
@@ -477,8 +485,15 @@ impl Next {
         if let Some(node) = review.scan_node {
             let mut tree = self.page.tree.take().expect("reviewed scan");
             let root = tree.component_roots().into_iter().find(|root| old.starts_with(root)).expect("reviewed scan root");
-            let again = sprawl_shell::shellmenu::rescan_target(&to, &root);
-            rename_in_tree(Arc::make_mut(&mut tree), node, old, &to, name);
+            // Scans use a lossy display name for invalid UTF-16. Match that
+            // representation here so those siblings aren't mistaken for absent entries.
+            let names = std::fs::read_dir(&parent.path).and_then(|entries| {
+                entries.map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+                    .collect::<io::Result<Vec<_>>>()
+            }).ok().filter(|names| names.iter().filter(|entry| entry.as_str() == name).count() == 1)
+                .map(|names| names.into_iter().collect());
+            let again = if names.is_some() { sprawl_shell::shellmenu::rescan_target(&to, &root) } else { parent.path.clone() };
+            rename_in_tree(Arc::make_mut(&mut tree), node, old, &to, name, names.as_ref());
             // Publish through the same path as a reread, including a rebuild of any filter.
             self.publish_rescanned_tree(Arc::unwrap_or_clone(tree));
             reread(self, scan, vec![target.row.at(&again)], &areas, false);
@@ -927,13 +942,14 @@ mod tests {
     fn rename_retries_validation_and_collision_then_updates_the_scan_and_search() {
         let dir = temp();
         let old = dir.path().join("old.txt");
-        let new = dir.path().join("new.txt");
+        let new = dir.path().join("New.txt");
+        let stale = dir.path().join("new.txt");
         let taken = dir.path().join("taken.txt");
         fs::write(&old, b"old").unwrap();
         fs::write(&taken, b"taken").unwrap();
-        fs::write(&new, b"stale sibling").unwrap();
+        fs::write(&stale, b"stale sibling").unwrap();
         let tree = scan_at(dir.path());
-        fs::remove_file(&new).unwrap();
+        fs::remove_file(&stale).unwrap();
         let (mut next, jobs) = in_search(find::of_scan(tree.clone()), Some(tree), "ext:txt");
         next.page.cursor = next.page.hits.rows.iter().position(|&row| next.page.paths_of(&[row], 1) == [old.clone()]);
         let (post, messages) = mpsc::channel();
@@ -946,7 +962,7 @@ mod tests {
         assert_eq!(next.page.rename.as_ref().unwrap().field.text(), "TAKEN.txt");
         assert_eq!(fs::read(&old).unwrap(), b"old");
         assert_eq!(fs::read(&taken).unwrap(), b"taken");
-        confirm(&mut next, "new", |next, scan, targets, areas, uncertain| {
+        confirm(&mut next, "New", |next, scan, targets, areas, uncertain| {
             assert_eq!(scan, next.page.scan_id);
             assert_eq!(targets[0].named_path(), new);
             assert_eq!(areas, [old.clone(), new.clone()]);
@@ -957,11 +973,11 @@ mod tests {
         assert_eq!(fs::read(&new).unwrap(), b"old");
         assert!(!next.page.actionable());
         assert!(next.page.rereads.busy());
-        assert!(next.page.said.as_ref().unwrap().starts_with("Renamed old.txt to new.txt"));
+        assert!(next.page.said.as_ref().unwrap().starts_with("Renamed old.txt to New.txt"));
         let Msg::ScanPlace(seq, place) = messages.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("expected Search index") };
         next.take_scan_place(false, seq, place);
         assert!(answer(&mut next, &jobs));
-        assert_eq!(next.page.hits.rows.len(), 2, "the stale destination sibling was removed");
+        assert_eq!(next.page.hits.rows.len(), 2, "the differently cased stale destination sibling was removed");
         assert_eq!(next.page.paths_of(&next.page.hits.rows, 2), [taken, new]);
     }
 
@@ -986,6 +1002,7 @@ mod tests {
             drive: drives::drive_root(dir.path()),
         };
         let (mut next, jobs) = in_search(place, None, "old");
+        next.page.rereads.startup_reads_started();
         next.page.more.initialize_scope(|| (std::collections::BTreeSet::from([drive.clone()]), Default::default()));
         next.page.header.drives = vec![drives::Drive { root: drive.clone(), label: "Fixture".into(), kind: 3 }];
         next.local_inventory.insert(drive.clone(), stamp.identity.clone());
@@ -1008,6 +1025,7 @@ mod tests {
         let view = page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
         assert!(next.dispatch_search_message(&view, Msg::Place("late startup".into(), Ok(late_startup)), |_| {}).is_none());
         assert!(next.page.places.iter().all(|place| place.slot.is_some()), "the older startup read cannot reintroduce the old path");
+        assert!(next.dispatch_search_message(&view, Msg::StartupPlacesFinished, |_| {}).is_none());
         assert!(answer(&mut next, &jobs));
         assert_eq!(next.page.paths_of(&next.page.hits.rows, 10), [dir.path().join("old-unrelated.txt")]);
         let selection = next.page.search_selection(next.page.hits.rows.clone());
@@ -1125,8 +1143,8 @@ mod tests {
         let source = Source { path: &old, is_dir: false, folder_read: None };
         let id = source.observe().unwrap();
         let wrong = (id.0, id.1 ^ 1);
-        assert_eq!(source.rename(wrong, "new.txt", |_, _| panic!("a different source must not reach the move")), Err(Bad::Stop(REPLACED.into())));
-        assert_eq!(source.rename(id, "new.txt", |_, _| Err(CHANGED.into())), Err(Bad::Stop(CHANGED.into())));
+        assert_eq!(source.rename(wrong, "new.txt", |_, _| panic!("a different source must not reach the move")).unwrap_err(), Bad::Stop(REPLACED.into()));
+        assert_eq!(source.rename(id, "new.txt", |_, _| Err(CHANGED.into())).unwrap_err(), Bad::Stop(CHANGED.into()));
         let raced = source.rename(id, "new.txt", |to, _| {
             fs::write(to, b"competing file").unwrap();
             Ok(None)

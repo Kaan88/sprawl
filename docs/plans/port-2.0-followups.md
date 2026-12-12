@@ -22,6 +22,12 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - PR 61 M1. Verify the durability of shrink-record publication across power loss. The staged file is flushed before rename. Establish what guarantees the published name survives, then test recovery on a disposable VM volume.
 - PR 61 WinUI parity. Deliver private mount detach errors to the legacy wipe result when cleanup finishes after the worker has already returned.
 
+## PR 67 Search rename follow-ups for 2.1
+
+- Close the narrow race between the final folder-contents check and the rename. Windows can require releasing descendant handles before moving the folder, which leaves time for another process to change what moves with it.
+- Review theoretical file-ID reuse. The recorded volume and file ID protect against ordinary replacement. A reused ID on the same volume could make a later item look like the one scanned.
+- Reconcile overlapping Search indexes whose root paths differ in case. Keep exact item spellings on case-sensitive volumes while recognizing root aliases that name the same folder.
+
 ## Setup wizard follow-ups
 
 - Batch 10 and 20 hand check: enable and disable an alert from the wizard's History step and verify the limited Windows task is registered and removed. The wizard uses the same scheduler as Settings.
