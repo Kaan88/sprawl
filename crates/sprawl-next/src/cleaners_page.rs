@@ -2048,10 +2048,8 @@ impl CleanersPage {
         true
     }
 
-    pub fn community_settings(&mut self) -> Option<(bool, String)> {
+    pub fn community_status(&mut self) -> Option<String> {
         if !self.policy.profile { return None; }
-        self.refresh_community_profile();
-        let legacy_on = self.memory_ready() && !self.memory.community_off;
         let status = if self.downloads.running() {
             downloads::FETCHING.into()
         } else {
@@ -2062,7 +2060,7 @@ impl CleanersPage {
             }
             summary
         };
-        Some((legacy_on, status))
+        Some(status)
     }
 
     fn community_packs_changed(&mut self) {

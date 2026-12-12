@@ -55,9 +55,9 @@ pub struct Avail {
 
 /// The API answer, through the same redirect rules as a download (a renamed repository answers
 /// with a redirect).
-fn get_json(url: &str) -> Result<Value, String> {
+fn get_json(url: &str, permit: &mut dyn FnMut() -> Result<(), String>) -> Result<Value, String> {
     let headers = [("Accept", "application/vnd.github+json".to_string()), ("User-Agent", format!("Sprawl/{}", current()))];
-    let body = http::download(url, &HOSTS, &headers, 4 << 20, LOOK_TIMEOUT)?;
+    let body = http::download_checked(url, &HOSTS, &headers, 4 << 20, LOOK_TIMEOUT, permit)?;
     serde_json::from_slice(&body).map_err(|e| e.to_string())
 }
 
@@ -68,14 +68,27 @@ pub fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 /// One of a release's files, at most `max` bytes.
 pub fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    http::download(url, &HOSTS, &[("User-Agent", format!("Sprawl/{}", current()))], max, FILE_TIMEOUT)
+    fetch_checked(url, max, &mut || Ok(()))
+}
+
+pub fn fetch_checked(url: &str, max: usize, permit: &mut dyn FnMut() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    http::download_checked(url, &HOSTS, &[("User-Agent", format!("Sprawl/{}", current()))], max, FILE_TIMEOUT, permit)
 }
 
 /// Ask GitHub for the latest release; if it's newer (or `any`), fetch and check its signed
 /// manifest. Blocks: run it on a worker, never on a window's thread.
 pub fn check(any: bool) -> Result<Option<Avail>, String> {
-    let rel = get_json(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    offer(&rel, current(), any, &PUBLIC_KEYS, &mut |url, max| fetch(url, max))
+    check_with_policy(any, &mut || {
+        if crate::settings::Settings::load().offline() {
+            return Err(sprawl_advisor::OFFLINE_MSG.into());
+        }
+        Ok(())
+    })
+}
+
+pub fn check_with_policy(any: bool, permit: &mut dyn FnMut() -> Result<(), String>) -> Result<Option<Avail>, String> {
+    let rel = get_json(&format!("https://api.github.com/repos/{REPO}/releases/latest"), permit)?;
+    offer(&rel, current(), any, &PUBLIC_KEYS, &mut |url, max| fetch_checked(url, max, permit))
 }
 
 /// How a release's files are fetched: a URL and the most bytes to take.

@@ -2467,7 +2467,7 @@ fn saved_community_choice_and_work_offline_gate_manual_and_automatic_downloads()
     finish_community_download(&mut pg);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(pg.downloads.status.as_ref().unwrap().sources[1].error.contains("no CleanerML file"));
-    assert!(pg.community_settings().unwrap().1.contains("download failed"));
+    assert!(pg.community_status().unwrap().contains("download failed"));
     pg.community_visit();
     assert!(!pg.downloads.running());
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
