@@ -62,7 +62,7 @@
 //! 1.0.16's did.
 //!
 //! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
-//! wizard, the AI and MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
+//! wizard, the AI and MCP, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -75,6 +75,8 @@ mod advisor_draw;
 mod advisor_more_draw;
 mod advisor_remembered_draw;
 mod advisor_page;
+mod alert;
+mod alert_notice;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
@@ -6667,7 +6669,7 @@ fn legacy_command_line() -> Vec<std::ffi::OsString> {
     }
     let stdin = std::io::stdin();
     // stdout is the MCP client's: only `--mcp` writes to it
-    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
+    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, alert::check, stdin.lock(), std::io::stdout().lock()) {
         std::process::exit(code);
     }
     match route {
