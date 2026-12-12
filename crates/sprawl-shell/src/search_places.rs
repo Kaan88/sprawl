@@ -1,11 +1,11 @@
 //! The Search scope, reads and result ordering across drives and saved scans.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use sprawl_core::compact::{CompactIndex, SortBy};
 use sprawl_core::search::Query;
@@ -58,6 +58,7 @@ impl Place {
 struct Reading {
     label: String,
     drive: Option<String>,
+    started: Instant,
     progress: Option<Arc<sprawl_core::Progress>>,
     rx: Receiver<Result<Place, String>>,
 }
@@ -75,6 +76,8 @@ pub type CappedHits = (PlaceLists, PlaceRows, usize);
 pub struct Places {
     /// Never reused: a row's place number always means the same place (None: gone).
     places: Vec<Option<Arc<Place>>>,
+    /// Beginning of each successful live drive read, for freshness checks across a mutation.
+    read_started: BTreeMap<usize, Instant>,
     snapshots_tried: bool,
     reading: Vec<Reading>,
     /// Reads that failed: (drive or label, why).
@@ -93,6 +96,10 @@ impl Places {
     /// The slot indices identify places. A vacant slot stays vacant.
     pub fn slots(&self) -> &[Option<Arc<Place>>] {
         &self.places
+    }
+
+    pub fn read_started(&self, slot: usize) -> Option<Instant> {
+        self.read_started.get(&slot).copied()
     }
 
     pub fn drives_on(&self) -> &BTreeSet<String> {
@@ -195,7 +202,7 @@ impl Places {
                 });
                 let _ = tx.send(r);
             });
-            self.reading.push(Reading { label, drive: None, progress: None, rx });
+            self.reading.push(Reading { label, drive: None, started: Instant::now(), progress: None, rx });
         }
     }
 
@@ -213,6 +220,7 @@ impl Places {
         }
         self.failed.retain(|f| f.0 != root);
         let progress = sprawl_core::Progress::new();
+        let started = Instant::now();
         let (tx, rx) = channel();
         let (p2, r2) = (progress.clone(), root.clone());
         std::thread::spawn(move || {
@@ -239,7 +247,7 @@ impl Places {
             };
             let _ = tx.send(r);
         });
-        self.reading.push(Reading { label: root.clone(), drive: Some(root), progress: Some(progress), rx });
+        self.reading.push(Reading { label: root.clone(), drive: Some(root), started, progress: Some(progress), rx });
         true
     }
 
@@ -273,11 +281,13 @@ impl Places {
                     Ok(Ok(p)) => {
                         // a drive read again replaces what it had
                         if let Some(d) = &p.drive {
-                            for slot in self.places.iter_mut() {
+                            for (k, slot) in self.places.iter_mut().enumerate() {
                                 if slot.as_ref().is_some_and(|q| q.drive.as_ref() == Some(d)) {
                                     *slot = None;
+                                    self.read_started.remove(&k);
                                 }
                             }
+                            self.read_started.insert(self.places.len(), r.started);
                         }
                         self.places.push(Some(Arc::new(p)));
                     }
@@ -334,9 +344,10 @@ impl Places {
         // the receiver goes with it: whatever the read sends now is dropped
         self.reading.retain(|r| r.drive.as_deref() != Some(root));
         self.failed.retain(|f| f.0 != root);
-        for slot in self.places.iter_mut() {
+        for (k, slot) in self.places.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|p| p.drive.as_deref() == Some(root)) {
                 *slot = None;
+                self.read_started.remove(&k);
             }
         }
         true
@@ -437,7 +448,7 @@ impl Places {
     /// Queue a fixture read. Complete or cancel it through the same methods as a real read.
     #[doc(hidden)]
     pub fn queue_read_for_test(&mut self, label: String, drive: Option<String>, progress: Option<Arc<sprawl_core::Progress>>, rx: Receiver<Result<Place, String>>) {
-        self.reading.push(Reading { label, drive, progress, rx });
+        self.reading.push(Reading { label, drive, started: Instant::now(), progress, rx });
     }
 }
 
@@ -768,6 +779,26 @@ mod tests {
             Ok(tree(r"Q:\fixture", &[("kept.bin", false, 0, 4)]))
         }));
         assert!(events.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn refreshed_drive_slots_keep_the_start_of_their_own_read() {
+        let root = r"Q:\";
+        let mut places = Places::default();
+        for slot in 0..2 {
+            let (tx, rx) = channel();
+            let stamp = Instant::now() + std::time::Duration::from_secs(slot);
+            places.reading.push(Reading { label: root.into(), drive: Some(root.into()), started: stamp, progress: None, rx });
+            let p = place(&tree(root, &[]), root).and_then(Arc::into_inner).unwrap();
+            tx.send(Ok(p)).unwrap();
+            assert!(places.poll_reading(0));
+            assert_eq!(places.read_started(slot as usize), Some(stamp));
+            if slot > 0 {
+                assert_eq!(places.read_started(0), None);
+            }
+        }
+        let _ = places.drop_drive(root);
+        assert_eq!(places.read_started(1), None);
     }
 
     #[test]

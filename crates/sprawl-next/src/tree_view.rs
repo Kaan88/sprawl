@@ -172,6 +172,23 @@ impl TreeView {
         self.outline.visible().iter().map(|r| (r.id, r.depth))
     }
 
+    pub(crate) fn expanded_folders(&self) -> Vec<usize> {
+        self.loaded.iter().copied().filter(|n| self.outline.is_expanded(n)).collect()
+    }
+
+    pub(crate) fn reopen_folders(&mut self, nodes: Vec<usize>) {
+        let Some(scan) = &self.scan else { return };
+        let open: HashSet<_> = nodes.into_iter().collect();
+        let mut loaded = HashSet::from([ROOT]);
+        for &node in &open {
+            let mut ancestor = Some(node);
+            while let Some(n) = ancestor.filter(|&n| loaded.insert(n)) {
+                ancestor = scan.tree.nodes[n].parent;
+            }
+        }
+        self.rebuild(&open, &loaded, true);
+    }
+
     #[cfg(test)]
     pub fn is_open(&self, node: usize) -> bool {
         self.outline.is_expanded(&node)
