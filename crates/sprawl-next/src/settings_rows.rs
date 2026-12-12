@@ -161,8 +161,9 @@ fn help_of(p: &Pref) -> String {
         "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
         "snapshot_cap_mb" => "Checked at each save; newest scans are kept.".into(),
         "tuneKeepFull" => p.help.into(),
-        // 2.0 has no alerts: the saved choice stays, and the row says when they return
-        "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan" => sprawl_shell::later::ALERTS_KEPT.into(),
+        "alertLow" => "Checks fixed drives every four hours and warns at most once a week per drive.".into(),
+        "alertGrowth" => "Uses recent scans in History. Keep scan history to include new scans.".into(),
+        "alertDailyScan" => "Saves folder sizes from your user folder at low priority.".into(),
         "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
         crate::mcp_bridge::DISK_PERMISSION => "Lets programs on your account ask Sprawl to read folders that only an administrator can read.".into(),
         _ => String::new(),
@@ -171,11 +172,11 @@ fn help_of(p: &Pref) -> String {
 
 #[cfg(test)]
 #[test]
-fn alert_rows_carry_the_2_1_note_under_them() {
+fn alert_rows_explain_what_the_checks_read() {
     let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
-    for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
-        assert_eq!(help(key), sprawl_shell::later::ALERTS_KEPT, "{key}");
-    }
+    assert!(help("alertLow").contains("fixed drives"));
+    assert!(help("alertGrowth").contains("recent scans in History"));
+    assert!(help("alertDailyScan").contains("at low priority"));
 }
 
 #[cfg(test)]
@@ -569,6 +570,11 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
+        if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
+            if let Some(status) = d.env.alert_task.status() {
+                r.describe(name, status);
+            }
+        }
     }
     finish(r, only, true, sec != Sec::Ai)
 }
@@ -628,6 +634,13 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn set_alert_status(&mut self, status: &str) {
+        for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
+            status.clone_into(text);
+            self.form.describe_group(group, text.clone());
+        }
+    }
+
     /// A form opens with the keyboard on its first control, which would show a text field as
     /// being typed in. The page opens with it nowhere: the first control is disabled for a
     /// moment (the keyboard leaves a row that stops being a control) and enabled again.

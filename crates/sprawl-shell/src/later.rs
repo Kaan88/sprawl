@@ -1,5 +1,5 @@
 //! The one wording for what 1.0.16 had and 2.0 has not brought back yet. Every place that says
-//! it (such as the Settings alert rows) uses these, so the
+//! it uses these, so the
 //! version and the phrasing change in one place.
 
 /// "<what> <verb> in Sprawl 2.1." (the only place the version is written)
@@ -8,9 +8,6 @@ macro_rules! returns_in {
         concat!($what, " ", $verb, " in Sprawl 2.1.")
     };
 }
-
-/// Under every alert row in Settings: the drive and folder-growth alerts, and what they read.
-pub const ALERTS: &str = returns_in!("Alerts", "return");
 
 /// Everywhere the AI shows: its provider, Ask the AI, Find more with AI, the request log, what
 /// it said about folders, and the rules it proposes.
@@ -41,19 +38,15 @@ pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
 /// listed are kept, and each can be removed.
 pub const PROGRAM_FOLDERS: &str = returns_in!("Adding program folders", "returns");
 
-/// The Settings alert rows' short note: the choice is kept, nothing acts on it in 2.0.
-pub const ALERTS_KEPT: &str = "Alerts return in Sprawl 2.1. Your choice is kept.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn both_notes_name_the_same_release_in_the_same_words() {
-        assert_eq!(ALERTS, "Alerts return in Sprawl 2.1.");
+    fn the_notes_name_the_same_release_in_the_same_words() {
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
-        assert!(ALERTS_KEPT.starts_with(ALERTS));
         assert_eq!(SEARCH_ROWS, "Overwrite returns in Sprawl 2.1.");
         assert_eq!(OTHER_PLACE_DELETE, "Deleting results from other drives or saved scans returns in Sprawl 2.1. Nothing was deleted.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");

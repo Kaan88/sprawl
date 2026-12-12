@@ -17,7 +17,7 @@ use std::ffi::OsString;
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
-    /// `--check` (first): the scheduled alert task. Exits 0 with no window, no notice, no output.
+    /// `--check` (first): runs the scheduled alert check without opening the main window.
     Check,
     /// `--mcp` (first): an MCP client's stdio server. The caller runs the shared server.
     Mcp,

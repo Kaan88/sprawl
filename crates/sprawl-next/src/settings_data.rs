@@ -78,6 +78,8 @@ pub struct Env {
     /// What adds, removes and reads that entry: [`MenuIo::NONE`] (touches nothing) but in the
     /// window `main` makes.
     pub menu: MenuIo,
+    /// The task registration result shared with startup and the Settings writer.
+    pub(crate) alert_task: crate::alert_task::Task,
     /// Community cleaners are fetched.
     pub community: Option<bool>,
     /// The AI provider as saved.
@@ -132,6 +134,7 @@ impl Env {
             admin_io: AdminIo::NONE,
             explorer: false,
             menu: MenuIo::NONE,
+            alert_task: crate::alert_task::Task::default(),
             community: Some(false),
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
             has_key: false,
@@ -239,7 +242,12 @@ pub struct Invalid {
 /// settings are written in their turn with the window's other writes, and the settings as
 /// written come back (a list another window changed meanwhile holds both windows' items), or
 /// why they were not.
-pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, WriteError>>;
+pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<WrittenSettings, WriteError>>;
+
+pub struct WrittenSettings {
+    pub settings: Settings,
+    pub alert_warning: Option<&'static str>,
+}
 
 pub enum WriteError {
     Failed(String),
@@ -277,6 +285,7 @@ struct SaveDraft {
 pub struct SaveAttempt {
     draft: Arc<SaveDraft>,
     pub sequence: u64,
+    pub alert_warning: Option<&'static str>,
     values: Vec<(&'static str, String)>,
     retries: Vec<&'static str>,
     history: Option<HistoryChoice>,
@@ -342,6 +351,7 @@ pub struct Draft {
     /// What the last Save could not apply (Explorer's menu, a permission the store refused), in
     /// 1.0.16's words; empty after a Save that applied everything.
     pub unapplied: Vec<String>,
+    pub(crate) alert_warning: Option<&'static str>,
 }
 
 /// Where History on disk counts and clears, and how its worker tells the window it is done.
@@ -546,7 +556,6 @@ pub fn is_admin(key: &str) -> bool {
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "uninstaller")
-        || is_alert(key)
         || key == "searchColumns"
 }
 
@@ -557,15 +566,9 @@ pub fn left_out(key: &str) -> bool {
     key == "searchColumns"
 }
 
-/// The alert settings: held and shown, but nothing acts on them until Sprawl 2.1.
-pub fn is_alert(key: &str) -> bool {
-    matches!(key, "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan")
-}
-
 /// Why a setting is fixed, in the words its row gives.
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
-        k if is_alert(k) => sprawl_shell::later::ALERTS_KEPT,
         k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
@@ -585,7 +588,7 @@ impl Draft {
         let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
             settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
-            looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(),
+            looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(), alert_warning: None,
             history,
         }
     }
@@ -692,6 +695,7 @@ impl Draft {
     /// in [`unapplied`](Self::unapplied).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
         self.unapplied.clear();
+        self.alert_warning = None;
         if let Some(bad) = self.invalid() {
             return Err(bad.message);
         }
@@ -776,6 +780,7 @@ impl Draft {
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
+            alert_warning: None,
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
             history: self.history_edit,
@@ -796,10 +801,11 @@ impl Draft {
             (Store::File(path), None) => {
                 // a refusal by the save's own checks is a sentence of its own, said as it is
                 staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
-                staged
+                WrittenSettings { settings: staged, alert_warning: None }
             }
         };
-        self.settings = written;
+        self.settings = written.settings;
+        self.alert_warning = written.alert_warning;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
         self.looks = Picks::from_settings(|k| self.settings.get(k));
@@ -940,7 +946,7 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: the alerts, community
+    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: community
     /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
     /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
     /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
