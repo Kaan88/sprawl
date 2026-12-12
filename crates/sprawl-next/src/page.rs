@@ -1142,7 +1142,13 @@ impl Page {
         if !listed_for_mutation(&self.hits, rows.clone().copied()) || rows.any(|row| !self.mutation_row_has_item(row)) {
             return Some(sprawl_shell::manual_delete::pick_words(false).1);
         }
-        self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
+        let origins = selection.rows.iter().filter_map(|&row| self.hits.item(row));
+        self.rereads.search_refusal(origins.clone().map(|(place, _)| place)).or_else(|| {
+            origins.filter(|(place, _)| !place.read_gaps.is_empty()).any(|(place, id)| {
+                let path = search_places::norm(&place.ix.path_of(id));
+                search_places::overlaps_roots(&path, &place.read_gaps)
+            }).then_some("A selected result is in or contains a folder that could not be read. Use Scan This Folder and pick the result again.")
+        })
     }
 
     fn search_generation_refusal(&self, selection: &crate::rowmenu::SearchRows) -> Option<&'static str> {
@@ -1158,7 +1164,7 @@ impl Page {
         self.hits.item(*row).is_some_and(|(place, id)| id != 0 && (id as usize) < place.ix.len())
     }
 
-    /// Confirmation already checked membership. Same generations preserve those rows and origins.
+    /// Confirmation already checked membership and coverage. Same generations preserve those rows and origins.
     pub(crate) fn search_commit_refusal(&self, selection: &crate::rowmenu::SearchRows, places: &[u32]) -> Option<&'static str> {
         if self.search_generation_refusal(selection).is_some() || self.picks.iter().any(|r| !self.mutation_row_listed(r))
             || places.iter().any(|&id| self.hits.places.get(id as usize).is_none()) {

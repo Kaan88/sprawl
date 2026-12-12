@@ -63,6 +63,11 @@ struct Reading {
     rx: Receiver<Result<Place, String>>,
 }
 
+struct DriveRead {
+    started: Instant,
+    gaps: Arc<[String]>,
+}
+
 type StripEntry = (&'static str, String, Option<String>);
 
 type PlaceLists = Vec<Vec<u32>>;
@@ -76,8 +81,8 @@ pub type CappedHits = (PlaceLists, PlaceRows, usize);
 pub struct Places {
     /// Never reused: a row's place number always means the same place (None: gone).
     places: Vec<Option<Arc<Place>>>,
-    /// Beginning of each successful live drive read, for freshness checks across a mutation.
-    read_started: BTreeMap<usize, Instant>,
+    /// Freshness and coverage of each published drive read.
+    drive_reads: BTreeMap<usize, DriveRead>,
     snapshots_tried: bool,
     reading: Vec<Reading>,
     /// Reads that failed: (drive or label, why).
@@ -99,7 +104,12 @@ impl Places {
     }
 
     pub fn read_started(&self, slot: usize) -> Option<Instant> {
-        self.read_started.get(&slot).copied()
+        self.drive_reads.get(&slot).map(|read| read.started)
+    }
+
+    /// Normalized paths of failed directory listings in this read.
+    pub fn read_gaps(&self, slot: usize) -> Arc<[String]> {
+        self.drive_reads.get(&slot).map_or_else(Arc::default, |read| read.gaps.clone())
     }
 
     pub fn drives_on(&self) -> &BTreeSet<String> {
@@ -233,6 +243,7 @@ impl Places {
         }
         self.failed.retain(|f| f.0 != root);
         let progress = sprawl_core::Progress::new();
+        progress.track_read_gaps();
         let started = Instant::now();
         let (tx, rx) = channel();
         let (p2, r2) = (progress.clone(), root.clone());
@@ -297,10 +308,13 @@ impl Places {
                             for (k, slot) in self.places.iter_mut().enumerate() {
                                 if slot.as_ref().is_some_and(|q| q.drive.as_ref() == Some(d)) {
                                     *slot = None;
-                                    self.read_started.remove(&k);
+                                    self.drive_reads.remove(&k);
                                 }
                             }
-                            self.read_started.insert(self.places.len(), r.started);
+                            let gaps = r.progress.map_or_else(Arc::default, |progress| {
+                                progress.read_gaps().iter().map(|path| norm(path)).collect()
+                            });
+                            self.drive_reads.insert(self.places.len(), DriveRead { started: r.started, gaps });
                         }
                         self.places.push(Some(Arc::new(p)));
                     }
@@ -360,7 +374,7 @@ impl Places {
         for (k, slot) in self.places.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|p| p.drive.as_deref() == Some(root)) {
                 *slot = None;
-                self.read_started.remove(&k);
+                self.drive_reads.remove(&k);
             }
         }
         true

@@ -389,6 +389,104 @@ fn the_recycle_review_leaves_out_drives_without_a_bin_and_recycles_into_the_test
     assert_eq!(std::fs::read_dir(&fx.bin).unwrap().count(), 2);
 }
 
+fn recycle_first_result(fx: &Fixture, n: &mut Next) {
+    let (text, permanent) = review(n, false);
+    assert!(!permanent && text.contains("item1.bin"), "{text}");
+    n.answer_delete_sheet(Btn::No, true, |_, _| unreachable!());
+    assert!(fx.files.join("item1.bin").exists());
+    n.delete_command(false);
+    until(n, |n| n.page.deleting.modal());
+    click_yes(n);
+    until(n, |n| n.page.deleting.run.is_none());
+    assert!(!fx.files.join("item1.bin").exists());
+    assert!(fx.files.join("item2.bin").exists());
+    n.set_launch_query(Some("item2"));
+    fx.publish(n, "item2", 2);
+}
+
+#[test]
+fn a_second_delete_on_the_same_unrefreshed_drive_explains_the_refusal() {
+    let fx = Fixture::new(&[("item1.bin", b"one"), ("item2.bin", b"two")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item1", fx.effects());
+    recycle_first_result(&fx, &mut n);
+    n.page.cursor = Some(0);
+    n.delete_command(false);
+    assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { title, .. }) if title == "Not deleted"));
+    assert!(notice(&n).contains("out of date") && notice(&n).contains("Refresh"));
+    n.answer_delete_sheet(Btn::No, true, |_, _| unreachable!());
+
+    n.page.toggle_all();
+    let layout = n.page.lay(page::SIZE.0, page::SIZE.1);
+    n.fire_search(Instant::now(), page::Hover::DeleteBtn, &layout);
+    assert!(notice(&n).contains("Refresh"));
+    assert!(n.page.deleting.prep.is_none() && fx.files.join("item2.bin").exists());
+}
+
+struct DenyListing(PathBuf);
+
+impl DenyListing {
+    fn new(path: PathBuf) -> Self {
+        std::fs::create_dir_all(&path).unwrap();
+        let output = std::process::Command::new("icacls").arg(&path).args(["/deny", "*S-1-1-0:(RD)"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        Self(path)
+    }
+}
+
+impl Drop for DenyListing {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls").arg(&self.0).arg("/reset").output();
+    }
+}
+
+fn read_drive(fx: &Fixture, n: &mut Next, query: &str, errors: u64, gen: u64) {
+    let root = fx.files.clone();
+    let drive = root.to_string_lossy().into_owned();
+    let stamp = fx.probes.stamped(&root, 1);
+    assert!(n.page.more.read_drive_using(drive, Vec::new, move |_| Some(stamp.clone()), move |progress| {
+        sprawl_core::walk::inventory(&root, progress)
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while n.page.more.is_reading() {
+        n.poll_search_reads();
+        assert!(Instant::now() < deadline, "drive Refresh did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(n.page.places.len(), 1);
+    assert_eq!(n.page.places[0].errors, errors);
+    fx.publish(n, query, gen);
+}
+
+#[test]
+fn refreshing_after_recycle_clears_staleness_with_an_unreadable_bin_branch() {
+    let fx = Fixture::new(&[("item1.bin", b"one"), ("item2.bin", b"two")], false);
+    let mut n = fx.window(Vec::new(), "item1", fx.effects());
+    read_drive(&fx, &mut n, "item1", 0, 1);
+    let first_slot = n.page.places[0].slot.unwrap();
+    recycle_first_result(&fx, &mut n);
+    let _unreadable = DenyListing::new(fx.files.join(r"$Recycle.Bin\S-1-5-21-test"));
+    read_drive(&fx, &mut n, "item2", 1, 3);
+    assert!(n.page.more.place(first_slot).is_none(), "Refresh replaced the drive index");
+    assert!(n.page.rereads.note(n.page.places.iter().map(Arc::as_ref)).is_none());
+
+    n.set_launch_query(Some("recycle"));
+    fx.publish(&mut n, "recycle", 4);
+    assert_eq!(n.page.hits.rows.len(), 1);
+    n.page.cursor = Some(0);
+    n.delete_command(true);
+    assert!(notice(&n).contains("folder that could not be read"));
+    n.answer_delete_sheet(Btn::No, true, |_, _| unreachable!());
+
+    n.set_launch_query(Some("item2"));
+    fx.publish(&mut n, "item2", 5);
+    let (text, permanent) = review(&mut n, false);
+    assert!(!permanent && text.contains("item2.bin"), "{text}");
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    assert!(!fx.files.join("item2.bin").exists());
+    assert_eq!(std::fs::read_dir(&fx.bin).unwrap().count(), 4);
+}
+
 #[test]
 fn delete_without_a_bin_requires_explicit_permanent_confirmation() {
     let fx = Fixture::new(&[("item-usb.bin", b"two")], true);

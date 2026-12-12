@@ -143,9 +143,14 @@ impl Rereads {
     }
 
     fn stale_place(&self, place: &Place) -> bool {
-        let read_since = place.read_since.filter(|_| place.saved.is_none() && place.errors == 0);
+        if place.scan { return false; }
         let root = search_places::norm(&place.root);
-        !place.scan && (self.overlaps_change(&root, read_since) || self.index_was_renamed(place))
+        // Unknown gaps can hide changes anywhere. When all gaps are located, the selection
+        // check can reject just the rows they affect, even if an earlier change was in a gap.
+        let read_since = place.read_since.filter(|_| place.saved.is_none()
+            && place.errors == place.read_gaps.len() as u64
+            && place.read_gaps.iter().all(|gap| search_places::within(gap, &root)));
+        self.overlaps_change(&root, read_since) || self.index_was_renamed(place)
     }
 
     fn index_was_renamed(&self, place: &Place) -> bool {
@@ -369,6 +374,14 @@ impl Next {
         self.record_mutation_area(now, targets, area, uncertain);
     }
 
+    /// A checked recycle moves the file by handle before the worker returns. A drive
+    /// read started after that result can observe the change immediately.
+    pub(super) fn record_completed_search_recycle(&mut self, now: Instant, areas: &[PathBuf]) {
+        let area = Area::Paths(areas.iter().map(|area| search_places::norm(area)).collect());
+        self.mark_mutation_area(now, &area, true, false);
+        self.page.touch();
+    }
+
     /// A rename is already complete when it returns. Its rereads are observations
     /// and need no delayed fence for a drive read started after the rename.
     pub(super) fn reread_after_rename(&mut self, cx: &mut Cx<'_, Msg>, scan: u64, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
@@ -407,13 +420,17 @@ impl Next {
     }
 
     fn record_mutation_area(&mut self, now: Instant, targets: Vec<RowPath>, area: Area, uncertain: bool) {
-        let uncovered = targets.is_empty() && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| {
+        self.mark_mutation_area(now, &area, targets.is_empty(), uncertain);
+        self.page.rereads.enqueue(now, self.page.scan_id, targets, area);
+        self.page.touch();
+    }
+
+    fn mark_mutation_area(&mut self, now: Instant, area: &Area, unpatched: bool, uncertain: bool) {
+        let uncovered = unpatched && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| {
             area.overlaps(root)
         });
         self.page.rereads.stale_scan |= uncertain || uncovered;
-        self.page.rereads.mark_changed(&area, now);
-        self.page.rereads.enqueue(now, self.page.scan_id, targets, area);
-        self.page.touch();
+        self.page.rereads.mark_changed(area, now);
     }
 
     fn watch_mutation_rereads(&self, cx: &mut Cx<'_, Msg>) {
@@ -780,9 +797,9 @@ mod tests {
         assert!(crate::tests::answer(&mut n, &jobs));
         n.page.cursor = Some(0);
         n.delete_command(false);
-        assert_eq!(n.page.said.as_deref(), Some(STALE_SCAN));
+        assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text == STALE_SCAN));
         n.delete_row_menu(true, n.page.search_target(n.page.target_rows()));
-        assert_eq!(n.page.said.as_deref(), Some(STALE_SCAN));
+        assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text == STALE_SCAN));
         assert!(!n.page.deleting.checking());
 
         let mut other = tree_of(&[("other.bin", 0, 2, false)]);
@@ -1029,6 +1046,38 @@ mod tests {
         assert_eq!(n.page.rereads.scan_refusal(), Some(STALE_SCAN), "scan overlapped the verb");
         n.page.rereads.scan_replaced(&roots, newer);
         assert_eq!(n.page.rereads.scan_refusal(), None);
+    }
+
+    #[test]
+    fn a_known_read_gap_only_refuses_overlapping_rows_after_refresh() {
+        let (mut n, _) = crate::tests::dispatching();
+        let mut tree = tree_of(&[("picked.bin", 0, 1, false), ("picked-folder", 0, 0, true), ("unreadable", 2, 0, true)]);
+        tree.root_path = r"T:\".into();
+        let unreadable = tree.path_of(3);
+        let when = Instant::now();
+        n.record_mutation(when, Vec::new(), std::slice::from_ref(&unreadable), false);
+        assert!(n.page.rereads.finish_fences(when + FIRST + AGAIN));
+
+        let mut place = find::of_scan(Arc::new(tree));
+        place.scan = false;
+        place.read_since = Some(when + FIRST + AGAIN + POLL);
+        place.errors = 1;
+        place.read_gaps = Arc::from([search_places::norm(&unreadable)]);
+        n.page.places.push(Arc::new(place));
+        n.page.tab = crate::page::SEARCH_TAB;
+        n.set_launch_query(Some("picked"));
+        let hits = find::search(&n.page.places, "picked", Default::default(), n.page.sort(), 1, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(n.page.set_hits(hits, 1));
+        assert_eq!(n.page.hits.rows.len(), 2);
+        for &row in &n.page.hits.rows {
+            let (place, id) = n.page.hits.item(row).unwrap();
+            let refusal = n.page.search_mutation_refusal(&n.page.search_selection(vec![row]));
+            if place.ix.is_dir(id) {
+                assert!(refusal.is_some_and(|why| why.contains("could not be read")));
+            } else {
+                assert_eq!(refusal, None, "the earlier change in an unreadable sibling cannot hide this file");
+            }
+        }
     }
 
     #[test]

@@ -277,6 +277,7 @@ pub(crate) struct OtherChanges {
     pub(crate) scan: u64,
     pub(crate) areas: Vec<PathBuf>,
     pub(crate) gone: Vec<find::Gone>,
+    pub(crate) recycle_finished: bool,
 }
 
 /// The manual Delete's state in the window.
@@ -824,7 +825,7 @@ impl Deleting {
             out.rescans_scan = run.scan_id;
             let all_held = run.other.is_some() && f.touched.is_empty();
             if run.other.is_some() {
-                out.other = Some(OtherChanges { scan: run.scan_id, areas: f.touched, gone });
+                out.other = Some(OtherChanges { scan: run.scan_id, areas: f.touched, gone, recycle_finished: run.verb == DeleteVerb::Recycle });
             }
             let late = if f.took_new > 0 { md::late_text(&f.late) } else { String::new() };
             if let Some((title, body)) = md::end_message(Vec::new(), f.notes, &late) {
@@ -852,7 +853,7 @@ impl Deleting {
                 self.overwrite_report("Overwrite stopped unexpectedly", "Some files may have been partly overwritten. Scan again to see what is there now.".into());
             } else {
                 if let Some(other) = run.other {
-                    out.other = Some(OtherChanges { scan: run.scan_id, areas: other.areas, gone: Vec::new() });
+                    out.other = Some(OtherChanges { scan: run.scan_id, areas: other.areas, gone: Vec::new(), recycle_finished: false });
                 }
                 out.close = std::mem::take(&mut self.close_after);
                 self.foot = Some(md::STOPPED_UNEXPECTEDLY.into());
