@@ -12,7 +12,7 @@ pub fn button<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, x: f32, y: f32, 
 
 #[allow(clippy::too_many_arguments)]
 pub fn pane<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y: f32, ai: &mut Pane,
-    examples: &[&str], caret_on: bool, more: bool, available: bool) -> f32 {
+    examples: &[&str], caret_on: bool, more: bool, available: bool, pending: (usize, usize)) -> f32 {
     let x = view.x + 12.0;
     let w = (view.w - 26.0).max(1.0);
     ai.rect = Rect::default();
@@ -72,6 +72,13 @@ pub fn pane<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y:
     }
     for note in &ai.proposal_notes {
         y += k.para_whole(Face::Ui, 12.0, x, y, w, note, k.t.t2) + 5.0;
+    }
+    for (count, word, hit) in [(pending.0, "rule", Hit::ReviewRules), (pending.1, "cleaner", Hit::ReviewCleaners)] {
+        if count > 0 {
+            let label = format!("Review {}", sprawl_shell::format::plural(count as u64, word));
+            button(k, x, y, w, &label, hit);
+            y += 32.0;
+        }
     }
     if !ai.log.is_empty() {
         for (user, text) in ai.log.iter().rev() {

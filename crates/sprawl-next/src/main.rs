@@ -74,6 +74,7 @@ mod activity_tests;
 mod advisor_draw;
 mod ask_ai;
 mod ask_ai_draw;
+mod ai_proposals;
 mod advisor_more_draw;
 mod advisor_remembered_draw;
 mod advisor_page;
@@ -4657,6 +4658,13 @@ impl Next {
             }
             Took::AiSetup => {
                 self.open_settings(cx, sprawl_shell::prefs::Sec::Ai);
+                true
+            }
+            Took::AiReview { cleaners } => {
+                let tab = if cleaners { page::CLEANERS_TAB } else { page::ADVISOR_TAB };
+                self.show_tab(cx, tab);
+                if let Some(body) = self.page.slots[tab].body() { body.show_ai_proposals(); }
+                cx.request_redraw_all();
                 true
             }
             Took::AiFilter(filter) => {

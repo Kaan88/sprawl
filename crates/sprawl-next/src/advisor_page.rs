@@ -203,6 +203,7 @@ pub enum Hit {
     PaneDetails,
     PaneAsk,
     Ai(ask_ai::Hit),
+    RuleProposal(crate::ai_proposals::Decision),
     /// The details' "Clean up just this...".
     CleanOne,
     ShowCommand,
@@ -278,6 +279,10 @@ impl From<FlowHit> for Hit {
 
 impl From<ask_ai::Hit> for Hit {
     fn from(hit: ask_ai::Hit) -> Self { Self::Ai(hit) }
+}
+
+impl From<crate::ai_proposals::Decision> for Hit {
+    fn from(decision: crate::ai_proposals::Decision) -> Self { Self::RuleProposal(decision) }
 }
 
 /// A group with its rows, in order.
@@ -477,6 +482,7 @@ pub struct AdvisorPage {
     ai_settings: Settings,
     ai_out: Option<Took>,
     ai_finding_keys: Vec<String>,
+    checked_rules_gen: Option<u64>,
     /// The picked finding's command is shown.
     pub show_command: bool,
     pub folded: HashSet<Group>,
@@ -623,6 +629,7 @@ impl AdvisorPage {
             ai_settings: Settings::default(),
             ai_out: None,
             ai_finding_keys: Vec::new(),
+            checked_rules_gen: None,
             show_command: false,
             folded: [Group::Build].into_iter().collect(),
             sort: Sort::default(),
@@ -901,6 +908,7 @@ impl AdvisorPage {
             self.extras_done = false;
             self.growth_lens = None;
             self.report = Some(r);
+            self.checked_rules_gen = Some(rules_gen);
             self.analysed = Some(a.tree);
             self.checked_at = Some(SystemTime::now());
             let world = self.world();
@@ -1479,6 +1487,9 @@ impl AdvisorPage {
             Hit::PaneDetails => { self.ask = false; self.ai.hide_input(); self.side_scroll = 0.0; }
             Hit::PaneAsk => { self.ask = true; self.side_scroll = 0.0; }
             Hit::Ai(hit) => self.ai_action(hit),
+            Hit::RuleProposal(decision) => {
+                self.note = Some(self.cl.borrow_mut().review_ai_proposal(&decision));
+            }
             Hit::CleanOne => {
                 if !self.owed_before_cleaning() {
                     self.review_one();
@@ -2868,6 +2879,11 @@ impl Body for AdvisorPage {
         self.act(&Hit::Rail(Entry::Growth));
     }
 
+    fn show_ai_proposals(&mut self) {
+        self.act(&Hit::Rail(Entry::Remembered));
+        self.list_scroll = 0.0;
+    }
+
     fn menu_open(&self) -> bool {
         self.dropdown_open() || self.ai.input.menu_open()
     }
@@ -2928,6 +2944,12 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn show_ai_proposals(&mut self) {
+        let mut cl = self.0.borrow_mut();
+        cl.act(&crate::cleaners_page::Hit::Rail(crate::cleaners_page::Entry::Proposed));
+        cl.list_scroll = 0.0;
+    }
+
     fn restart_refusal(&self) -> Option<&'static str> {
         let cl = self.0.borrow();
         sprawl_shell::elevate::admin_restart_refusal(cl.cleanup.running().is_some(), false, cl.flow.file_op, false)

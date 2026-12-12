@@ -198,7 +198,7 @@ impl AdvisorPage {
         }
         let (owed, gen) = {
             let cl = self.cl.borrow();
-            (cl.memory.check_owed(), cl.memory.rules_gen)
+            (cl.memory.check_owed() || self.checked_rules_gen.is_some_and(|read| read < cl.memory.rules_gen), cl.memory.rules_gen)
         };
         if !owed || self.owed_tried == Some(gen) || self.analysing() || self.scanning {
             return false;
@@ -213,7 +213,7 @@ impl AdvisorPage {
     pub(super) fn owed_before_cleaning(&mut self) -> bool {
         let (owed, gen) = {
             let cl = self.cl.borrow();
-            (cl.memory.check_owed(), cl.memory.rules_gen)
+            (cl.memory.check_owed() || self.checked_rules_gen.is_some_and(|read| read < cl.memory.rules_gen), cl.memory.rules_gen)
         };
         if !owed {
             return false;

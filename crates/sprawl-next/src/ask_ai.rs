@@ -41,6 +41,8 @@ pub enum Hit {
     ApplyFilter(String),
     TickSuggested,
     DismissSuggested,
+    ReviewRules,
+    ReviewCleaners,
 }
 
 pub struct Context {

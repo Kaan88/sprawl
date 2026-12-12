@@ -3,18 +3,79 @@ use std::fmt::Write;
 use sprawl_advisor::Risk;
 use sprawl_advisor::cleaners::Class;
 use sprawl_advisor::llm::agent::ChatEvent;
+use sprawl_advisor::memory::CleanerProposal;
 
 use super::{CleanersPage, Took, key};
 use crate::ask_ai::{self, Hit, Message};
 use crate::listing::size;
+
+pub(super) struct ProposalMatches {
+    gen: u64,
+    matches: Vec<(CleanerProposal, Option<(usize, u64)>)>,
+}
 
 impl From<Hit> for super::Hit {
     fn from(hit: Hit) -> Self { Self::Ai(hit) }
 }
 
 impl CleanersPage {
+    pub(super) fn rules_need_read(&self) -> bool {
+        self.checked_rules_gen.is_some_and(|read| read < self.memory.rules_gen)
+    }
+
+    pub fn match_proposed_cleaners(&mut self) {
+        let Some(own) = &self.own else { return };
+        let list = self.memory.cleaner_proposals.clone();
+        if list.is_empty() || !self.policy.profile { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_matches = Some(rx);
+        let (tree, gen) = (own.tree.clone(), own.report.tree);
+        std::thread::spawn(move || {
+            let matches = list.into_iter().map(|p| {
+                let found = sprawl_advisor::cleaners::match_now(&tree, &p.cleaner).ok();
+                (p, found)
+            }).collect();
+            let _ = tx.send(ProposalMatches { gen, matches });
+            crate::views_body::wake();
+        });
+    }
+
+    pub fn review_ai_proposal(&mut self, decision: &crate::ai_proposals::Decision) -> String {
+        if !self.policy.persist || !self.policy.profile || sprawl_advisor::read_only() {
+            return "Rule changes are unavailable in this run.".into();
+        }
+        if self.frozen().is_some() || self.cleanup.is_reviewing() {
+            return "Finish the current review or file operation before changing rules.".into();
+        }
+        if !self.memory_ready() {
+            return "Couldn't read the proposal list.".into();
+        }
+        if !decision.is_approval() {
+            let before = self.memory.clone();
+            return match decision.apply(&mut self.memory) {
+                Ok(()) if self.save_keep_edit(before) => {
+                    self.flow.rows_moved = true;
+                    "Proposal dismissed.".into()
+                }
+                Ok(()) => format!("Couldn't save the proposal list ({}).", self.save_error().unwrap_or("unknown error")),
+                Err(e) => e,
+            };
+        }
+        if let Err(e) = decision.apply(&mut self.memory) {
+            return format!("Couldn't approve this proposal ({e}).");
+        }
+        self.roots = None;
+        self.ai.cancel();
+        self.ai_count = None;
+        self.flow.rows_moved = true;
+        self.memory_rev += 1;
+        self.save_memory();
+        self.touch();
+        "Approved. Sprawl will check for it again. Review and confirm before cleaning.".into()
+    }
+
     fn ai_generation(&self) -> Option<u64> {
-        if self.reading.is_some() { return None; }
+        if self.reading.is_some() || self.rules_need_read() { return None; }
         self.report().map(|r| r.tree)
     }
 
@@ -26,6 +87,11 @@ impl CleanersPage {
         }
         match hit {
             Hit::Setup => self.ai_out = Some(Took::AiSetup),
+            Hit::ReviewRules => self.ai_out = Some(Took::AiReview { cleaners: false }),
+            Hit::ReviewCleaners => {
+                self.entry = super::Entry::Proposed;
+                self.list_scroll = 0.0;
+            }
             Hit::ApplyFilter(filter) => {
                 // This conversation describes the Cleaners read, which is independent of the
                 // window's scan. The window checks it has a scan before applying the filter.
@@ -130,6 +196,23 @@ impl CleanersPage {
 
     pub fn poll_ai(&mut self) -> bool {
         let mut changed = false;
+        if let Some(rx) = &self.ai_matches {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.ai_matches = None;
+                    if let Some(own) = self.own.as_mut().filter(|o| o.report.tree == result.gen) {
+                        for (p, matched) in result.matches {
+                            if self.memory.cleaner_proposals.contains(&p) {
+                                own.derived.proposals.insert(p.cleaner.id, matched);
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.ai_matches = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if !self.cleanup.is_measuring() {
             if let Some((gen, hit)) = self.ai_count.take() {
                 self.ai.status = None;
@@ -143,8 +226,10 @@ impl CleanersPage {
         changed |= events;
         for message in effects {
             if let Message::Event(ChatEvent::Remember { prefs, labels, rules, cleaners }) = message {
+                let match_cleaners = !cleaners.is_empty();
                 ask_ai::remember(&mut self.memory, &mut self.ai, prefs, labels, rules, cleaners);
                 self.save_memory();
+                if match_cleaners { self.match_proposed_cleaners(); }
             }
         }
         if changed { self.touch(); }

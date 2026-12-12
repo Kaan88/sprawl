@@ -1135,7 +1135,7 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let m = &pg.memory;
-    let intro = sprawl_shell::later::AI;
+    let intro = "Approved cleaners appear in Cleaners after it checks again. To clean anything, tick it, review what will go, and confirm.";
     y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, intro, t.t2) + 10.0;
     d.hline(view.x, y - 1.0, view.w);
     if m.cleaner_proposals.is_empty() {
@@ -1160,7 +1160,26 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             y += h + 2.0;
             let h = d.para(Face::Mono, 11.5, view.x + 42.0, y, view.w - 54.0, &part.paths.join("   "), t.t3);
             y += h + 6.0;
+            if !part.cost.is_empty() {
+                y += d.para(Face::Ui, 12.0, view.x + 42.0, y, view.w - 54.0, &part.cost, t.t2) + 4.0;
+            }
+            let behaviour = match part.closed {
+                sprawl_advisor::cleaners::Closed::Must => "Close the application before cleaning.",
+                sprawl_advisor::cleaners::Closed::Warn => "Files in use are skipped.",
+                sprawl_advisor::cleaners::Closed::No => "",
+            };
+            if !behaviour.is_empty() {
+                y += d.para(Face::Ui, 12.0, view.x + 42.0, y, view.w - 54.0, behaviour, t.t2) + 4.0;
+            }
         }
+        if !p.note.is_empty() {
+            y += d.para(Face::Ui, 12.0, view.x + 12.0, y, view.w - 26.0, &p.note, t.t2) + 5.0;
+        }
+        let mut k = crate::kit::Kit { p: d.p, pal: d.pal, t: d.t, hc: d.hc, hits: Vec::new(), hover: d.hover.clone(), held: d.held.clone() };
+        let disabled = pg.frozen().is_some() || pg.cleanup.is_reviewing() || !pg.policy.persist || !pg.policy.profile;
+        y = crate::ai_proposals::buttons(&mut k, view, y + 4.0,
+            crate::ai_proposals::Item::Cleaner(std::rc::Rc::new(p.clone())), disabled);
+        d.hits.extend(k.hits);
         d.hline(view.x, y + 3.0, view.w);
         y += 6.0;
     }
@@ -1223,7 +1242,8 @@ fn side_draw(pg: &mut CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, caret_
     let end = match &pg.sel {
         _ if pg.ask => {
             let mut k = crate::kit::Kit { p: d.p, pal: d.pal, t: d.t, hc: d.hc, hits: Vec::new(), hover: d.hover.clone(), held: d.held.clone() };
-            let end = crate::ask_ai_draw::pane(&mut k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::CL_EXAMPLES, caret_on, false, pg.policy.profile);
+            let pending = (pg.memory.proposals.len(), pg.memory.cleaner_proposals.len());
+            let end = crate::ask_ai_draw::pane(&mut k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::CL_EXAMPLES, caret_on, false, pg.policy.profile, pending);
             d.hits.extend(k.hits);
             end
         }

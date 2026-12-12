@@ -167,12 +167,17 @@ pub enum Hit {
     PaneDetails,
     PaneAsk,
     Ai(ask_ai::Hit),
+    RuleProposal(crate::ai_proposals::Decision),
 }
 
 impl From<FlowHit> for Hit {
     fn from(h: FlowHit) -> Hit {
         Hit::Flow(h)
     }
+}
+
+impl From<crate::ai_proposals::Decision> for Hit {
+    fn from(decision: crate::ai_proposals::Decision) -> Self { Self::RuleProposal(decision) }
 }
 
 /// The cleaners' folders as read by the tab itself, and the report made from them.
@@ -538,6 +543,8 @@ pub struct CleanersPage {
     ai_settings: Settings,
     ai_out: Option<Took>,
     ai_count: Option<(u64, ask_ai::Hit)>,
+    ai_matches: Option<Receiver<ai::ProposalMatches>>,
+    checked_rules_gen: Option<u64>,
     pub rail_scroll: f32,
     /// The summary's height (and the legend's width it was laid out for) held while a clean-up
     /// runs or its result shows: a read made under the result (at the run's end, after a Put
@@ -643,6 +650,8 @@ impl CleanersPage {
             ai_settings: Settings::default(),
             ai_out: None,
             ai_count: None,
+            ai_matches: None,
+            checked_rules_gen: None,
             rail_scroll: 0.0,
             summary_held: None,
             reveal: false,
@@ -822,6 +831,7 @@ impl CleanersPage {
         // what refilled quickly since it was cleaned is learned (1.0.16's `mark_refills`)
         let refilled = a.own.as_ref().is_ok_and(|o| self.memory_loaded && self.memory.learning.mark_refills(&o.report.refill_observations));
         self.install(a.own);
+        self.checked_rules_gen = made.then_some(rules_gen);
         if refilled {
             self.save_memory();
         }
@@ -1307,6 +1317,11 @@ impl CleanersPage {
 
     /// Review: the shared review sheet, over this page's read (1.0.16's AdvClean).
     fn review(&mut self) {
+        if self.rules_need_read() {
+            self.note = Some(clean_flow::OWED.into());
+            if self.reading.is_none() { self.start_read(); }
+            return;
+        }
         let Some(o) = self.own.as_ref() else { return };
         let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         clean_flow::sync(&mut self.cleanup, Some(&a));
@@ -2115,6 +2130,9 @@ impl CleanersPage {
                 } else if matches!(self.sel, Some(Sel::Privacy(_))) {
                     self.sel = None;
                 }
+                if e != Entry::Proposed && self.rules_need_read() && self.frozen().is_none() {
+                    self.start_read();
+                }
             }
             Hit::Check => {
                 if self.reading.is_some() {
@@ -2206,6 +2224,7 @@ impl CleanersPage {
             Hit::PaneDetails => { self.ask = false; self.ai.hide_input(); self.side_scroll = 0.0; }
             Hit::PaneAsk => { self.ask = true; self.side_scroll = 0.0; }
             Hit::Ai(hit) => self.ai_action(hit),
+            Hit::RuleProposal(decision) => self.note = Some(self.review_ai_proposal(&decision)),
             Hit::PreviewClose => {
                 self.preview = None;
                 if self.sel == Some(Sel::Preview) {
@@ -2820,7 +2839,8 @@ impl CleanersPage {
         self.poll();
         self.restore_pending = true;
         self.restore_ticks();
-        let old = self.own.as_ref().is_none_or(|o| o.began.elapsed().map_or(true, |d| d.as_secs() > FRESH_SECS));
+        let old = self.own.as_ref().is_none_or(|o| o.began.elapsed().map_or(true, |d| d.as_secs() > FRESH_SECS))
+            || self.entry != Entry::Proposed && self.rules_need_read();
         if old && self.reading.is_none() && !self.picture {
             self.start_read();
         }

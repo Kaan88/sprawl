@@ -437,7 +437,11 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         k.hline(view.x, y + h + 15.0, view.w);
         y + h + 16.0
     };
-    if let Some(why) = pg.blocked {
+    if pg.entry == Entry::Remembered {
+        y = crate::advisor_remembered_draw::remembered(pg, k, view, y, geo);
+        y = note(k, y, crate::advisor_page::COMPRESSED_HEAD);
+        y = compressed_list(pg, k, view, y);
+    } else if let Some(why) = pg.blocked {
         y = note(k, y, why);
     } else if pg.report.is_none() {
         y = note(k, y, if pg.whole.is_none() { "Nothing to look at yet: scan a drive or a folder." } else { "The findings come once the scan is looked at." });
@@ -446,11 +450,6 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
             Entry::Group(Group::Uninstall) | Entry::Group(Group::Howto) => y = note(k, y, "Sprawl doesn't run these: each says how, and the size is about what it would win back. Nothing here is ticked for you; a tip about a folder can be ticked with a second click on its box."),
             Entry::Group(Group::Know) => y = note(k, y, "Nothing to do here, or nothing safe to do. Listed so the space is accounted for."),
             Entry::Growth => y = crate::advisor_more_draw::growth(pg, k, view, y),
-            Entry::Remembered => {
-                y = crate::advisor_remembered_draw::remembered(pg, k, view, y, geo);
-                y = note(k, y, crate::advisor_page::COMPRESSED_HEAD);
-                y = compressed_list(pg, k, view, y);
-            }
             Entry::Caches => y = note(k, y, "Application caches are ticked on the Cleaners tab."),
             _ => {}
         }
@@ -828,8 +827,9 @@ fn side_draw(pg: &mut AdvisorPage, k: &mut K, side: Rect, geo: &mut Geo, caret_o
     let w = view.w - 28.0;
     let y0 = view.y + 12.0 - pg.side_scroll;
     let end = if pg.ask {
-        let available = pg.cl.borrow().policy.profile;
-        crate::ask_ai_draw::pane(k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::EXAMPLES, caret_on, true, available)
+        let cl = pg.cl.borrow();
+        let pending = (cl.memory.proposals.len(), cl.memory.cleaner_proposals.len());
+        crate::ask_ai_draw::pane(k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::EXAMPLES, caret_on, true, cl.policy.profile, pending)
     } else if let Some((f, why)) = pg.sel_finding() {
         details(pg, k, x, y0, w, f, why)
     } else {

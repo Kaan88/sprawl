@@ -22,6 +22,11 @@ impl AdvisorPage {
         }
         match hit {
             Hit::Setup => self.ai_out = Some(Took::AiSetup),
+            Hit::ReviewRules => {
+                self.entry = super::Entry::Remembered;
+                self.list_scroll = 0.0;
+            }
+            Hit::ReviewCleaners => self.ai_out = Some(Took::AiReview { cleaners: true }),
             Hit::ApplyFilter(filter) => {
                 if self.ai_generation().is_some() && self.ai.filter.as_ref() == Some(&filter) {
                     self.ai.filter = None;
@@ -74,6 +79,9 @@ impl AdvisorPage {
         if !cl.memory_ready() {
             return Err("Couldn't read what Advisor remembers.".into());
         }
+        if self.checked_rules_gen.is_some_and(|read| read < cl.memory.rules_gen) {
+            return Err("Check the scan with your current rules before asking.".into());
+        }
         let (Some(r), Some(t), Some(began)) = (&self.report, &self.analysed, self.began) else {
             return Err("Scan a drive or folder first.".into());
         };
@@ -114,13 +122,17 @@ impl AdvisorPage {
     }
 
     pub(in crate::advisor_page) fn poll_ai(&mut self) -> bool {
-        let (changed, effects) = self.ai.poll(self.ai_generation());
+        let rules_current = self.checked_rules_gen.is_none_or(|read| read >= self.cl.borrow().memory.rules_gen);
+        let generation = self.ai_generation().filter(|_| rules_current);
+        let (changed, effects) = self.ai.poll(generation);
         for message in effects {
             match message {
                 Message::Event(ChatEvent::Remember { prefs, labels, rules, cleaners }) => {
                     let mut cl = self.cl.borrow_mut();
+                    let match_cleaners = !cleaners.is_empty();
                     ask_ai::remember(&mut cl.memory, &mut self.ai, prefs, labels, rules, cleaners);
                     cl.save_memory_now();
+                    if match_cleaners { cl.match_proposed_cleaners(); }
                 }
                 Message::Found(result) => match *result {
                     Ok(run) => self.install_ai(run),
@@ -182,8 +194,10 @@ impl AdvisorPage {
         if bound {
             cl.cleanup.findings_changed(&r.findings, &mut r.counted);
         }
+        let match_cleaners = !run.cleaner_proposals.is_empty();
         ask_ai::remember(&mut cl.memory, &mut self.ai, run.prefs, run.labels, run.proposals, run.cleaner_proposals);
         cl.save_memory_now();
+        if match_cleaners { cl.match_proposed_cleaners(); }
         drop(cl);
         self.sel = None;
         self.rebuild_list();

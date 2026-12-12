@@ -1,7 +1,7 @@
 //! What the Advisor remembers, drawn (`advisor_page::remembered` changes it): Remembered's cards
 //! in 1.0.16's order (`memory_cards`): what was learned on this PC with Forget learning, the
-//! findings hidden by the user's choices with Undo, the rule files not used, what the AI
-//! proposed (2.1), the preferences and folder labels with the box to remember one; then the
+//! findings hidden by the user's choices with Undo, the rule files not used, proposed rules,
+//! the preferences and folder labels with the box to remember one; then the
 //! folders Sprawl compressed (`advisor_draw`'s list). Also the details' decisions on a finding
 //! (Keep it, Not now, I still use this, Manage this Steam library myself) and the findings'
 //! "Not recommended again" fold. Heights come from the widths and the text, never from a press.
@@ -110,10 +110,35 @@ pub fn remembered(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32, geo: &mut
         y += 8.0;
         k.hline(view.x, y - 1.0, view.w);
     }
-    // what the AI proposed waits for the AI's return
-    let proposed = m.proposals.len() + m.cleaner_proposals.len();
-    if proposed > 0 {
-        y = words(k, view, y, &rem::proposals_line(proposed));
+    if !m.proposals.is_empty() {
+        y = words(k, view, y, "Rules the AI proposes. Approved rules are used when Sprawl checks the scan again. Cleaning still requires your review and confirmation.");
+        let x = view.x + 12.0;
+        let w = view.w - 26.0;
+        let disabled = frozen.is_some() || !cl.policy.persist || !cl.policy.profile || cl.cleanup.is_reviewing();
+        for p in &m.proposals {
+            let risk = sprawl_shell::advisor_findings::risk_label(p.risk);
+            let remedy = match p.remedy {
+                sprawl_advisor::Remedy::Info => "Explain",
+                sprawl_advisor::Remedy::Delete => "Delete",
+                sprawl_advisor::Remedy::Uninstall => "Suggest uninstalling",
+                _ => "Other action",
+            };
+            y += k.para_whole(Face::Semibold, 13.0, x, y, w, &p.title, t.t0) + 4.0;
+            let minimum = p.min_bytes.map_or_else(String::new, |n| format!(" · From {}", crate::listing::size(n)));
+            y += k.para_whole(Face::Ui, 12.0, x, y, w, &format!("{remedy} · {risk}{minimum}"), t.t2) + 4.0;
+            y += k.para_whole(Face::Ui, 12.5, x, y, w, &p.why, t.t1) + 4.0;
+            for path in &p.paths {
+                y += k.para_whole(Face::Mono, 11.5, x, y, w, path, t.t2) + 3.0;
+            }
+            let item = crate::ai_proposals::Item::Rule(std::rc::Rc::new(p.clone()));
+            y = crate::ai_proposals::buttons(k, view, y + 4.0, item, disabled);
+            k.hline(view.x, y, view.w);
+            y += 8.0;
+        }
+    }
+    if !m.cleaner_proposals.is_empty() {
+        let n = sprawl_shell::format::plural(m.cleaner_proposals.len() as u64, "proposed cleaner");
+        y = line_with_button(k, view, y, &n, "Review in Cleaners", crate::ask_ai::Hit::ReviewCleaners.into(), None);
         k.hline(view.x, y - 1.0, view.w);
     }
     // the preferences and folder labels, and the box to remember one
