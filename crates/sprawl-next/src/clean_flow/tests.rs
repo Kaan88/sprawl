@@ -812,6 +812,7 @@ fn a_privacy_part_runs_bound_to_what_its_review_showed() {
 fn a_child_refuses_a_root_that_leads_out_of_its_fixture_and_a_fixture_is_never_reused() {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
     let base = fresh_dir(&fixture_base(), &format!("sprawl-containment-{}-{stamp}", std::process::id()));
+    let _cleanup = crate::TestCleanup::Dir(base.clone());
     // taken away when the test ends, also when it fails: the junction first (never followed)
     struct Away(PathBuf, PathBuf);
     impl Drop for Away {
@@ -1021,21 +1022,22 @@ fn the_consent_is_checked_with_the_setting_the_press_reads() {
 }
 
 /// A folder of its own under the fixture base, with one file in it, old.
-fn counted_dir(tag: &str) -> PathBuf {
+fn counted_dir(tag: &str) -> (PathBuf, crate::TestCleanup) {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
     let base = fixture_base();
     let dir = fresh_dir(&base, &format!("sprawl-flow-count-{tag}-{}-{stamp}", std::process::id()));
+    let cleanup = crate::TestCleanup::Dir(dir.clone());
     write(&dir.join("old.tmp"), 4096, 30);
     // the folder's own times old too: nothing in it is new since a read that begins now
     age_dir(&dir, 30);
-    dir
+    (dir, cleanup)
 }
 
 /// A fresh fixture folder with a folder for each of `names`, each holding one 4096-byte file,
 /// all made a month ago, read as a scan: the folders, and the scan (a count finds them as the
 /// scan saw them).
-pub(crate) fn counted_scan(tag: &str, names: &[&str]) -> (PathBuf, Arc<Tree>, Vec<PathBuf>) {
-    let dir = counted_dir(tag);
+pub(crate) fn counted_scan(tag: &str, names: &[&str]) -> (PathBuf, Arc<Tree>, Vec<PathBuf>, crate::TestCleanup) {
+    let (dir, cleanup) = counted_dir(tag);
     let items: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
     for item in &items {
         write(&item.join("old.tmp"), 4096, 30);
@@ -1043,7 +1045,7 @@ pub(crate) fn counted_scan(tag: &str, names: &[&str]) -> (PathBuf, Arc<Tree>, Ve
     }
     age_dir(&dir, 30);
     let tree = Arc::new(sprawl_core::scan(&dir, |_| {}).unwrap());
-    (dir, tree, items)
+    (dir, tree, items, cleanup)
 }
 
 /// PR 36 round 3 (CI): an item named by its short 8.3 form isn't the path it leads to, so the
@@ -1057,7 +1059,7 @@ fn a_short_form_path_counts_what_the_run_takes_of_it_nothing() {
     extern "system" {
         fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
     }
-    let (dir, _, items) = counted_scan("short-form", &["a long folder name"]);
+    let (dir, _, items, _cleanup) = counted_scan("short-form", &["a long folder name"]);
     let long = &items[0];
     let whole = sprawl_advisor::clean::preview_to(long, &Action::Remove, &Default::default(), 0, false).unwrap();
     assert_eq!(whole.bytes, 4096, "the long form counts in full");
@@ -1090,7 +1092,7 @@ fn counted_all(b: &mut Bench, keeps: &mut WorkerKeeps, world: &dyn World) {
 /// "up to" again.
 #[test]
 fn counts_are_held_to_the_keep_list_the_worker_would_load() {
-    let (dir, scanned, items) = counted_scan("keeps", &["item"]);
+    let (dir, scanned, items, _cleanup) = counted_scan("keeps", &["item"]);
     let mut f = finding("folder", Risk::Green, Action::Remove);
     f.path = items[0].clone();
     let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
@@ -1116,7 +1118,7 @@ fn counts_are_held_to_the_keep_list_the_worker_would_load() {
 /// owes one more, made for the report the ticks are bound to once the first ends.
 #[test]
 fn a_count_asked_for_while_one_goes_is_made_after_it() {
-    let (dir, scanned, items) = counted_scan("recount", &["item"]);
+    let (dir, scanned, items, _cleanup) = counted_scan("recount", &["item"]);
     let mut f = finding("folder", Risk::Green, Action::Remove);
     f.path = items[0].clone();
     let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
@@ -1147,7 +1149,7 @@ fn a_count_asked_for_while_one_goes_is_made_after_it() {
 #[test]
 fn a_count_sent_to_the_bin_is_exact_only_with_the_room_read_for_the_plan() {
     use sprawl_shell::cleanup_logic::TEST_ROOMS;
-    let (dir, scanned, items) = counted_scan("bin", &["item"]);
+    let (dir, scanned, items, _cleanup) = counted_scan("bin", &["item"]);
     let mut f = finding("mine", Risk::Orange, Action::Remove);
     f.path = items[0].clone();
     assert!(sprawl_shell::cleanup_logic::goes_to_bin(&f, true));
@@ -1174,7 +1176,7 @@ fn a_count_sent_to_the_bin_is_exact_only_with_the_room_read_for_the_plan() {
 /// in another window) is counted again, not skipped and left "up to" with nothing counting it.
 #[test]
 fn a_count_reads_the_keep_list_before_it_skips_what_is_counted() {
-    let (dir, scanned, items) = counted_scan("keeps-first", &["item"]);
+    let (dir, scanned, items, _cleanup) = counted_scan("keeps-first", &["item"]);
     let mut f = finding("folder", Risk::Green, Action::Remove);
     f.path = items[0].clone();
     let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
@@ -1512,6 +1514,7 @@ pub(crate) fn with_fixture(child: &str, check: impl FnOnce(&Path, &str)) {
     }
     // made fresh: a folder already there is never written into, nor taken away after
     let fx = fresh_dir(&base, &fx.file_name().unwrap().to_string_lossy());
+    let _cleanup = crate::TestCleanup::Dir(fx.clone());
     std::fs::write(fx.join(FIXTURE_MARK), b"sprawl test fixture").unwrap();
     let home = build_fixture(&fx);
     let out = std::process::Command::new(std::env::current_exe().unwrap())

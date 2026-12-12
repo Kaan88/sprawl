@@ -256,6 +256,9 @@ pub trait Body {
         None
     }
 
+    /// The Advisor keeps the bridge up to date with the scan and its shared Cleaners state.
+    fn publish_mcp(&mut self, _bridge: &mut crate::mcp_bridge::Bridge, _display: &crate::mcp_bridge::Display<'_>) {}
+
     /// The paths of the clean-ups this body started since the last call, with when each began:
     /// the window does not pulse the map for the folder changes they make.
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
@@ -276,6 +279,10 @@ pub trait Body {
     /// The tree on screen was replaced (a new scan, a filter on or off): rows, picks and
     /// places in the old one mean nothing now.
     fn tree_changed(&mut self, _tree: Option<&Arc<Tree>>) {}
+
+    fn tree_patched(&mut self, tree: Option<&Arc<Tree>>) {
+        self.tree_changed(tree);
+    }
 
     /// A number that changes whenever [`paint`](Self::paint) would draw anything else, for the
     /// frosted menus' copy of what is under them (`Page::under_stamp`).

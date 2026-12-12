@@ -406,12 +406,13 @@ mod update_tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
 
-    fn fixture(tag: &str) -> PathBuf {
+    fn fixture(tag: &str) -> (PathBuf, crate::tests::TestCleanup) {
         // temp_dir() can be an 8.3 short name (as on a runner) while the staged update is
         // opened by its held, long-spelled path: say it the long way here too
-        let dir = std::env::temp_dir().join(format!("sprawl-update-{}-{tag}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-update-{}-{tag}", std::process::id()));
+        let cleanup = crate::tests::TestCleanup::isolate(&mut dir);
         std::fs::create_dir_all(dir.join(STAGE)).unwrap();
-        sprawl_core::canonical_root(&dir)
+        (sprawl_core::canonical_root(&dir), cleanup)
     }
 
     #[test]
@@ -434,7 +435,7 @@ mod update_tests {
 
     #[test]
     fn checked_source_is_renamed_even_after_its_name_changes() {
-        let dir = fixture("handle");
+        let (dir, _cleanup) = fixture("handle");
         let source = dir.join(STAGE).join("sprawl.exe");
         std::fs::write(&source, b"verified replacement").unwrap();
         let mut file = std::fs::OpenOptions::new().access_mode(0x8000_0000 | 0x0001_0000).share_mode(1 | 4).open(&source).unwrap();
@@ -453,7 +454,7 @@ mod update_tests {
 
     #[test]
     fn update_preflight_and_launch_guards_preserve_checked_bytes() {
-        let dir = fixture("swap");
+        let (dir, _cleanup) = fixture("swap");
         std::fs::write(dir.join("sprawl.exe"), b"old program").unwrap();
         std::fs::write(dir.join(STAGE).join("sprawl.exe"), b"new program").unwrap();
         let mut files = vec![("sprawl.exe".into(), dir.join(STAGE).join("sprawl.exe"), crate::sha256_hex(b"wrong"))];
@@ -479,7 +480,7 @@ mod update_tests {
 
     #[test]
     fn maintenance_keeps_unrelated_files_and_stage_subfolders() {
-        let dir = fixture("maintenance");
+        let (dir, _cleanup) = fixture("maintenance");
         for name in crate::FILES { std::fs::write(dir.join(name), b"current").unwrap(); }
         for name in ["sprawl.exe.old", "another.exe.old", "notes.old"] { std::fs::write(dir.join(name), b"keep or remove by ownership").unwrap(); }
         for name in ["sprawl.exe", "another.exe", "notes.txt"] { std::fs::write(dir.join(STAGE).join(name), b"staged").unwrap(); }
@@ -495,7 +496,7 @@ mod update_tests {
     #[test]
     fn failed_second_publication_keeps_new_arrivals_and_restores_by_handle() {
         if per_user_only().is_err() { return; }
-        let dir = fixture("rollback");
+        let (dir, _cleanup) = fixture("rollback");
         let files: Vec<_> = crate::FILES.iter().map(|&name| {
             std::fs::write(dir.join(name), format!("old {name}")).unwrap();
             let new = format!("new {name}");
@@ -518,7 +519,7 @@ mod update_tests {
     #[test]
     fn interruption_after_displacement_retains_a_complete_previous_launch_bundle() {
         if per_user_only().is_err() { return; }
-        let dir = fixture("interrupted");
+        let (dir, _cleanup) = fixture("interrupted");
         let mut old = Vec::new();
         let files: Vec<_> = crate::FILES.iter().map(|&name| {
             let bytes = format!("complete old {name}");

@@ -339,7 +339,8 @@ mod tests {
     /// found is said once, and again only if it went and came back.
     #[test]
     fn a_leftover_wipe_folder_is_said_once_at_the_next_start() {
-        let dir = std::env::temp_dir().join(format!("sprawl-wipe-left-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-wipe-left-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let (e, f) = (dir.join("E"), dir.join("F"));
         std::fs::create_dir_all(e.join("EFSTMPWP")).unwrap();

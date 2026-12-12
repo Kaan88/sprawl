@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use sprawl_core::compact::{CompactIndex, SortBy};
 use sprawl_core::query::{Query, ReadDates};
@@ -64,6 +64,8 @@ pub struct Place {
     pub root: PathBuf,
     /// From a saved scan: when that scan was made.
     pub saved: Option<SystemTime>,
+    /// Start of a live read outside the displayed scan. A saved scan remains a snapshot.
+    pub read_since: Option<Instant>,
     /// Folders the read could not open.
     pub errors: u64,
     /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
@@ -96,6 +98,7 @@ impl Place {
             ix: p.ix.clone(),
             root: p.ix.root_path().to_path_buf(),
             saved: p.as_of,
+            read_since: None,
             errors: p.errors,
             scan: false,
             exts: Vec::new(),
@@ -117,9 +120,10 @@ pub struct Pending {
 /// administrator on NTFS), and keeps only what a search needs. `skips`: the folders not read,
 /// Settings > Scanning's list as the WinUI front end's scans take it (none for a picture).
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
+    let started = Instant::now();
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = super::scan_folder(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
+    Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, read_since: Some(started), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.
@@ -138,7 +142,7 @@ pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place
 pub fn of_scan_with_roots(tree: Arc<Tree>, scan_roots: Vec<String>, wanted: impl Fn() -> bool) -> Option<Place> {
     let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
-    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }) })
+    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }) })
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
@@ -518,6 +522,7 @@ mod tests {
             ix: Arc::new(CompactIndex::build(tree)),
             root: tree.root_path.clone(),
             saved: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
+            read_since: None,
             errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
         });
         for (a, b, expected) in [(1, 2, "new.bin"), (2, 1, "old.bin")] {
@@ -540,6 +545,7 @@ mod tests {
         Arc::new(Place {
             volume: None, root: tree.root_path.clone(), ix: Arc::new(CompactIndex::build(&tree)),
             saved: time.map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)),
+            read_since: None,
             errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
         })
     }
@@ -571,19 +577,20 @@ mod tests {
         }
     }
 
-    fn fixture(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
+    fn fixture(tag: &str) -> (PathBuf, crate::TestCleanup) {
+        let mut dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("docs").join("report.txt"), vec![b'x'; 300]).unwrap();
         std::fs::write(dir.join("docs").join("notes.md"), vec![b'x'; 100]).unwrap();
         std::fs::write(dir.join("big.bin"), vec![b'x'; 5000]).unwrap();
-        dir
+        (dir, cleanup)
     }
 
     #[test]
     fn a_folder_read_now_is_searched_with_sprawls_own_query_language_and_sorted_by_size() {
-        let dir = fixture("one");
+        let (dir, _cleanup) = fixture("one");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         assert_eq!(place.items(), 4);
         let cancel = AtomicBool::new(false);
@@ -598,7 +605,7 @@ mod tests {
 
     #[test]
     fn an_empty_box_finds_nothing_and_a_word_not_understood_is_reported_not_searched() {
-        let dir = fixture("two");
+        let (dir, _cleanup) = fixture("two");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         let cancel = AtomicBool::new(false);
         let none = search(std::slice::from_ref(&place), "  ", ReadDates::default(), (By::Size, true), 1, &cancel).unwrap();
@@ -610,7 +617,8 @@ mod tests {
 
     #[test]
     fn two_places_are_merged_in_the_sort_order_and_a_cancelled_search_answers_nothing() {
-        let (a, b) = (fixture("three-a"), fixture("three-b"));
+        let (a, _cleanup_a) = fixture("three-a");
+        let (b, _cleanup_b) = fixture("three-b");
         std::fs::write(b.join("huge.bin"), vec![b'x'; 9000]).unwrap();
         let places = [Arc::new(scan(&a, &[]).unwrap()), Arc::new(scan(&b, &[]).unwrap())];
         let cancel = AtomicBool::new(false);
@@ -661,7 +669,7 @@ mod tests {
 
     #[test]
     fn a_newer_search_stops_one_at_each_of_its_steps_and_the_scans_rows_are_not_merged_again() {
-        let dir = fixture("steps");
+        let (dir, _cleanup) = fixture("steps");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         let all = Steps::new(None);
         assert!(search(std::slice::from_ref(&place), "file:", ReadDates::default(), (By::Size, true), 1, &all).is_some());
@@ -755,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_place_read_at_start_inside_the_scans_folder_is_left_out_whole() {
-        let dir = fixture("inside");
+        let (dir, _cleanup) = fixture("inside");
         let live = Arc::new(of_scan(Arc::new(sprawl_core::walk::inventory(&dir, &sprawl_core::Progress::new()).unwrap())));
         let sub = Arc::new(scan(&dir.join("docs"), &[]).unwrap());
         let hits = search(&[live.clone(), sub.clone()], "file:", ReadDates::default(), (By::Size, true), 1, &AtomicBool::new(false)).unwrap();

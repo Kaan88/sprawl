@@ -443,6 +443,7 @@ pub struct Page {
     pub armed: Armed<Hover>,
     /// What the last command had to say, shown in the footer until the next one.
     pub said: Option<String>,
+    pub(crate) rereads: crate::mutation_reread::Rereads,
     logo: Option<mdshared_text::image::Image>,
     /// The settings as read at start, with this build's own switches kept up to date: the
     /// menus' ticks are made from them.
@@ -590,6 +591,7 @@ impl Page {
             hover: None,
             armed: Armed::new(),
             said: None,
+            rereads: Default::default(),
             logo,
             settings: settings.clone(),
             header: Header::new(ticks.auto_scan),
@@ -790,6 +792,10 @@ impl Page {
     /// and a row menu open on rows closes: a view's rows are of the old tree, and Search's results
     /// of the places the old tree was one of.
     pub fn tree_changed(&mut self) {
+        self.publish_tree(false);
+    }
+
+    pub(crate) fn publish_tree(&mut self, patched: bool) {
         self.row_menu = None;
         self.search_lens = None;
         let shown = self.shown_tree().cloned();
@@ -797,7 +803,11 @@ impl Page {
         self.map.filter = self.filtered.as_ref().map(|(filter, _)| filter.clone()).unwrap_or_default();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
-                body.tree_changed(shown.as_ref());
+                if patched {
+                    body.tree_patched(shown.as_ref());
+                } else {
+                    body.tree_changed(shown.as_ref());
+                }
             }
         }
     }
@@ -1022,18 +1032,35 @@ impl Page {
     /// of one file are two), whether all are of the scan on screen, and the answer they are of.
     /// Their paths are made when a command is chosen and its limit is known.
     pub fn search_target(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::Target {
-        let primary = self.cursor.and_then(|i| self.hits.rows.get(i)).copied();
         crate::rowmenu::Target {
             surface: Surface::Search,
             paths: Vec::new(),
             picked: rows.len(),
             on_scan: self.rows_on_scan(&rows),
             tile: None,
-            search: Some(crate::rowmenu::SearchRows {
-                rows, primary, primary_on_scan: primary.is_some_and(|row| self.search_node(row).is_some()),
-                gen: self.hits.gen, place_gen: self.place_gen,
-            }),
+            search: Some(self.search_selection(rows)),
         }
+    }
+
+    pub(crate) fn search_selection(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::SearchRows {
+        let primary = self.cursor.and_then(|i| self.hits.rows.get(i)).copied();
+        crate::rowmenu::SearchRows {
+            rows, primary, primary_on_scan: primary.is_some_and(|row| self.search_node(row).is_some()),
+            gen: self.hits.gen, place_gen: self.place_gen, scan_id: self.scan_id,
+        }
+    }
+
+    /// A checked mutation can only keep using a selection from this scan and Search answer.
+    /// Use the row origins from that answer to check freshness, even for mixed selections.
+    pub(crate) fn search_mutation_refusal(&self, selection: &crate::rowmenu::SearchRows) -> Option<&'static str> {
+        if !self.live() || (selection.gen, selection.place_gen, selection.scan_id) != (self.hits.gen, self.place_gen, self.scan_id) {
+            return Some("The results changed since that selection was made, so nothing was done.");
+        }
+        let listed: HashSet<_> = self.hits.rows.iter().copied().collect();
+        if selection.rows.iter().chain(&self.picks).any(|r| !listed.contains(r)) {
+            return Some(sprawl_shell::manual_delete::pick_words(false).1);
+        }
+        self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
     }
 
     /// An index ID identifies a node only when its tree is still on screen.
@@ -1740,8 +1767,9 @@ impl Page {
         };
         let right = if hides_footer { String::new() } else { right };
         let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
-        let left = match &self.said {
-            Some(said) => said.clone(),
+        let note = self.said.as_deref().or_else(|| self.rereads.note(self.places.iter().filter(|_| self.on_search()).map(Arc::as_ref)));
+        let left = match note {
+            Some(said) => said.to_string(),
             None if body_foot.as_ref().is_some_and(|(l, _)| !l.is_empty()) => body_foot.map(|(l, _)| l).unwrap_or_default(),
             None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),

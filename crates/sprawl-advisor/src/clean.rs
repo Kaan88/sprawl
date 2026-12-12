@@ -4724,7 +4724,7 @@ pub(crate) mod tests {
 
     #[test]
     fn linking_preserves_a_concurrent_replacement_and_external_alias() {
-        let root = crate::fixtures::dir("sprawl-link-race");
+        let (root, _cleanup) = crate::fixtures::dir("sprawl-link-race");
         let keep = root.join("keep.bin");
         let copy = root.join("copy.bin");
         let alias = root.join("external.bin");
@@ -4761,7 +4761,8 @@ pub(crate) mod tests {
 
     #[test]
     fn excluded_live_privacy_journal_holds_the_whole_set() {
-        let base = std::env::temp_dir().join(format!("sprawl-set-excluded-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("sprawl-set-excluded-{}", std::process::id()));
+        let _cleanup_base = crate::fixtures::Cleanup::isolate(&mut base);
         let places = crate::privacy::Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let profile = places.local.join(r"Google\Chrome\User Data\Default\Network");
         std::fs::create_dir_all(&profile).unwrap();
@@ -4834,9 +4835,8 @@ pub(crate) mod tests {
     /// delete mark can be taken back until the handle closes.
     #[test]
     fn a_delete_mark_can_be_taken_back() {
-        let base = std::env::temp_dir().join(format!("sprawl-mark-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-mark").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let (a, b) = (base.join("a.db"), base.join("b.db"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
@@ -4882,7 +4882,8 @@ pub(crate) mod tests {
 
     #[test]
     fn removes_without_following_links() {
-        let base = crate::fixtures::dir("sprawl-clean");
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-clean").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let target = base.join("keep");
         let cache = base.join("cache");
         std::fs::create_dir_all(target.join("inner")).unwrap();
@@ -4932,7 +4933,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_path_that_leads_elsewhere_is_left_alone() {
-        let base = crate::fixtures::dir("sprawl-swap");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-swap");
         let target = base.join("target");
         std::fs::create_dir_all(target.join("cache")).unwrap();
         std::fs::write(target.join("cache").join("victim.txt"), b"keep me").unwrap();
@@ -5034,7 +5035,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_new_since_the_scan_stays() {
-        let base = crate::fixtures::dir("sprawl-new");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-new");
         let cache = base.join("cache");
         std::fs::create_dir_all(cache.join("old_dir")).unwrap();
         std::fs::write(cache.join("old.bin"), vec![0u8; 100]).unwrap();
@@ -5074,7 +5075,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_the_user_keeps_stays_at_any_depth() {
-        let base = crate::fixtures::dir("sprawl-keep");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-keep");
         let temp = base.join("Temp");
         std::fs::create_dir_all(temp.join("MyTool").join("deep")).unwrap();
         std::fs::create_dir_all(temp.join("junk")).unwrap();
@@ -5148,7 +5149,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_would_go_is_counted_by_the_run_s_own_tests() {
-        let base = crate::fixtures::dir("sprawl-would");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-would");
         let logs = base.join("logs");
         std::fs::create_dir_all(logs.join("sub")).unwrap();
         std::fs::write(logs.join("a.log"), vec![0u8; 100]).unwrap();
@@ -5182,12 +5183,12 @@ pub(crate) mod tests {
     /// (3), and `outside.bin` (9) beside `cache`, all 40 days old by every time; once the run has
     /// picked by the cut, `cache\old\late.bin` (7) and the empty folder `cache\old\later` are
     /// made, as another program could.
-    fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome) {
+    fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome, crate::fixtures::Cleanup) {
         clear_race_with(name, action, false)
     }
 
     /// [`clear_race`], with the fixture's own Recycle Bin (`base\bin`) when `with_bin`.
-    fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome) {
+    fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome, crate::fixtures::Cleanup) {
         race(name, action, with_bin, made_late)
     }
 
@@ -5200,20 +5201,20 @@ pub(crate) mod tests {
 
     /// [`clear_race_with`]'s folders, with `late` (given the fixture's folder) run once the run
     /// has picked by the cut.
-    fn race(name: &str, action: &Action, with_bin: bool, late: impl FnOnce(&Path) + 'static) -> (PathBuf, Outcome) {
-        let base = race_fixture(name);
+    fn race(name: &str, action: &Action, with_bin: bool, late: impl FnOnce(&Path) + 'static) -> (PathBuf, Outcome, crate::fixtures::Cleanup) {
+        let (base, cleanup) = race_fixture(name);
         let cache = base.join("cache");
         let at = base.clone();
         AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || late(&at))));
         let mut bin = with_bin.then(|| test_bin(&base, 1 << 30));
         let o = run_with(&cache, action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
         assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
-        (base, o)
+        (base, o, cleanup)
     }
 
     /// [`race`]'s folders, all 40 days old by every time, and nothing run.
-    fn race_fixture(name: &str) -> PathBuf {
-        let base = crate::fixtures::dir(name);
+    fn race_fixture(name: &str) -> (PathBuf, crate::fixtures::Cleanup) {
+        let (base, cleanup) = crate::fixtures::dir(name);
         let cache = base.join("cache");
         let old = cache.join("old");
         let deep = old.join("deep");
@@ -5226,7 +5227,7 @@ pub(crate) mod tests {
         for p in [cache.join("top.bin"), old.join("a.bin"), old.join("b.bin"), deep.join("c.bin"), deep.clone(), old.clone(), base.join("outside.bin")] {
             aged(&p, 40);
         }
-        base
+        (base, cleanup)
     }
 
     /// One byte added to the end of `p`.
@@ -5237,7 +5238,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_an_old_file_written_after_the_cut() {
-        let (base, o) = race("sprawl-clear-append", &Action::Clear { days: 7 }, false, |base| appended(&base.join(r"cache\old\a.bin")));
+        let (base, o, _cleanup) = race("sprawl-clear-append", &Action::Clear { days: 7 }, false, |base| appended(&base.join(r"cache\old\a.bin")));
         let old = base.join("cache").join("old");
         assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "written after the cut, it stays: {:?}", o.problems);
         assert!(!old.join("b.bin").exists() && !old.join("deep").exists(), "what is old beside it goes");
@@ -5247,7 +5248,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_to_the_bin_doesnt_move_whole_a_folder_holding_an_old_file_written_after_the_cut() {
-        let (base, o) = race("sprawl-clear-bin-append", &Action::Clear { days: 7 }, true, |base| appended(&base.join(r"cache\old\a.bin")));
+        let (base, o, _cleanup) = race("sprawl-clear-bin-append", &Action::Clear { days: 7 }, true, |base| appended(&base.join(r"cache\old\a.bin")));
         let old = base.join("cache").join("old");
         assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "it stays in place: {:?}", o.problems);
         let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
@@ -5258,7 +5259,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_a_file_made_two_levels_down_after_the_cut() {
-        let (base, o) = race("sprawl-clear-deep", &Action::Clear { days: 7 }, false, |base| std::fs::write(base.join(r"cache\old\deep\new.bin"), b"new").unwrap());
+        let (base, o, _cleanup) = race("sprawl-clear-deep", &Action::Clear { days: 7 }, false, |base| std::fs::write(base.join(r"cache\old\deep\new.bin"), b"new").unwrap());
         let deep = base.join("cache").join("old").join("deep");
         assert!(deep.join("new.bin").exists(), "it stays: {:?}", o.problems);
         assert!(!deep.join("c.bin").exists() && !deep.parent().unwrap().join("a.bin").exists(), "the old files around it go");
@@ -5270,7 +5271,7 @@ pub(crate) mod tests {
     fn clear_leaves_a_junction_made_after_the_cut() {
         let made = std::rc::Rc::new(std::cell::RefCell::new(None));
         let m = made.clone();
-        let (base, o) = race("sprawl-clear-junction", &Action::Clear { days: 7 }, false, move |base| {
+        let (base, o, _cleanup) = race("sprawl-clear-junction", &Action::Clear { days: 7 }, false, move |base| {
             std::fs::create_dir_all(base.join("target")).unwrap();
             std::fs::write(base.join("target").join("precious.txt"), b"keep").unwrap();
             *m.borrow_mut() = Some(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join(r"cache\old\j")).arg(base.join("target")).output());
@@ -5297,7 +5298,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_an_old_file_moved_in_after_the_cut() {
-        let (base, o) = race("sprawl-clear-moved", &Action::Clear { days: 7 }, false, |base| std::fs::rename(base.join("outside.bin"), base.join(r"cache\old\moved.bin")).unwrap());
+        let (base, o, _cleanup) = race("sprawl-clear-moved", &Action::Clear { days: 7 }, false, |base| std::fs::rename(base.join("outside.bin"), base.join(r"cache\old\moved.bin")).unwrap());
         let old = base.join("cache").join("old");
         assert!(old.join("moved.bin").exists(), "moved in after the cut, with its old dates, it stays: {:?}", o.problems);
         assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 1, 0), "{:?}", o.problems);
@@ -5306,7 +5307,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_to_the_bin_doesnt_move_whole_a_folder_holding_what_is_new() {
-        let (base, o) = clear_race_with("sprawl-clear-bin-late", &Action::Clear { days: 7 }, true);
+        let (base, o, _cleanup) = clear_race_with("sprawl-clear-bin-late", &Action::Clear { days: 7 }, true);
         let cache = base.join("cache");
         let old = cache.join("old");
         assert!(old.join("late.bin").exists() && old.join("later").is_dir(), "what is new stays in place: {:?}", o.problems);
@@ -5319,7 +5320,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_what_is_made_in_an_old_folder_after_the_cut() {
-        let (base, o) = clear_race("sprawl-clear-late", &Action::Clear { days: 7 });
+        let (base, o, _cleanup) = clear_race("sprawl-clear-late", &Action::Clear { days: 7 });
         let old = base.join("cache").join("old");
         assert!(old.join("late.bin").exists(), "a file made after the cut stays: {:?}", o.problems);
         assert!(old.join("later").is_dir(), "so does a folder made after it");
@@ -5329,7 +5330,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_keeps_the_folder_holding_it_and_takes_the_old_files_beside_it() {
-        let (base, o) = clear_race("sprawl-clear-beside", &Action::Clear { days: 7 });
+        let (base, o, _cleanup) = clear_race("sprawl-clear-beside", &Action::Clear { days: 7 });
         let cache = base.join("cache");
         let old = cache.join("old");
         assert!(old.is_dir(), "the folder holding what stays stays: {:?}", o.problems);
@@ -5341,7 +5342,7 @@ pub(crate) mod tests {
 
     #[test]
     fn remove_still_takes_what_is_made_after_the_point_of_clear_s_cut() {
-        let (base, o) = clear_race("sprawl-remove-late", &Action::Remove);
+        let (base, o, _cleanup) = clear_race("sprawl-remove-late", &Action::Remove);
         assert!(!base.join("cache").exists(), "Remove takes it all: {:?}", o.problems);
         assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (135, 5, 0, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
@@ -5373,7 +5374,7 @@ pub(crate) mod tests {
     #[test]
     fn exported_delete_with_the_cut_leaves_what_became_new() {
         // a name outside ANSI: the script must be read as the UTF-8 Sprawl writes
-        let base = race_fixture("sprawl-ps-clear-cut-\u{fc}\u{11f}");
+        let (base, _cleanup) = race_fixture("sprawl-ps-clear-cut-\u{fc}\u{11f}");
         let old = base.join("cache").join("old");
         made_late(&base);
         appended(&old.join("a.bin"));
@@ -5406,7 +5407,7 @@ pub(crate) mod tests {
         let cut = filetime(SystemTime::now() - Duration::from_secs(7 * 86_400));
         let stop = AtomicBool::new(false);
         for (name, append) in [("sprawl-whole-late", false), ("sprawl-whole-append", true)] {
-            let base = race_fixture(name);
+            let (base, _cleanup) = race_fixture(name);
             let old = base.join("cache").join("old");
             let whole_by = |cut| whole(&old, &Spare::default(), &stop, &RunCtx::default(), false, cut).map(|w| (w.bytes, w.files));
             assert_eq!(whole_by(Some(cut)), Some((123, 3)), "{name}: old by every time, it can go whole");
@@ -5448,7 +5449,7 @@ pub(crate) mod tests {
     /// on the files and bytes.
     #[test]
     fn preview_and_clear_agree_on_a_file_moved_in_before_the_scan() {
-        let base = race_fixture("sprawl-clear-preview-moved");
+        let (base, _cleanup) = race_fixture("sprawl-clear-preview-moved");
         let cache = base.join("cache");
         let old = cache.join("old");
         std::fs::rename(base.join("outside.bin"), old.join("moved.bin")).unwrap();
@@ -5471,7 +5472,7 @@ pub(crate) mod tests {
     #[test]
     fn preview_and_clear_agree_on_links_and_files_with_other_names() {
         for to_bin in [false, true] {
-            let base = race_fixture(if to_bin { "sprawl-preview-links-bin" } else { "sprawl-preview-links" });
+            let (base, _cleanup) = race_fixture(if to_bin { "sprawl-preview-links-bin" } else { "sprawl-preview-links" });
             let cache = base.join("cache");
             let old = cache.join("old");
             std::fs::hard_link(old.join("a.bin"), base.join("elsewhere.bin")).unwrap();
@@ -5521,7 +5522,7 @@ pub(crate) mod tests {
     /// one), or a problem for what can't be told old (a folder that can't be read, an odd name).
     #[test]
     fn clear_counts_what_its_first_pick_leaves_by_why() {
-        let base = race_fixture("sprawl-clear-first-pick");
+        let (base, _cleanup) = race_fixture("sprawl-clear-first-pick");
         let cache = base.join("cache");
         std::fs::write(cache.join("fresh.bin"), b"new").unwrap();
         std::fs::create_dir(cache.join("young")).unwrap();
@@ -5555,7 +5556,7 @@ pub(crate) mod tests {
     /// after the cut) is counted where it was left, and not again.
     #[test]
     fn clear_counts_what_arrives_in_a_folder_after_it_was_listed() {
-        let base = race_fixture("sprawl-clear-arrived");
+        let (base, _cleanup) = race_fixture("sprawl-clear-arrived");
         let old = base.join("cache").join("old");
         let at = old.clone();
         AFTER_LIST.with(|h| {
@@ -5579,7 +5580,7 @@ pub(crate) mod tests {
     /// The same for Remove's own folder: what arrives after it was listed stays and is counted.
     #[test]
     fn remove_counts_what_arrives_in_its_folder_after_it_was_listed() {
-        let (base, o) = race("sprawl-remove-arrived", &Action::Remove, false, |base| std::fs::write(base.join(r"cache\arrived.bin"), b"late").unwrap());
+        let (base, o, _cleanup) = race("sprawl-remove-arrived", &Action::Remove, false, |base| std::fs::write(base.join(r"cache\arrived.bin"), b"late").unwrap());
         let cache = base.join("cache");
         assert!(cache.join("arrived.bin").exists(), "{:?}", o.problems);
         assert!(!cache.join("old").exists() && !cache.join("top.bin").exists(), "the rest goes");
@@ -5593,7 +5594,7 @@ pub(crate) mod tests {
     /// whole, said as a problem and not as kept by age, and Preview leaves it too.
     #[test]
     fn clear_keeps_a_folder_its_first_pick_could_read_only_in_part() {
-        let base = race_fixture("sprawl-clear-age-part");
+        let (base, _cleanup) = race_fixture("sprawl-clear-age-part");
         let cache = base.join("cache");
         let old = cache.join("old");
         let at = old.clone();
@@ -5617,7 +5618,7 @@ pub(crate) mod tests {
     #[test]
     fn clear_keeps_whole_what_holds_a_cloud_folder_it_doesnt_list() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = race_fixture("sprawl-clear-age-cloud");
+        let (base, _cleanup) = race_fixture("sprawl-clear-age-cloud");
         let cache = base.join("cache");
         let old = cache.join("old");
         let (inner, top) = (old.join("cloud"), cache.join("cloud2"));
@@ -5661,7 +5662,7 @@ pub(crate) mod tests {
     /// link removed as itself. Preview agrees. All of it is old by every time.
     #[test]
     fn clear_keeps_whole_what_holds_a_special_folder_it_doesnt_list() {
-        let base = race_fixture("sprawl-clear-age-special");
+        let (base, _cleanup) = race_fixture("sprawl-clear-age-special");
         let cache = base.join("cache");
         let old = cache.join("old");
         let (inner, top) = (old.join("special"), cache.join("special2"));
@@ -5708,7 +5709,7 @@ pub(crate) mod tests {
     #[test]
     fn preview_of_an_item_below_a_guarded_folder_counts_what_the_run_frees() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-preview-guarded");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-guarded");
         let (offline, target, plain) = (base.join("offline"), base.join("target"), base.join("plain"));
         for d in [&offline, &target, &plain] {
             std::fs::create_dir_all(d.join("sub")).unwrap();
@@ -5744,7 +5745,7 @@ pub(crate) mod tests {
     /// pressed.
     #[test]
     fn arrived_reads_nothing_once_stop_is_pressed() {
-        let base = crate::fixtures::dir("sprawl-arrived-stop");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-arrived-stop");
         std::fs::write(base.join("a.bin"), b"a").unwrap();
         let was = listed(&[base.join("a.bin")], true, true);
         std::fs::write(base.join("late.bin"), b"late").unwrap();
@@ -5761,7 +5762,7 @@ pub(crate) mod tests {
     #[test]
     fn clear_counts_a_kept_file_renamed_in_its_folder_once() {
         for to in ["renamed.bin", "b.bin"] {
-            let base = race_fixture(&format!("sprawl-clear-kept-renamed-{}", &to[..1]));
+            let (base, _cleanup) = race_fixture(&format!("sprawl-clear-kept-renamed-{}", &to[..1]));
             let old = base.join("cache").join("old");
             let (deep, from, onto) = (old.join("deep"), old.join("a.bin"), old.join(to));
             AFTER_LIST.with(|h| {
@@ -5790,7 +5791,7 @@ pub(crate) mod tests {
     /// that one, arrived, and is counted.
     #[test]
     fn clear_counts_another_name_of_a_file_it_took_that_arrives() {
-        let base = race_fixture("sprawl-clear-took-name-arrives");
+        let (base, _cleanup) = race_fixture("sprawl-clear-took-name-arrives");
         let old = base.join("cache").join("old");
         let elsewhere = base.join("elsewhere.bin");
         std::fs::hard_link(old.join("b.bin"), &elsewhere).unwrap();
@@ -5819,7 +5820,7 @@ pub(crate) mod tests {
     /// then can't be listed again to count that, says so.
     #[test]
     fn clear_says_when_a_folder_it_left_cant_be_listed_again() {
-        let base = race_fixture("sprawl-clear-arrived-unlisted");
+        let (base, _cleanup) = race_fixture("sprawl-clear-arrived-unlisted");
         let old = base.join("cache").join("old");
         let at = old.clone();
         AFTER_LIST.with(|h| {
@@ -5845,7 +5846,7 @@ pub(crate) mod tests {
     /// that is said, and what was read is counted.
     #[test]
     fn clear_says_when_a_folder_it_left_is_listed_again_only_in_part() {
-        let base = race_fixture("sprawl-clear-arrived-part");
+        let (base, _cleanup) = race_fixture("sprawl-clear-arrived-part");
         let old = base.join("cache").join("old");
         let at = old.clone();
         AFTER_LIST.with(|h| {
@@ -5876,7 +5877,7 @@ pub(crate) mod tests {
     /// it counts nothing for one, and the run frees nothing by it.
     #[test]
     fn deleting_for_good_leaves_a_special_folder_that_isnt_a_link() {
-        let base = crate::fixtures::dir("sprawl-remove-special");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-special");
         let special = |p: &Path, full: bool| {
             std::fs::create_dir_all(p).unwrap();
             if full {
@@ -5930,7 +5931,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_for_good_leaves_an_offline_link() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-remove-offline-link");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-offline-link");
         let target = base.join("target");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("precious.txt"), b"keep me").unwrap();
@@ -5988,7 +5989,7 @@ pub(crate) mod tests {
     /// is put on and seen on before the test that panics, so a failure to set it up can't pass.
     #[test]
     fn a_test_reparse_tag_comes_off_when_the_test_panics() {
-        let base = crate::fixtures::dir("sprawl-reparse-guard");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-reparse-guard");
         let special = base.join("special");
         std::fs::create_dir(&special).unwrap();
         let tag = win::set_test_reparse(&special).unwrap();
@@ -6010,7 +6011,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_for_good_leaves_a_cloud_folder_that_is_a_reparse_point() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-remove-cloud-reparse");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-cloud-reparse");
         // an empty folder with a tag that isn't a link, and marked offline
         let cloud = |p: &Path| {
             std::fs::create_dir_all(p).unwrap();
@@ -6065,7 +6066,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_for_good_leaves_a_cloud_or_offline_file() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-remove-cloud-file");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-cloud-file");
         let placeholder = |p: &Path| {
             std::fs::write(p, vec![0u8; 13]).unwrap();
             // FILE_WRITE_ATTRIBUTES; FILE_FLAG_OPEN_REPARSE_POINT; FILE_ATTRIBUTE_OFFLINE
@@ -6106,7 +6107,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deep_folders_dont_overflow() {
-        let base = crate::fixtures::dir("sprawl-deep");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-deep");
         let mut p = base.clone();
         for _ in 0..1200 {
             p.push("d");
@@ -6181,7 +6182,7 @@ pub(crate) mod tests {
     /// protected by name: kept even when the warned set names it.
     #[test]
     fn named_items_in_app_data_stay_even_when_warned() {
-        let base = crate::fixtures::dir("sprawl-named-appdata");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-named-appdata");
         if !never().in_app_data(&base.to_string_lossy()) {
             eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
             return;
@@ -6201,7 +6202,7 @@ pub(crate) mod tests {
     /// kept, the mail store carved out of it; the run leaves it and removes the link as a link.
     #[test]
     fn what_is_protected_inside_is_carved_out_and_left() {
-        let base = crate::fixtures::dir("sprawl-carve");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-carve");
         let (temp, outside) = (base.join("Temp"), base.join("outside"));
         std::fs::create_dir_all(temp.join("old")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -6252,7 +6253,7 @@ pub(crate) mod tests {
     /// Preview counts what the run would take, by the run's tests, and deletes nothing.
     #[test]
     fn preview_lists_what_would_go_and_removes_nothing() {
-        let base = crate::fixtures::dir("sprawl-preview");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview");
         std::fs::create_dir_all(base.join("sub")).unwrap();
         let old = |p: &std::path::Path, n: usize| {
             std::fs::write(p, vec![0u8; n]).unwrap();
@@ -6341,7 +6342,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mail_profile_inside_is_found_and_left() {
-        let base = crate::fixtures::dir("sprawl-tbird");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-tbird");
         let prof = base.join("old").join("Thunderbird").join("Profiles").join("x.default");
         std::fs::create_dir_all(&prof).unwrap();
         std::fs::write(prof.join("Inbox"), b"mail").unwrap();
@@ -6386,7 +6387,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_whole_folder_move_spares_what_the_item_check_spares_and_obeys_stop() {
-        let base = crate::fixtures::dir("sprawl-bin-moved");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-bin-moved");
         let cache = base.join("Cache");
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("old.bin"), vec![0u8; 40]).unwrap();
@@ -6728,7 +6729,8 @@ pub(crate) mod tests {
 
     #[test]
     fn own_files_go_to_the_bin_whole_or_one_by_one() {
-        let base = crate::fixtures::dir("sprawl-bin");
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-bin").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let proj = base.join("Old project");
         std::fs::create_dir_all(proj.join("src")).unwrap();
         std::fs::write(proj.join("src").join("main.rs"), vec![1u8; 300]).unwrap();
@@ -6835,7 +6837,8 @@ pub(crate) mod tests {
     #[test]
     fn an_unreadable_entry_is_said_on_its_folder() {
         // read_dir can't be made to fail on one entry in a test; the count and the words can
-        let dir = std::env::temp_dir().join(format!("sprawl-list-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-list-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), b"x").unwrap();
@@ -6851,7 +6854,8 @@ pub(crate) mod tests {
         // fixed time: a slow start on a busy machine can't make this pass or fail by chance.
         // Elevated, the compound command below is refused by design (elevated_tool_ok).
         if !matches!(sprawl_core::elevation(), Ok(false)) { return eprintln!("elevated: the unelevated tool run is not tested here"); }
-        let marker = std::env::temp_dir().join(format!("sprawl-stop-{}", std::process::id()));
+        let mut marker = std::env::temp_dir().join(format!("sprawl-stop-{}", std::process::id()));
+        let _cleanup_marker = crate::fixtures::Cleanup::isolate(&mut marker);
         let _ = std::fs::remove_file(&marker);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (s, m) = (stop.clone(), marker.clone());
@@ -7284,7 +7288,7 @@ pub(crate) mod tests {
     /// it (then it is warned about by name, and goes).
     #[test]
     fn new_protected_names_stay_unless_listed() {
-        let temp = crate::fixtures::dir("sprawl-newnamed");
+        let (temp, _cleanup) = crate::fixtures::dir("sprawl-newnamed");
         assert!(never().in_app_data(&temp.to_string_lossy()), "this test needs %TEMP% inside AppData: {}", temp.display());
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).unwrap();
@@ -7458,7 +7462,7 @@ pub(crate) mod tests {
     fn the_clean_up_sees_cloud_placeholders_as_they_are() {
         // a Windows without the call (before 10 1709) has no cloud files filter
         let Some(before) = win::placeholder_mode() else { return };
-        let base = crate::fixtures::dir("sprawl-placeholders");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-placeholders");
         let fill = |d: &Path| {
             std::fs::create_dir_all(d.join("sub")).unwrap();
             std::fs::write(d.join("sub").join("a.bin"), vec![0u8; 7]).unwrap();
@@ -7507,7 +7511,7 @@ pub(crate) mod tests {
     /// counts it.
     #[test]
     fn an_unidentified_item_stays_in_a_crowded_folder_in_every_order() {
-        let base = crate::fixtures::dir("sprawl-crowd");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-crowd");
         let roles = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
         let actions = [("remove", Action::Remove), ("clear", Action::Clear { days: 0 }), ("match", Action::Match { pattern: "*.bin".into() }), ("bin", Action::Remove)];
         let names = ["a.bin", "b.bin", "c.bin"];
@@ -7585,7 +7589,7 @@ pub(crate) mod tests {
     /// offline file or folder that stays, and a new folder from which nothing went, are not.
     #[test]
     fn a_new_item_is_counted_as_taken_only_once_it_is_gone() {
-        let base = crate::fixtures::dir("sprawl-took-gone");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-took-gone");
         std::fs::write(base.join("old.txt"), b"x").unwrap();
         let mut spare = scanned_now(&base);
         spare.take_new = true;
@@ -7613,7 +7617,7 @@ pub(crate) mod tests {
     /// (here, one marked offline) counts nothing, rather than being unknown.
     #[test]
     fn preview_checks_the_folders_above_before_the_item() {
-        let base = crate::fixtures::dir("sprawl-preview-parent");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-parent");
         let cloud = base.join("cloud");
         std::fs::create_dir(&cloud).unwrap();
         mark_offline(&cloud);
@@ -7634,7 +7638,7 @@ pub(crate) mod tests {
     /// and Preview counts nothing for it.
     #[test]
     fn a_privacy_set_with_a_cloud_or_offline_file_holds_whole() {
-        let (base, places) = crate::privacy::tests::fixture("offline-set");
+        let (base, places, _cleanup) = crate::privacy::tests::fixture("offline-set");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         mark_offline(&prof.join(r"Network\Cookies-journal"));
@@ -7653,7 +7657,7 @@ pub(crate) mod tests {
     /// isn't a link, as the item itself, is said to be a folder, and a file marked offline a file.
     #[test]
     fn to_the_bin_a_special_folder_itself_is_called_a_folder() {
-        let base = crate::fixtures::dir("sprawl-bin-special-word");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-bin-special-word");
         let special = base.join("special");
         std::fs::create_dir(&special).unwrap();
         let tag = win::set_test_reparse(&special).unwrap();
@@ -7678,7 +7682,7 @@ pub(crate) mod tests {
     /// plan's other item in another folder), such an item goes, and Preview counts it.
     #[test]
     fn items_of_one_plan_side_by_side_stay_in_either_order() {
-        let base = crate::fixtures::dir("sprawl-plan-crowd");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-plan-crowd");
         let make = |case: &str| {
             let dir = base.join(case).join("folder");
             std::fs::create_dir_all(dir.join("a")).unwrap();
@@ -7733,7 +7737,7 @@ pub(crate) mod tests {
     /// bin agrees.
     #[test]
     fn to_the_bin_a_crowded_unidentified_item_keeps_its_folder_from_going_whole() {
-        let base = crate::fixtures::dir("sprawl-crowd-whole");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-crowd-whole");
         let case = base.join("parent").join("case");
         std::fs::create_dir_all(&case).unwrap();
         std::fs::write(case.join("known.bin"), vec![0u8; 5]).unwrap();
@@ -7761,7 +7765,7 @@ pub(crate) mod tests {
     #[test]
     fn the_delete_check_sees_cloud_placeholders_as_they_are() {
         let Some(before) = win::placeholder_mode() else { return };
-        let base = crate::fixtures::dir("sprawl-surprises-placeholders");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-surprises-placeholders");
         std::fs::create_dir_all(base.join("item").join("sub")).unwrap();
         std::fs::write(base.join("item").join("sub").join("a.bin"), vec![0u8; 3]).unwrap();
         let paths = [base.join("item")];
@@ -7840,7 +7844,7 @@ pub(crate) mod tests {
     /// a different item at the same name in between.
     #[test]
     fn preview_holds_the_folders_above_while_it_opens_the_item() {
-        let base = crate::fixtures::dir("sprawl-preview-pin");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-pin");
         let held = base.join("held");
         std::fs::create_dir(&held).unwrap();
         std::fs::write(held.join("item.bin"), vec![0u8; 5]).unwrap();
@@ -7869,7 +7873,7 @@ pub(crate) mod tests {
     #[test]
     fn the_clean_up_puts_back_a_thread_mode_of_0() {
         let Some(before) = win::placeholder_mode() else { return };
-        let base = crate::fixtures::dir("sprawl-placeholders-0");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-placeholders-0");
         std::fs::create_dir_all(base.join("item").join("sub")).unwrap();
         std::fs::write(base.join("item").join("sub").join("a.bin"), vec![0u8; 7]).unwrap();
         assert!(win::set_placeholder_mode(0).is_some_and(|m| m >= 0));
@@ -7894,7 +7898,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preview_told_to_stop_ends_between_folders() {
         // by its long path (a runner's TEMP can be a short 8.3 form, which the walk refuses)
-        let base = crate::fixtures::dir("sprawl-preview-stop");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-stop");
         for d in ["a", "b", "c", "a\\x", "b\\y"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
             std::fs::write(base.join(d).join("f.bin"), b"12345").unwrap();

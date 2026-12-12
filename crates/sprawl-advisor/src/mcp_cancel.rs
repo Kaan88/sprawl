@@ -1,7 +1,7 @@
 //! A request's stop flag, optionally shared with the authenticated GUI over the local pipe.
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -14,6 +14,7 @@ pub struct Cancel {
     // The requester alone has a writable handle. The GUI can only observe the event.
     event: Mutex<Option<(String, OwnedHandle)>>,
     remote: Option<OwnedHandle>,
+    server_stop: OnceLock<Arc<AtomicBool>>,
 }
 
 const CANCELLED: &str = "Sprawl cancelled the request.";
@@ -90,12 +91,18 @@ impl Cancel {
     }
 
     pub fn stopped(&self) -> bool {
-        if !self.flag.load(Ordering::Relaxed) && self.remote.as_ref().is_some_and(|h| unsafe {
-            WaitForSingleObject(h.as_raw_handle(), 0) == WAIT_OBJECT_0
-        }) {
+        if self.server_stop.get().is_some_and(|stop| stop.load(Ordering::Acquire)) ||
+            (!self.flag.load(Ordering::Relaxed) && self.remote.as_ref().is_some_and(|h| unsafe {
+                WaitForSingleObject(h.as_raw_handle(), 0) == WAIT_OBJECT_0
+            })) {
             self.flag.store(true, Ordering::Relaxed);
         }
         self.flag.load(Ordering::Relaxed)
+    }
+
+    /// A window giving up its listener also cancels the request it is answering.
+    pub fn stop_with(&self, stop: Arc<AtomicBool>) {
+        let _ = self.server_stop.set(stop);
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {

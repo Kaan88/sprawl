@@ -1273,7 +1273,7 @@ mod tests {
     use super::*;
 
     /// A temporary folder for one test, removed when the test ends, even when it fails.
-    pub(super) struct Temp(PathBuf);
+    pub(super) struct Temp(PathBuf, crate::fixtures::Cleanup);
 
     impl Temp {
         pub(super) fn join(&self, p: impl AsRef<Path>) -> PathBuf {
@@ -1284,18 +1284,14 @@ mod tests {
     impl std::ops::Deref for Temp {
         type Target = Path;
         fn deref(&self) -> &Path {
+            let _ = &self.1;
             &self.0
         }
     }
 
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     pub(super) fn temp(name: &str) -> Temp {
-        Temp(crate::fixtures::dir(&format!("sprawl-overwrite-{name}")))
+        { let (path, cleanup) = crate::fixtures::dir(&format!("sprawl-overwrite-{name}")); Temp(path, cleanup) }
     }
 
     fn zeros(dir: &Path) -> usize {
@@ -1500,8 +1496,8 @@ mod tests {
 
     #[test]
     fn a_read_only_file_goes_too() {
-        let base = temp("readonly");
-        let f = base.join("read-only.bin");
+        let base = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-overwrite-readonly").unwrap();
+        let f = base.path().join("read-only.bin");
         std::fs::write(&f, b"not for changing").unwrap();
         let mut perm = std::fs::metadata(&f).unwrap().permissions();
         perm.set_readonly(true);
@@ -1514,8 +1510,8 @@ mod tests {
 
     #[test]
     fn a_read_only_file_that_cannot_be_written_gets_its_mark_back() {
-        let base = temp("readonly-busy");
-        let f = base.join("busy.bin");
+        let base = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-overwrite-readonly-busy").unwrap();
+        let f = base.path().join("busy.bin");
         std::fs::write(&f, b"held open").unwrap();
         // a program holding it for writing: untouched, and its read-only mark is put back
         let held = win::hold_for_writing(&f).unwrap();

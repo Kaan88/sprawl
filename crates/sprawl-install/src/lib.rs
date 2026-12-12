@@ -47,3 +47,22 @@ pub const BACKUP_KEY: [u8; 32] = [
     0x8e, 0x92, 0xe2, 0x6d, 0xaf, 0x60, 0x3e, 0xae, 0xa5, 0x61, 0x22, 0x01, 0xd6, 0xe4, 0x70, 0x28, 0xaf, 0xd3, 0x2f, 0x11, 0x13, 0xc7, 0xd7, 0xa6, 0xbd, 0x88, 0x2d,
     0x88, 0x9e, 0xcb, 0x05, 0xa7,
 ];
+#[cfg(test)]
+mod tests {
+    pub(crate) struct TestCleanup(sprawl_core::local::OwnedDir);
+
+    impl TestCleanup {
+        pub(crate) fn isolate(path: &mut std::path::PathBuf) -> Self {
+            let name = path.file_name().expect("fixture name").to_os_string();
+            let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-test").unwrap();
+            *path = owned.path().join(name);
+            Self(owned)
+        }
+    }
+
+    impl Drop for TestCleanup {
+        fn drop(&mut self) {
+            let _ = self.0.path();
+        }
+    }
+}

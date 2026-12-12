@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn guesses_use_existing_review_and_never_enter_scripts_or_goals() {
-        let dir = crate::fixtures::dir("sprawl-exe-installer");
+        let (dir, _cleanup) = crate::fixtures::dir("sprawl-exe-installer");
         let path = dir.join("renamed.exe");
         std::fs::write(&path, b"not executed").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();

@@ -128,6 +128,7 @@ pub struct SearchRows {
     pub primary_on_scan: bool,
     pub gen: u64,
     pub place_gen: u64,
+    pub scan_id: u64,
 }
 
 /// The open row menu and what it acts on.
@@ -281,7 +282,7 @@ mod tests {
                 }
             }
             // a Search menu whose row is from another drive or a saved scan: no Delete here
-            let other = Target { on_scan: false, search: Some(SearchRows { rows: vec![(1, 1)], primary: Some((1, 1)), primary_on_scan: false, gen: 0, place_gen: 0 }), ..target(surface, 1) };
+            let other = Target { on_scan: false, search: Some(SearchRows { rows: vec![(1, 1)], primary: Some((1, 1)), primary_on_scan: false, gen: 0, place_gen: 0, scan_id: 0 }), ..target(surface, 1) };
             assert!(rows(&other, true).iter().filter(|r| matches!(r.cmd, RowCmd::Delete(_))).all(|r| !r.enabled));
             let windows = |n: usize, allowed: bool| rows(&target(surface, n), allowed).last().map(|r| r.enabled).unwrap();
             assert!(windows(1, true));

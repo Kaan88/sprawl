@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn only_what_gone_applications_left_is_offered() {
-        let base = crate::fixtures::dir("sprawl-leftovers");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-leftovers");
         let roaming = base.join("Roaming");
         let big = |p: &std::path::Path, old: bool| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
