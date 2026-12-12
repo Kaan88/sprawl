@@ -55,6 +55,7 @@ pub enum Cmd {
     Exit,
     /// Options, Settings... (Ctrl+Shift+S): the Settings page over the window.
     Settings,
+    SetupWizard,
     Tweaks,
     About,
     Shortcuts,
@@ -241,8 +242,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
         Node::new(on(Cmd::RestartAdmin, "Restart as Administrator", "").checked(false).sep()),
         Node::new(on(Cmd::AlwaysAdmin, "Always Run as Administrator", "").checked(s.bool("oAlwaysAdmin").unwrap_or(false))),
         Node::new(on(Cmd::ExplorerMenu, "Add \"Scan with Sprawl\" to Explorer", "").checked(t.explorer)),
-        // the setup wizard: Part 4, with Settings
-        Node::new(off("Setup Wizard...", "").checked(false).sep()),
+        Node::new(on(Cmd::SetupWizard, "Setup Wizard...", "").checked(false).sep()),
     ]
 }
 
