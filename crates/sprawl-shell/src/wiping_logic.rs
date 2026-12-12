@@ -174,20 +174,32 @@ static WIPE_LEFT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new
 /// The disk files a shrink in an earlier Sprawl never finished with, still held at this start.
 static SHRINK_LEFT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// Both startup checks, ready to be handed to the window together.
+pub struct WipeLeftovers {
+    pub scratch: Vec<PathBuf>,
+    pub shrink: Vec<PathBuf>,
+}
+
+/// Inspect fixed-drive scratch names and the earlier shrink record. Cipher's scratch is
+/// reported for manual inspection because its name alone does not establish ownership.
+pub fn inspect_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf>) -> WipeLeftovers {
+    let scratch = overwrite::leftover_scratch(&fixed_drives());
+    let shrink = sprawl_advisor::remedies::shrink_left_attached();
+    WipeLeftovers { scratch, shrink }
+}
+
 /// At start, off the window's thread: is cipher's `EFSTMPWP` at the top of a fixed drive? A
 /// wipe whose Sprawl was closed, ended or crashed leaves it there with the drive's free space
 /// in it, and nothing said so (the wipe's marker goes when its process does). Only the folder's
 /// name is asked for, on drives Windows calls fixed (`fixed_drives`, asked on that thread).
 pub fn look_for_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
     std::thread::spawn(|| {
-        let roots: Vec<PathBuf> = fixed_drives();
-        let found = overwrite::leftover_scratch(&roots);
-        let disk = sprawl_advisor::remedies::shrink_left_attached();
+        let found = inspect_wipe_leftovers(fixed_drives);
         if let Ok(mut slot) = SHRINK_LEFT.lock() {
-            *slot = disk;
+            *slot = found.shrink;
         }
         if let Ok(mut slot) = WIPE_LEFT.lock() {
-            *slot = Some(found);
+            *slot = Some(found.scratch);
         }
     });
 }

@@ -205,3 +205,30 @@ fn clean_completion_and_uncertain_worker_outcomes_are_reported() {
         }
     }
 }
+
+#[test]
+fn startup_sweeps_before_inspection_and_sealed_runs_touch_nothing() {
+    assert!(start_recovery(false, || panic!("mount sweep in a sealed run"),
+        || panic!("disk inspection in a sealed run"), |_| panic!("notice in a sealed run")).is_none());
+
+    let temp = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-next-wipe-startup").unwrap();
+    let root = temp.path().to_path_buf();
+    let owned_mount = root.join("owned-mount");
+    let scratch = root.join("EFSTMPWP");
+    std::fs::create_dir(&owned_mount).unwrap();
+    std::fs::create_dir(&scratch).unwrap();
+    let (send, recv) = mpsc::channel();
+    start_recovery(true,
+        || std::fs::remove_dir(&owned_mount).unwrap(),
+        move || {
+            assert!(!root.join("owned-mount").exists());
+            let shrink = vec![root.join("fixture.vhdx")];
+            WipeLeftovers { scratch: overwrite::leftover_scratch(&[root]), shrink }
+        },
+        move |found| send.send(found).unwrap(),
+    ).unwrap().join().unwrap();
+    let found = recv.recv_timeout(WAIT).unwrap();
+    assert_eq!(found.scratch.as_slice(), std::slice::from_ref(&scratch));
+    assert_eq!(found.shrink, [temp.path().join("fixture.vhdx")]);
+    assert!(scratch.is_dir());
+}

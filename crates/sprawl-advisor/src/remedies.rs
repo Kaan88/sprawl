@@ -534,17 +534,20 @@ pub(crate) fn shrink_ended(path: &Path, detached: bool) {
 /// (so probably still attached). The record is removed either way, so it is said once; a record
 /// another running Sprawl holds is that Sprawl's, and is left as it is.
 pub fn shrink_left_attached() -> Vec<PathBuf> {
+    shrink_record().map_or_else(Vec::new, |record| shrink_left_attached_at(&record))
+}
+
+fn shrink_left_attached_at(record: &Path) -> Vec<PathBuf> {
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
-    let Some(record) = shrink_record() else { return Vec::new() };
     // alone, and as itself (never through a link)
-    let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(0x0020_0000).open(&record) else { return Vec::new() };
+    let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(0x0020_0000).open(record) else { return Vec::new() };
     let mut text = String::new();
     if f.metadata().is_ok_and(|m| m.is_file()) {
         let _ = (&f).take(64 * 1024).read_to_string(&mut text);
     }
     drop(f);
-    let _ = crate::remove_local(&record);
+    let _ = crate::remove_local(record);
     shrink_lines(&text)
         .into_iter()
         .map(PathBuf::from)
@@ -1974,6 +1977,29 @@ mod shrink_tests {
         let text = "C:\\Users\\a\\ext4.vhdx\r\n\\\\server\\share\\x.vhdx\r\n\\\\.\\pipe\\x\r\n\\\\?\\C:\\x.vhdx\r\nrelative.vhdx\r\nC:\\a\\\\b.vhdx\r\nC:\\a:stream\r\n  D:\\G\u{f6}khan\\data.vhdx  \r\n\r\n";
         assert_eq!(shrink_lines(text), ["C:\\Users\\a\\ext4.vhdx", "D:\\G\u{f6}khan\\data.vhdx"]);
         assert!(shrink_lines("").is_empty());
+    }
+
+    #[test]
+    fn startup_leaves_a_live_shrink_record_and_reports_only_held_disks_afterward() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-recovery").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let attached = temp.path().join("attached.vhdx");
+        let detached = temp.path().join("detached.vhdx");
+        let missing = temp.path().join("missing.vhdx");
+        std::fs::write(&record, format!("{}\r\n{}\r\n{}", attached.display(), detached.display(), missing.display())).unwrap();
+        std::fs::write(&attached, b"held fixture").unwrap();
+        std::fs::write(&detached, b"unheld fixture").unwrap();
+        let live_record = std::fs::OpenOptions::new().read(true).share_mode(7).open(&record).unwrap();
+        let attached_hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&attached).unwrap();
+        assert!(shrink_left_attached_at(&record).is_empty());
+        assert!(record.is_file());
+        drop(live_record);
+
+        assert_eq!(shrink_left_attached_at(&record), [attached]);
+        assert!(!record.exists());
+        assert!(shrink_left_attached_at(&record).is_empty());
+        drop(attached_hold);
     }
 
     fn disk_finding(path: &Path, bytes: u64, id: &str) -> Finding {

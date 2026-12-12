@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use sprawl_advisor::overwrite::{self, WipePlan, WipeReview, Wiped};
-use sprawl_shell::{drives::{self, Drive}, wiping_logic};
+use sprawl_shell::{drives::{self, Drive}, wiping_logic::{self, WipeLeftovers}};
 
 use crate::{deleting::Modal, Next};
 
@@ -117,6 +117,40 @@ impl Next {
             (tree.nodes.get(sprawl_core::ROOT)?.name != sprawl_core::MULTIPLE).then(|| tree.path_of(sprawl_core::ROOT))
         })
     }
+
+    pub(crate) fn wipe_recovered(&mut self, found: WipeLeftovers) {
+        const TOLD: &str = "wipeLeftTold";
+        let told = self.page.settings.get(TOLD).unwrap_or("");
+        let (news, remember) = wiping_logic::leftover_news(&found.scratch, told);
+        if remember != told {
+            self.keep(TOLD, remember);
+        }
+        if !news.is_empty() {
+            self.page.deleting.notice("A free-space wipe left its temporary files", &overwrite::leftover_scratch_words(&news));
+        }
+        if !found.shrink.is_empty() {
+            self.page.deleting.notice("A virtual disk may still be attached", &wiping_logic::shrink_left_words(&found.shrink));
+        }
+    }
+}
+
+/// Sweep owned mounts before the window can start another wipe. Inspect scratch and shrink
+/// on a worker because inspecting fixed drives may wake sleeping disks.
+pub(crate) fn start_recovery(
+    profile: bool,
+    sweep: impl FnOnce(),
+    inspect: impl FnOnce() -> WipeLeftovers + Send + 'static,
+    deliver: impl FnOnce(WipeLeftovers) + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !profile {
+        return None;
+    }
+    sweep();
+    Some(std::thread::spawn(move || deliver(inspect())))
+}
+
+pub(crate) fn inspect_leftovers() -> WipeLeftovers {
+    wiping_logic::inspect_wipe_leftovers(|| drives::fixed_drives().into_iter().map(PathBuf::from).collect())
 }
 
 pub struct Run {

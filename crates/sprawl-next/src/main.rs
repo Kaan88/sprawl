@@ -282,6 +282,7 @@ pub(crate) enum Msg {
     /// menu's write failed.
     HistoryLanded(Result<HistoryWrite, String>),
     HistoryRecovered(Result<(), String>),
+    WipeRecovered(sprawl_shell::wiping_logic::WipeLeftovers),
     SettingsSaveFailed(settings_data::SaveAttempt, String),
     SettingsSavedLate(settings_data::SaveAttempt, Settings, Option<u64>),
     SearchScopeLanded(u64, Result<ScopeWrite, String>),
@@ -3159,6 +3160,7 @@ impl Next {
             Msg::HistoryLanded(landed) => self.history_landed(landed),
             Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
             Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
+            Msg::WipeRecovered(found) => self.wipe_recovered(found),
             Msg::SettingsSaveFailed(attempt, why) => {
                 if let Some(sp) = self.settings_open.as_mut() {
                     sp.draft.save_finished(&attempt);
@@ -4847,6 +4849,13 @@ impl Next {
             self.place = Saver::new().with_saved(saved);
         }
         self.marks.step("place restored");
+        let proxy = cx.proxy();
+        let _ = wiping::start_recovery(
+            self.saves && !clean_flow::process_sealed(),
+            sprawl_advisor::overwrite::sweep_wipe_mounts,
+            wiping::inspect_leftovers,
+            move |found| { proxy.send(Msg::WipeRecovered(found)); },
+        );
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
         if self.page.on_search() {
@@ -9274,6 +9283,51 @@ mod tests {
         }).unwrap();
         n.history_store = search_ui::HistoryStore::Disk(path);
         (n, dir, file, inbox)
+    }
+
+    #[test]
+    fn startup_reports_both_leftovers_and_remembers_scratch_until_it_is_gone() {
+        use sprawl_shell::wiping_logic::WipeLeftovers;
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-next-wipe-recovery").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let scratch = dir.path().join("EFSTMPWP");
+        std::fs::create_dir(&scratch).unwrap();
+        let work = scratch.join("fixture");
+        std::fs::write(&work, b"small scratch fixture").unwrap();
+        let disk = dir.path().join("ext4.vhdx");
+        let send = |n: &mut Next, scratch, shrink| {
+            assert!(n.dispatch_search_message(&WINDOW, Msg::WipeRecovered(WipeLeftovers { scratch, shrink }), |_| {}).is_none());
+        };
+        send(&mut n, vec![scratch.clone()], vec![disk.clone()]);
+        let mut notices = n.page.deleting.modals.drain(..);
+        assert!(matches!(notices.next(), Some(deleting::Modal::Notice { title, text, .. })
+            if title == "A free-space wipe left its temporary files" && text.contains("almost full") && text.contains("EFSTMPWP")));
+        assert!(matches!(notices.next(), Some(deleting::Modal::Notice { title, text, .. })
+            if title == "A virtual disk may still be attached" && text.contains("ext4.vhdx") && text.contains("Detach VHD")));
+        assert!(notices.next().is_none());
+        drop(notices);
+        assert!(work.is_file());
+
+        n.writer.as_ref().unwrap().flush(Duration::from_secs(5)).unwrap();
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.get("wipeLeftTold"), scratch.to_str());
+        n.page.settings = saved;
+        send(&mut n, vec![scratch.clone()], Vec::new());
+        assert!(!n.page.deleting.modal());
+
+        std::fs::remove_file(work).unwrap();
+        std::fs::remove_dir(&scratch).unwrap();
+        send(&mut n, Vec::new(), Vec::new());
+        n.writer.as_ref().unwrap().flush(Duration::from_secs(5)).unwrap();
+        assert!(!n.page.deleting.modal());
+        assert_eq!(Settings::load_from(&file).get("wipeLeftTold").unwrap_or_default(), "");
+        std::fs::create_dir(&scratch).unwrap();
+        send(&mut n, vec![scratch], Vec::new());
+        n.writer.as_ref().unwrap().flush(Duration::from_secs(5)).unwrap();
+        assert_eq!(n.page.deleting.modals.len(), 1);
     }
 
     #[test]
