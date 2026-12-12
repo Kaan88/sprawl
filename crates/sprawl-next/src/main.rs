@@ -62,7 +62,7 @@
 //! 1.0.16's did.
 //!
 //! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
-//! wizard, the AI and MCP, and Search's rename (F2). Their menu rows are greyed.
+//! wizard, the AI, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -121,6 +121,8 @@ mod map_draw;
 mod map_bench;
 mod map_host;
 mod map_shot;
+mod mcp_setup;
+mod mcp_bridge;
 mod update_bar;
 mod update_steps;
 mod updates;
@@ -287,6 +289,8 @@ impl Poster {
 pub(crate) enum Msg {
     /// The system's light or dark setting may have changed (the settings portal on Linux).
     Theme,
+    /// The MCP worker queued a filter for the scan displayed on the map.
+    McpFilters,
     /// A place is being read: its name meanwhile.
     Reading(String),
     /// A place was read, or could not be: its name while reading, and the result.
@@ -539,6 +543,10 @@ struct Next {
     /// Whether this run may read the user's own files (the folders Settings > Scanning skips,
     /// in `settings.ini`): not a timing run, whose policy is sealed (`run_policy`).
     profile: bool,
+    /// The live pipe in an interactive window.
+    mcp: Option<mcp_bridge::Bridge>,
+    /// The one filter worker owns its input until it replies. The field holds the latest request.
+    filter_job: Option<(String, Arc<Tree>)>,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
     last_tab: LastTab,
@@ -966,12 +974,14 @@ impl SettingsWriter {
             let stamp = sprawl_shell::settings::SEARCH_HISTORY_AT;
             let requested_keep = staged.bool("searchHistory").filter(|_| staged.has_pending_key(stamp));
             let scope_changed = ["searchDrivesOn", "searchDrivesOff", "oSearchDrives"].iter().any(|key| staged.has_pending_key(key));
-            let written = save_with_tab(&tracker, |tab| {
-                if let Some(tab) = tab {
-                    staged.set("lastTab", tab);
-                }
-                attempt.write(&mut staged, save)
-            }).map(|()| staged).map_err(|e| settings_save_failed(&e));
+            let written = if attempt.has_file_edits() {
+                save_with_tab(&tracker, |tab| {
+                    if let Some(tab) = tab {
+                        staged.set("lastTab", tab);
+                    }
+                    attempt.write(&mut staged, save)
+                })
+            } else { Ok(()) }.map(|()| staged).map_err(|e| settings_save_failed(&e));
             let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
             if let (Ok(s), Some(keep)) = (&written, requested_keep) {
@@ -983,13 +993,14 @@ impl SettingsWriter {
             }
             let written = written.map(|settings| {
                 let alert_warning = alert_task.saved(&settings, attempt.keys());
-                settings_data::WrittenSettings { settings, alert_warning }
+                settings_data::WrittenSettings { settings, alert_warning, admin: attempt.apply_admin() }
             });
             if let Err(std::sync::mpsc::SendError(late)) = answer.send(written) {
                 match late {
                     Ok(written) => {
                         if let Some(post) = &post {
                             attempt.alert_warning = written.alert_warning;
+                            attempt.admin_saved = written.admin;
                             post.send(Msg::SettingsSavedLate(attempt, written.settings, scope));
                         }
                     }
@@ -1316,6 +1327,8 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            mcp: None,
+            filter_job: None,
             elevate: ElevateIo::NONE,
             admin_io: settings_data::AdminIo::NONE,
             advisor_restart: None,
@@ -2390,6 +2403,7 @@ impl Next {
             }
             Effect::Show => {
                 cx.show_window();
+                self.resume_mcp();
                 false
             }
             Effect::Exit => {
@@ -2407,7 +2421,7 @@ impl Next {
     /// 1.0.16 keeps them then; before the exit that follows a Setup that ended well, nothing.
     pub(crate) fn update_saves_before(&mut self, effect: &update_steps::Effect, place: Option<String>) {
         if *effect == update_steps::Effect::Hide {
-            self.quit(place, SETTINGS_FLUSH, |_| {});
+            self.save_before_leaving(place, SETTINGS_FLUSH, |_| {});
         }
     }
 
@@ -2438,6 +2452,20 @@ impl Next {
     }
 
     fn quit(&mut self, place: Option<String>, memory_limit: Duration, finish: impl FnOnce(Option<String>)) {
+        self.pause_mcp();
+        self.mcp = None;
+        self.save_before_leaving(place, memory_limit, finish);
+    }
+
+    fn pause_mcp(&mut self) -> bool {
+        self.mcp.as_mut().is_none_or(mcp_bridge::Bridge::stop)
+    }
+
+    fn resume_mcp(&mut self) {
+        if let Some(bridge) = &mut self.mcp { bridge.start(); }
+    }
+
+    fn save_before_leaving(&mut self, place: Option<String>, memory_limit: Duration, finish: impl FnOnce(Option<String>)) {
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
         }
@@ -2571,6 +2599,7 @@ impl Next {
 
     fn configure_benchmark(&mut self, folder: PathBuf, out: PathBuf) {
         self.saves = false;
+        self.profile = false;
         self.history_store = search_ui::HistoryStore::Memory(Vec::new());
         self.page.map.history_source = map::HistorySource::Fixture(None);
         self.bench = Some(Box::new(map_bench::Bench::new(folder, out)));
@@ -3329,20 +3358,55 @@ impl Next {
                 let Some(base) = self.page.tree.clone() else { return };
                 self.view_status(format!("Filtering by \"{pattern}\"...").into());
                 self.page.filtering = Some(pattern.clone());
-                if let Some(proxy) = self.proxy.clone() {
+                if let Some(post) = self.post.clone().filter(|_| self.filter_job.is_none()) {
+                    self.filter_job = Some((pattern.clone(), base.clone()));
                     std::thread::spawn(move || {
                         let tree = sprawl_core::filter_tree(&base, &pattern);
-                        proxy.send(Msg::Filtered(pattern, base, tree));
+                        post.send(Msg::Filtered(pattern, base, tree));
                     });
                 }
             }
         }
     }
 
+    fn publish_mcp(&mut self) {
+        let filter_blocked = self.page.deleting.modal() || self.page.slots.iter().any(tabs::Slot::sheet_open);
+        let Some(bridge) = &mut self.mcp else { return };
+        bridge.block_filters(filter_blocked);
+        let display = mcp_bridge::Display {
+            tree: self.page.tree.as_ref(),
+            began: self.page.began,
+            scanning: self.page.header.job.is_some(),
+            filtered: self.page.filter_on(),
+            cleaners: self.page.tab == page::CLEANERS_TAB,
+        };
+        if let Some(advisor) = self.page.slots[page::ADVISOR_TAB].body() {
+            advisor.publish_mcp(bridge, &display);
+        }
+    }
+
+    fn take_mcp_filter(&mut self) -> bool {
+        self.publish_mcp();
+        let Some(bridge) = &self.mcp else { return false };
+        let Some(filter) = bridge.take_filters(self.page.tree.as_ref()).pop() else { return false };
+        self.page.filter.field_mut().set_text(&filter);
+        self.page.said = None;
+        self.page.touch();
+        true
+    }
+
     /// A filtered view is ready. It goes on screen only when it is still what the box asks for
     /// and of the scan on screen; else the one the box asks for now is made (the views keep
     /// what they show meanwhile, and the status line says it is filtering).
     fn filtered(&mut self, pattern: String, base: Arc<Tree>, tree: Tree) {
+        if let Some((asked, source)) = &self.filter_job {
+            if *asked != pattern || !Arc::ptr_eq(source, &base) { return; }
+            self.filter_job = None;
+            if self.page.filtering.as_ref().is_some_and(|wanted| *wanted != pattern) {
+                self.page.filtering = None;
+                return self.apply_filter(true);
+            }
+        }
         if self.page.filtering.as_deref() != Some(pattern.as_str()) {
             return;
         }
@@ -3530,9 +3594,15 @@ impl Next {
             // why, and 1.0.16's offer to install for all users
             sprawl_shell::elevate::Route::NotAllowed => self.show_help_card(help::Content::AllUsers),
             sprawl_shell::elevate::Route::Launch => {
+                if !self.pause_mcp() {
+                    self.resume_mcp();
+                    self.refuse(mcp_bridge::PIPE_BUSY);
+                    return false;
+                }
                 if (self.elevate.launch)(owner, &args) {
                     return true;
                 }
+                self.resume_mcp();
                 self.page.said = Some(sprawl_shell::elevate::DIDNT.into());
             }
         }
@@ -5467,6 +5537,12 @@ impl App for Next {
         // a count of what the "up to" items would free wakes it too: its figures are taken in
         // on the wake (the Advisor's poll), not at the next press or move
         sprawl_shell::cleanup_logic::wake_counts_with(views_body::wake);
+        if self.profile {
+            let proxy = cx.proxy();
+            let mut bridge = mcp_bridge::Bridge::new(move || { proxy.send(Msg::McpFilters); });
+            bridge.start();
+            self.mcp = Some(bridge);
+        }
         winicon::set(cx.window());
         self.marks.step("window icon set");
         // the map's device and shaders are made on a thread of their own meanwhile
@@ -5495,6 +5571,7 @@ impl App for Next {
             }
             app.window_event(cx, event);
         });
+        self.publish_mcp();
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
@@ -5546,6 +5623,11 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
+                Msg::McpFilters => {
+                    if self.take_mcp_filter() {
+                        self.apply_filter(false);
+                    }
+                }
                 Msg::Update(answer) => {
                     self.updater.owner = winicon::hwnd(cx.window());
                     let effect = self.update_answer(answer);
@@ -5566,6 +5648,7 @@ impl App for Next {
         }
         self.watch_search_reads(cx);
         self.watch_sync();
+        self.publish_mcp();
         cx.request_redraw_all();
     }
 
@@ -5697,6 +5780,7 @@ impl App for Next {
             None => (self.under, self.under_asked) = (None, false),
         }
         self.map_paint(cx, p, &view, map);
+        self.publish_mcp();
         let ime_rect = match self.page.focus {
             Focus::Filter => l.filter,
             _ => l.field,
@@ -6709,19 +6793,28 @@ fn profile_start(profile: bool, migrate: impl FnOnce(), restart: impl FnOnce() -
 /// elevated copy starts as the user (`run_install_route`). What opens the window is given to the
 /// window's parser as it came.
 fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    use sprawl_shell::legacy_args::Route;
+
     let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let route = sprawl_shell::legacy_args::route(&given);
     if let Some(code) = run_install_route(&route, &mut machine(), sprawl_install::setup::uninstall) {
         std::process::exit(code);
     }
-    let stdin = std::io::stdin();
-    // stdout is the MCP client's: only `--mcp` writes to it
-    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, alert::check, stdin.lock(), std::io::stdout().lock()) {
-        std::process::exit(code);
-    }
     match route {
-        sprawl_shell::legacy_args::Route::Open(rest) => rest,
-        _ => given,
+        Route::Mcp => {
+            let args: Vec<_> = given.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            sprawl_advisor::mcp::main(&args, || {
+                settings_host::apply_program_folders(&Settings::load(), sprawl_advisor::program_folders::load);
+            });
+            std::process::exit(0);
+        }
+        Route::Check => {
+            alert::check();
+            std::process::exit(0);
+        }
+        Route::MigrateAlertTask => std::process::exit(0),
+        Route::Open(rest) => rest,
+        Route::Uninstall { .. } | Route::RemovePerUser => unreachable!("handled by run_install_route"),
     }
 }
 
@@ -6806,6 +6899,9 @@ fn main() {
     // the one window that may restart elevated and write the administrator permissions (a timed
     // run keeps the seams that do nothing)
     if policy.profile {
+        if let Ok(exe) = std::env::current_exe() {
+            sprawl_advisor::llm::set_mcp_exe(exe);
+        }
         app.elevate = ElevateIo::SYSTEM;
         app.admin_io = settings_data::AdminIo::SYSTEM;
     }
@@ -7012,14 +7108,15 @@ mod tests {
 
     #[test]
     fn measuring_refuses_profile_writes_and_does_not_open_real_history() {
-        let mut n = next();
+        let mut n = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default());
+        assert!(n.profile, "standalone --map-times starts from an otherwise interactive window");
         let out = temp("bench-profile");
         n.configure_benchmark(PathBuf::from(r"C:\fixture\map"), out.path().to_path_buf());
         let args = args_from(["--map-times", "fixture", "results"].into_iter().map(std::ffi::OsString::from)).unwrap();
         let policy = run_policy(&args);
         assert_eq!(policy, cleaners_page::Policy::SEALED);
         assert!(startup_settings(policy, || panic!("benchmark opened settings")).is_none());
-        assert!(!n.saves);
+        assert!(!n.saves && !n.profile, "the benchmark cannot start the live bridge");
         assert!(n.page.map.history_base().is_none());
         assert!(n.refuses_bench_command(Cmd::ExportCsv));
         assert!(n.refuses_bench_command(Cmd::SaveMap));
@@ -7339,6 +7436,71 @@ mod tests {
         settings_over_within(n, file, SETTINGS_FLUSH, None)
     }
 
+    #[test]
+    fn a_late_file_save_lands_its_mcp_permission_in_the_registry_store() {
+        static PERMISSION: AtomicBool = AtomicBool::new(false);
+        PERMISSION.store(false, Ordering::SeqCst);
+        let (mut n, _dir, file, inbox) = writing_window("mcp-admin-late", None);
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(25), Some(gate));
+        sp.draft.env.elevated = true;
+        sp.draft.env.admin_io = settings_data::AdminIo {
+            get: |_| PERMISSION.load(Ordering::SeqCst),
+            set: |key, on| {
+                assert_eq!(key, mcp_bridge::DISK_PERMISSION);
+                PERMISSION.store(on, Ordering::SeqCst);
+                Ok(())
+            },
+        };
+        sp.draft.set("oTreemap", "0");
+        sp.draft.set(mcp_bridge::DISK_PERMISSION, "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(!PERMISSION.load(Ordering::SeqCst));
+        let _ = release.send(());
+        let Msg::SettingsSavedLate(attempt, written, scope) = inbox.recv_timeout(SETTINGS_FLUSH).unwrap() else {
+            panic!("expected a late Settings save");
+        };
+        n.settings_open = Some(sp);
+        n.late_settings_saved(&WINDOW, attempt, &written, scope);
+        assert!(PERMISSION.load(Ordering::SeqCst));
+        assert!(!n.settings_open.as_ref().unwrap().draft.dirty());
+        assert!(!std::fs::read_to_string(file).unwrap().contains(mcp_bridge::DISK_PERMISSION));
+    }
+
+    #[test]
+    fn a_committed_close_removes_the_bridge_before_finishing() {
+        let mut n = next();
+        n.mcp = Some(mcp_bridge::Bridge::new(|| {}));
+        let finished = std::cell::Cell::new(false);
+        n.quit(None, Duration::ZERO, |_| finished.set(true));
+        assert!(finished.get());
+        assert!(n.mcp.is_none());
+    }
+
+    #[test]
+    fn the_filter_worker_only_takes_the_latest_pattern_after_the_running_one() {
+        let mut n = next();
+        let (post, replies) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        n.page.tree = Some(Arc::new(tree_of(&[("a.bin", 0, 10, false), ("c.txt", 0, 20, false)])));
+        for pattern in ["a*", "b*", "c*"] {
+            n.page.filter.field_mut().set_text(pattern);
+            n.apply_filter(false);
+        }
+        assert_eq!(n.filter_job.as_ref().unwrap().0, "a*");
+        let Msg::Filtered(pattern, base, result) = replies.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected the running filter");
+        };
+        assert_eq!(pattern, "a*");
+        n.filtered(pattern, base, result);
+        let Msg::Filtered(pattern, base, result) = replies.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected the latest filter");
+        };
+        assert_eq!(pattern, "c*");
+        n.filtered(pattern, base, result);
+        assert_eq!(n.page.filtered.as_ref().unwrap().0, "c*");
+    }
+
     /// [`settings_over`], its Save waiting at most `most` for the writer, and its write held
     /// until `gate` opens (a slow disk).
     fn settings_over_within(n: &mut Next, file: &Path, most: Duration, gate: Option<std::sync::mpsc::Receiver<()>>) -> Box<settings_page::SettingsPage> {
@@ -7598,7 +7760,15 @@ mod tests {
         n.program_folders = folders_loaded;
         // the Advisor's report, which holds the clean-ups' shared state
         let shared = Rc::new(RefCell::new(cleaners_page::CleanersPage::with_policy(cleaners_page::Policy::SEALED)));
-        n.page.slots[2] = tabs::Slot::built(crate::advisor_page::AdvisorPage::new(shared.clone()));
+        let mut advisor = crate::advisor_page::AdvisorPage::new(shared.clone());
+        advisor.picture = true;
+        let scan = crate::clean_flow::tests::tree();
+        let mut bridge = mcp_bridge::Bridge::new(|| {});
+        tabs::Body::publish_mcp(&mut advisor, &mut bridge, &mcp_bridge::Display {
+            tree: Some(&scan), began: Some(SystemTime::now()), scanning: false, filtered: false, cleaners: false,
+        });
+        assert!(advisor.poll_analysis());
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(advisor);
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
         n.saves = true;
         n.writer = Some(writer_over(&file, None));
@@ -7609,7 +7779,8 @@ mod tests {
         n.settings_open = Some(sp);
         n.route_settings_outcome(&WINDOW, out, |_, _| {});
         FOLDERS_LOADED.with(|l| assert!(l.borrow().is_empty(), "{:?}", l.borrow()));
-        assert!(!shared.borrow().flow.remake_advisor, "the report stands");
+        let report_on_screen = |n: &Next| n.page.slots[page::ADVISOR_TAB].body_ref().and_then(|body| body.map_advice()).is_some();
+        assert!(report_on_screen(&n), "the report stands after an unrelated save");
         // E:\Steam removed from Settings > Scanning's list (its Remove leaves the rest), then
         // Save: the list is loaded as saved, and the Advisor's report is made again
         let mut sp = settings_over(&mut n, &file);
@@ -7619,7 +7790,7 @@ mod tests {
         n.settings_open = Some(sp);
         n.route_settings_outcome(&WINDOW, out, |_, _| {});
         FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library"]));
-        assert!(shared.borrow().flow.remake_advisor, "made again with the new list");
+        assert!(!report_on_screen(&n), "the old report is withdrawn before the replacement lands");
         assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
     }
 
@@ -10010,6 +10181,19 @@ mod tests {
             paste: || CLIPBOARD.with(|c| c.borrow().clone()),
             colour: |owner, from| { DIALOG_ASKED.with(|a| a.borrow_mut().push((owner, from))); DIALOG_GIVES.with(|g| g.get()) },
         }
+    }
+
+    #[test]
+    fn settings_copies_the_claude_code_command_and_reports_clipboard_failure() {
+        let (mut n, _dir, file, _inbox) = writing_window("mcp-copy", None);
+        n.theme_io = fake_theme_io();
+        n.settings_open = Some(settings_over(&mut n, &file));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::CopyMcpSetup, 0), settings_page::Outcome::Redraw);
+        assert_eq!(CLIPBOARD.with(|c| c.borrow().clone()), Some(mcp_setup::setup_command()));
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some(("Copied the Claude Code setup command.", false)));
+        n.theme_io.copy = |_| false;
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::CopyMcpSetup, 0), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some(("Couldn't put the setup command on the clipboard.", true)));
     }
 
     #[test]

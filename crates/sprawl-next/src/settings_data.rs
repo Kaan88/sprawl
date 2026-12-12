@@ -171,14 +171,13 @@ impl Default for AdminIo {
     }
 }
 
-/// The permissions this build acts on: the Windows menu and clean-up commands from the user's
-/// own folders. Changed in Settings only while Sprawl runs as administrator.
-pub const ADMIN_LIVE: [&str; 2] = ["adminShellMenu", "adminUserTools"];
+/// Permissions changed in Settings only while Sprawl runs as administrator.
+pub const ADMIN_LIVE: [&str; 3] = ["adminShellMenu", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
 /// The permissions whose features return in Sprawl 2.1 (handing an application to the
-/// uninstaller, Claude Code and Codex, MCP tools reading the disk): their saved value is shown
+/// uninstaller, Claude Code and Codex): their saved value is shown
 /// and kept, and nothing here grants them.
-pub const ADMIN_LATER: [&str; 3] = ["adminHandOff", "adminClaudeCode", "adminMcpDisk"];
+pub const ADMIN_LATER: [&str; 2] = ["adminHandOff", "adminClaudeCode"];
 
 /// Why a permission whose feature returns in 2.1 is fixed.
 pub const RETURNS_IN_2_1: &str = sprawl_shell::later::PERMISSIONS;
@@ -248,6 +247,14 @@ pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<WrittenSettings
 pub struct WrittenSettings {
     pub settings: Settings,
     pub alert_warning: Option<&'static str>,
+    pub admin: Vec<AdminSaved>,
+}
+
+pub struct AdminSaved {
+    key: &'static str,
+    submitted: bool,
+    actual: bool,
+    error: Option<String>,
 }
 
 pub enum WriteError {
@@ -287,6 +294,9 @@ pub struct SaveAttempt {
     draft: Arc<SaveDraft>,
     pub sequence: u64,
     pub alert_warning: Option<&'static str>,
+    pub admin_saved: Vec<AdminSaved>,
+    admin: Vec<(&'static Pref, bool)>,
+    admin_io: AdminIo,
     values: Vec<(&'static str, String)>,
     retries: Vec<&'static str>,
     history: Option<HistoryChoice>,
@@ -294,7 +304,19 @@ pub struct SaveAttempt {
 
 impl SaveAttempt {
     pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.values.iter().map(|&(key, _)| key)
+        self.values.iter().map(|&(key, _)| key).chain(self.admin.iter().map(|(p, _)| p.key))
+    }
+
+    pub fn has_file_edits(&self) -> bool {
+        !self.values.is_empty()
+    }
+
+    pub fn apply_admin(&self) -> Vec<AdminSaved> {
+        self.admin.iter().map(|&(p, submitted)| {
+            let error = (self.admin_io.set)(p.key, submitted).err()
+                .map(|why| format!("{} is unchanged ({why})", p.label.to_lowercase()));
+            AdminSaved { key: p.key, submitted, actual: (self.admin_io.get)(p.key), error }
+        }).collect()
     }
 
     pub fn write(&self, staged: &mut Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> std::io::Result<()> {
@@ -469,6 +491,7 @@ pub fn snapshot(store: &Store, fallback: &Settings) -> Settings {
 
 /// The keys of the settings file a change of setting `key` writes (`stage_pref`).
 pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
+    if is_admin(key) { return &[]; }
     match key {
         "searchColumns" => &["searchColsHidden"],
         "searchDrivesOn" => &["searchDrivesOn", "searchDrivesOff", "oSearchDrives"],
@@ -542,7 +565,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
 /// The five permissions: kept in the store only an administrator can write
 /// (`sprawl_shell::admin_store`), not in the settings file. (Always run as administrator is an
 /// ordinary setting of the file.)
-pub const ADMIN: [&str; 5] = ["adminShellMenu", "adminHandOff", "adminClaudeCode", "adminUserTools", "adminMcpDisk"];
+pub const ADMIN: [&str; 5] = ["adminShellMenu", "adminHandOff", "adminClaudeCode", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
 pub fn is_admin(key: &str) -> bool {
     ADMIN.contains(&key)
@@ -551,12 +574,12 @@ pub fn is_admin(key: &str) -> bool {
 /// Settings the draft holds but Save does not write, shown fixed with their saved state:
 /// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
 ///   the Advisor's memory;
-/// - the three administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
+/// - the administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
 /// - the results table's columns: the table keeps its own (`page::TABLE_KEY`), shown and hidden
 ///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "uninstaller")
         || key == "searchColumns"
 }
 
@@ -575,7 +598,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
         "ai" => sprawl_shell::later::AI,
-        "mcp" => sprawl_shell::later::MCP,
         _ => RETURNS_IN_2_1,
     }
 }
@@ -712,21 +734,8 @@ impl Draft {
         }
         // what the draft asks of each, before the file's write reads the draft again
         let admin: Vec<(&'static Pref, bool)> = admin.into_iter().map(|p| (p, self.on(p.key))).collect();
-        let mut saved = if changed.is_empty() && !looks { Vec::new() } else { self.save_file(changed, looks)? };
-        for (p, want) in admin {
-            if let Err(e) = (self.env.admin_io.set)(p.key, want) {
-                self.unapplied.push(format!("{} is unchanged ({e})", p.label.to_lowercase()));
-            }
-            let now = (self.env.admin_io.get)(p.key);
-            match self.env.admin.iter_mut().find(|(k, _)| *k == p.key) {
-                Some(slot) => slot.1 = now,
-                None => self.env.admin.push((p.key, now)),
-            }
-            let shown = on(now);
-            self.values.insert(p.key, shown.clone());
-            self.orig.insert(p.key, shown);
-            saved.push(p.key);
-        }
+        let mut saved = if changed.is_empty() && !looks && admin.is_empty() { Vec::new() }
+            else { self.save_file(changed, looks, admin)? };
         if let Some(want) = menu {
             if !(self.env.menu.set)(want) {
                 self.unapplied.push(MENU_NOT_CHANGED.into());
@@ -742,7 +751,7 @@ impl Draft {
 
     /// The file's part of [`save`](Self::save): the settings `changed` (and the Theme page's
     /// picks when `looks`) staged and written through the store.
-    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool) -> Result<Vec<&'static str>, String> {
+    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool, admin: Vec<(&'static Pref, bool)>) -> Result<Vec<&'static str>, String> {
         let mut staged = self.settings.clone();
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
@@ -779,10 +788,12 @@ impl Draft {
             }
         }
         self.sequence = next_save_sequence();
+        let admin_keys: Vec<_> = admin.iter().map(|(p, _)| p.key).collect();
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
             alert_warning: None,
+            admin_saved: Vec::new(), admin, admin_io: self.env.admin_io,
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
             history: self.history_edit,
@@ -796,16 +807,20 @@ impl Draft {
                 Err(WriteError::Failed(why)) => return Err(why),
                 Err(WriteError::Waiting(why)) => {
                     self.outstanding.extend(changed.iter().filter(|p| p.key != "searchHistory").map(|p| (p.key, self.sequence)));
+                    self.outstanding.extend(admin_keys.iter().map(|&key| (key, self.sequence)));
                     return Err(why);
                 }
             },
             (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
             (Store::File(path), None) => {
                 // a refusal by the save's own checks is a sentence of its own, said as it is
-                staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
-                WrittenSettings { settings: staged, alert_warning: None }
+                if attempt.has_file_edits() {
+                    staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
+                }
+                WrittenSettings { settings: staged, alert_warning: None, admin: attempt.apply_admin() }
             }
         };
+        self.apply_admin_results(written.admin, self.sequence, true);
         self.settings = written.settings;
         self.alert_warning = written.alert_warning;
         self.values = Self::read(&self.settings, &self.env);
@@ -821,8 +836,29 @@ impl Draft {
         for p in &changed {
             self.outstanding.remove(p.key);
         }
+        for key in &admin_keys { self.outstanding.remove(key); }
         self.history_edit = None;
-        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).collect())
+        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).chain(admin_keys).collect())
+    }
+
+    fn apply_admin_results(&mut self, results: Vec<AdminSaved>, sequence: u64, same_draft: bool) -> bool {
+        let mut applied = false;
+        for result in results {
+            let key = result.key;
+            if self.saved_at(key) >= sequence { continue; }
+            let edited = if same_draft { self.on(key) != result.submitted } else { self.values.get(key) != self.orig.get(key) };
+            self.env.admin.retain(|(k, _)| *k != key);
+            self.env.admin.push((key, result.actual));
+            let actual = on(result.actual);
+            if !edited { self.values.insert(key, actual.clone()); }
+            self.orig.insert(key, actual);
+            self.saved_at.insert(key, sequence);
+            if sequence == self.sequence {
+                self.unapplied.extend(result.error);
+            }
+            applied = true;
+        }
+        applied
     }
 
     /// The picks that changed, and the user's own set if it did, put in the settings to write:
@@ -869,20 +905,22 @@ impl Draft {
 
     /// Apply a late completion to its own draft. Keep edits made after submission and
     /// skip keys already confirmed by a newer Save. Returns whether this is the latest attempt.
-    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
-        if !Arc::ptr_eq(&self.identity, &attempt.draft) {
+    pub fn late_saved(&mut self, mut attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
+        let same = Arc::ptr_eq(&self.identity, &attempt.draft);
+        self.save_finished(&attempt);
+        let admin = self.apply_admin_results(std::mem::take(&mut attempt.admin_saved), attempt.sequence, same);
+        if !same {
             if follow_theme {
                 self.follow_saved_theme(written);
                 return Some(false);
             }
-            return None;
+            return admin.then_some(false);
         }
-        self.save_finished(&attempt);
         if attempt.history == self.history_edit {
             self.history_edit = None;
         }
         let mut saved = Self::read(written, &self.env);
-        let mut applied = false;
+        let mut applied = admin;
         for (key, submitted) in attempt.values {
             if self.saved_at.get(key).is_some_and(|&at| at >= attempt.sequence) {
                 continue;
@@ -1339,9 +1377,8 @@ pub(crate) mod tests {
 
     const ADMIN_FAKE: AdminIo = AdminIo { get: admin_fake::get, set: admin_fake::set };
 
-    /// Always run as administrator is an ordinary setting of the file; the two permissions this
-    /// build acts on are written to their store after the file, never into it, and the switch then
-    /// shows what the store holds; the three that return in 2.1 are never written.
+    /// Always run as administrator is an ordinary setting of the file. Live permissions are
+    /// written to their store after the file, and the switches show what the store holds.
     #[test]
     fn always_run_goes_to_the_file_and_the_live_permissions_to_their_store() {
         let (root, file, _cleanup) = scratch("admin-save");
@@ -1356,8 +1393,8 @@ pub(crate) mod tests {
         d.set("adminMcpDisk", "1");
         let mut saved = d.save().unwrap();
         saved.sort();
-        assert_eq!(saved, ["adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
-        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminUserTools".to_string(), true)], "in the settings' order; nothing of 2.1's");
+        assert_eq!(saved, ["adminMcpDisk", "adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
+        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminUserTools".to_string(), true), ("adminMcpDisk".to_string(), true)]);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("oAlwaysAdmin=1") && !text.contains("admin"), "{text}");
         assert!(d.unapplied.is_empty());
@@ -1577,10 +1614,10 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "searchColumns"] {
+        for k in ["adminClaudeCode", "adminHandOff", "searchColumns"] {
             assert!(not_wired(k), "{k}");
         }
-        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "oExplorer", "oTreemap", "searchDrivesOn"] {
+        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "adminMcpDisk", "oExplorer", "oTreemap", "searchDrivesOn"] {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
         assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");

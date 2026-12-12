@@ -1457,6 +1457,113 @@ fn forget_shows_the_whole_path_first() {
 }
 
 #[test]
+fn remembered_offers_the_claude_code_setup_command() {
+    let mut pg = page(vec![]);
+    pg.act(&Hit::Rail(Entry::Remembered));
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg, &Hit::CopyMcpSetup).is_some());
+    pg.copy_mcp_setup(|command| {
+        assert_eq!(command, crate::mcp_setup::setup_command());
+        true
+    });
+    assert!(pg.note.as_deref().unwrap().starts_with("Copied."));
+}
+
+#[test]
+fn the_bridge_gets_a_hidden_advisors_report_without_rebinding_ticks() {
+    let mut pg = page(vec![]);
+    pg.visible = false;
+    let t = tree();
+    let display = crate::mcp_bridge::Display {
+        tree: Some(&t), began: Some(SystemTime::now()), scanning: false, filtered: false, cleaners: false,
+    };
+    pg.cl.borrow_mut().cleanup.keep_ticks(HashSet::from(["existing".into()]), 42);
+    let mut bridge = crate::mcp_bridge::Bridge::new(|| {});
+    pg.publish_mcp(&mut bridge, &display);
+    assert!(pg.poll_analysis());
+    assert!(pg.map_advice().is_some_and(|(source, _)| Arc::ptr_eq(source, &t)));
+    assert_eq!(pg.cl.borrow().cleanup.ticked_for(), Some(42));
+    assert!(pg.ticks_owed);
+    pg.publish_mcp(&mut bridge, &display);
+}
+
+#[test]
+fn program_folder_edits_replace_the_hidden_advisors_report() {
+    let mut pg = page(vec![green("old")]);
+    pg.visible = false;
+    pg.mcp_live = true;
+    let gen = pg.gen;
+    assert!(Body::program_folders_changed(&mut pg));
+    assert!(pg.map_advice().is_none(), "the old findings must disappear immediately");
+    assert!(pg.poll_analysis());
+    assert!(pg.gen > gen && pg.map_advice().is_some());
+}
+
+#[test]
+fn cleaner_source_follows_the_map_only_if_it_covers_every_root() {
+    let mut t = (*tree()).clone();
+    t.root_path = PathBuf::from(r"C:\Programs");
+    let t = Arc::new(t);
+    let roots = || vec![PathBuf::from(r"c:\PROGRAMS\One"), PathBuf::from(r"C:\Programs\Two")];
+    let mut display = crate::mcp_bridge::Display { tree: Some(&t), began: None, scanning: false, filtered: false, cleaners: true };
+    assert!(!use_cleaners_read(&display, true, roots), "use the covering map even when Cleaners has its own read");
+    display.filtered = true;
+    assert!(use_cleaners_read(&display, true, roots));
+    display.scanning = true;
+    assert!(use_cleaners_read(&display, true, roots));
+    assert!(!use_cleaners_read(&display, false, roots));
+    assert!(scan_covers_cleaners(Some(&t), roots));
+    assert!(!scan_covers_cleaners(Some(&t), || vec![PathBuf::from(r"C:\ProgramsElsewhere\One")]));
+    assert!(!scan_covers_cleaners(Some(&t), || [roots(), vec![PathBuf::from(r"D:\Apps")]].concat()));
+    assert!(!scan_covers_cleaners(None, || panic!("there is no map to compare")));
+    let mut csv = (*t).clone();
+    csv.method = sprawl_core::ScanMethod::Csv;
+    assert!(!scan_covers_cleaners(Some(&Arc::new(csv)), roots));
+}
+
+#[test]
+fn advisor_coalesces_requested_rechecks_until_the_running_worker_finishes() {
+    let mut pg = page(vec![]);
+    let (finished, active) = channel();
+    pg.analysis_done = Some(active);
+    let gen = pg.gen;
+    pg.start_analysis();
+    pg.start_analysis();
+    assert_eq!(pg.gen, gen, "a new report cannot start while the worker still owns the scan");
+    assert!(pg.analysis_pending);
+    finished.send(()).unwrap();
+    assert!(pg.poll_analysis());
+    assert_eq!(pg.gen, gen + 1);
+    assert!(!pg.analysis_pending);
+}
+
+#[test]
+fn clearing_a_filter_delivers_growth_and_unseen_results_already_in_flight() {
+    let mut pg = page(vec![]);
+    let scan = pg.whole.clone().unwrap();
+    let began = pg.began;
+    let (tx, rx) = channel();
+    pg.extras = Some(Extras { gen: pg.report.as_ref().unwrap().tree, progress: Progress::new(), rx, held: Vec::new() });
+    pg.scan(Some(&scan), began, false, true);
+    tx.send(Extra::Growth(None)).unwrap();
+    tx.send(Extra::Hidden(None)).unwrap();
+    assert!(!pg.poll_extras());
+    pg.scan(Some(&scan), began, false, false);
+    assert!(pg.poll_extras());
+    assert!(pg.growth_done && pg.extras_done);
+}
+
+#[test]
+fn a_filter_already_in_flight_cannot_leave_an_invisible_advisor_review() {
+    let mut pg = page(vec![green("reviewed")]);
+    reviewed(&mut pg);
+    let scan = pg.whole.clone().unwrap();
+    pg.scan(Some(&scan), pg.began, false, true);
+    assert!(!pg.sheet_open(), "a filtered view cannot render the old review");
+    assert!(pg.active().is_none());
+}
+
+#[test]
 fn put_back_of_a_cleaners_run_pressed_on_the_advisor_waits_for_the_windows_scan() {
     let mut pg = page(vec![]);
     let (done, ids) = three_parts();

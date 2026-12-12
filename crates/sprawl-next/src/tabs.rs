@@ -256,6 +256,9 @@ pub trait Body {
         None
     }
 
+    /// The Advisor keeps the bridge up to date with the scan and its shared Cleaners state.
+    fn publish_mcp(&mut self, _bridge: &mut crate::mcp_bridge::Bridge, _display: &crate::mcp_bridge::Display<'_>) {}
+
     /// The paths of the clean-ups this body started since the last call, with when each began:
     /// the window does not pulse the map for the folder changes they make.
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
