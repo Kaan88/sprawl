@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::http;
-use crate::config::{self, Provider};
+use crate::config::{self, AiConfig, Detected, Provider};
 
 /// The current Claude models, for Claude Code: its CLI has no way to list them.
 pub const CLAUDE: [&str; 4] = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"];
@@ -48,10 +48,17 @@ pub fn preset_url(i: usize) -> Option<&'static str> {
 /// one, so a new key can be tried before Save. For an OpenAI-compatible server it counts as a
 /// key for the address typed with it, under the same https rule as a saved one.
 pub fn list(provider: Provider, base_url: &str, typed: Option<&str>) -> Result<Vec<String>, String> {
+    if crate::offline() {
+        return Err(crate::OFFLINE_MSG.into());
+    }
     let typed = typed.map(str::trim).filter(|k| !k.is_empty()).map(str::to_string);
     let (url, headers, sort) = match provider {
         Provider::Anthropic => {
-            let key = typed.or_else(|| config::key(provider)).filter(|k| !k.is_empty()).ok_or("no API key saved yet")?;
+            let key = match typed {
+                Some(_) => typed,
+                None => config::read_key(provider).map_err(|_| "Couldn't read the saved API key from Windows Credential Manager.")?,
+            }.or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                .filter(|k| !k.trim().is_empty()).ok_or("enter an API key first")?;
             ("https://api.anthropic.com/v1/models?limit=1000".to_string(), vec![("x-api-key", key), ("anthropic-version", super::anthropic::VERSION.to_string())], false)
         }
         Provider::OpenAi => {
@@ -60,25 +67,40 @@ pub fn list(provider: Provider, base_url: &str, typed: Option<&str>) -> Result<V
             // the same rule as a chat: https (or this machine), and only the host the key is for
             let key = match typed {
                 Some(k) => super::agent::key_for(base, Some(k), super::agent::host_of(base), None)?,
-                None => super::agent::openai_key(base).ok().flatten(),
+                None => super::agent::openai_key(base)?,
             };
             if let Some(k) = key {
                 h.push(("Authorization", format!("Bearer {k}")));
             }
             (format!("{}/models", base.trim_end_matches('/')), h, true)
         }
-        Provider::ClaudeCode => return Ok(CLAUDE.iter().map(|m| m.to_string()).collect()),
-        // Codex's own list, from its cache: nothing is fetched
-        Provider::Codex => return Ok(super::codex::models()),
+        Provider::ClaudeCode | Provider::Codex => return Ok(local(provider)),
         Provider::Off => return Err("no provider chosen".into()),
     };
-    let r = http::get(&url, &headers, Duration::from_secs(10))?;
+    fetch(provider, &url, &headers, sort, http::get)
+}
+
+fn fetch(provider: Provider, url: &str, headers: &[(&str, String)], sort: bool,
+    get: impl FnOnce(&str, &[(&str, String)], Duration) -> Result<http::Response, String>,
+) -> Result<Vec<String>, String> {
+    let r = get(url, headers, Duration::from_secs(10))?;
     match r.status {
         200 => {}
         401 | 403 => return Err("the key was refused".into()),
         s => return Err(format!("the server answered {s}")),
     }
     let ids = parse(&r.body)?;
+    // An endpoint can echo its input. Don't offer a returned credential as a setting.
+    for (name, value) in headers {
+        let key = match *name {
+            "x-api-key" => value.as_str(),
+            "Authorization" => value.strip_prefix("Bearer ").unwrap_or(value),
+            _ => continue,
+        };
+        if !key.is_empty() && ids.iter().any(|id| id.contains(key)) {
+            return Err("the server returned the API key in its model list".into());
+        }
+    }
     // what each Claude model says about effort comes with the list
     if provider == Provider::Anthropic {
         super::effort::remember_anthropic(&r.body);
@@ -90,6 +112,56 @@ pub fn list(provider: Provider, base_url: &str, typed: Option<&str>) -> Result<V
     } else {
         ids
     })
+}
+
+/// Models available without a request. Codex keeps a local cache.
+pub fn local(provider: Provider) -> Vec<String> {
+    match provider {
+        Provider::ClaudeCode => CLAUDE.iter().map(|m| m.to_string()).collect(),
+        Provider::Codex => super::codex::models(),
+        _ => Vec::new(),
+    }
+}
+
+/// A live CLI check uses the same containment and administrator permission as a normal turn.
+/// It sends a fixed prompt, with no scan, path, or user input. CLI output stays off the page.
+pub fn test_cli(config: &AiConfig, stop: super::Stop) -> Result<(), String> {
+    use super::Chat;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if crate::offline() || stop.load(Relaxed) {
+        return Err(crate::OFFLINE_MSG.into());
+    }
+    let provider = config.provider;
+    let model = cli_model(config)?;
+    let (name, refusal) = match provider {
+        Provider::ClaudeCode => ("Claude Code", super::claude_code::elevated_refusal as fn(bool, bool) -> Option<&'static str>),
+        Provider::Codex => ("Codex", super::codex::elevated_refusal as fn(bool, bool) -> Option<&'static str>),
+        _ => return Err("Choose Claude Code or Codex first.".into()),
+    };
+    if let Some(why) = refusal(sprawl_core::elevation().unwrap_or(true), crate::ELEVATED_CLAUDE_CODE.load(Relaxed)) {
+        return Err(why.into());
+    }
+    let exe = Detected::cli(provider).ok_or_else(|| format!("{name} wasn't found on this PC."))?;
+    let prompt = "This is a connection test. Reply with OK.";
+    let effort = super::effort::pick(config, model);
+    let answer = match provider {
+        Provider::ClaudeCode => super::claude_code::ClaudeCode::new(&exe, model, "", prompt)
+            .with_effort(effort).with_stop(stop).turn(),
+        _ => super::codex::Codex::new(&exe, model, "", prompt)
+            .with_effort(effort).with_stop(stop).turn(),
+    };
+    answer.map(|_| ()).map_err(|_| format!("{name} couldn't complete the test. Check its sign-in and model, then try again."))
+}
+
+pub fn cli_model(config: &AiConfig) -> Result<&str, String> {
+    let model = config.model_for_request();
+    let valid = match config.provider {
+        Provider::ClaudeCode => super::claude_code::valid_model(model),
+        Provider::Codex => model.is_empty() || super::codex::valid_model(model),
+        _ => false,
+    };
+    if valid { Ok(model) } else { Err("Enter a model name the command-line provider accepts.".into()) }
 }
 
 /// The key the model list would carry to `base_url` (see [`super::agent::key_for`]).
@@ -115,7 +187,39 @@ fn parse(body: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{Provider, fetch, http::Response, parse};
+
+    #[test]
+    fn cli_checks_use_the_advisors_model_and_refuse_names_the_cli_would_ignore() {
+        let mut cfg = crate::config::AiConfig { provider: Provider::ClaudeCode, model: " ".into(), ..Default::default() };
+        assert_eq!(super::cli_model(&cfg).unwrap(), Provider::ClaudeCode.default_model());
+        cfg.model = "claude_custom".into();
+        assert!(super::cli_model(&cfg).is_err());
+        cfg.provider = Provider::Codex;
+        assert_eq!(super::cli_model(&cfg).unwrap(), "claude_custom");
+        cfg.model = "--model".into();
+        assert!(super::cli_model(&cfg).is_err());
+        cfg.model.clear();
+        assert_eq!(super::cli_model(&cfg).unwrap(), "");
+    }
+
+    #[test]
+    fn the_connection_check_uses_the_injected_transport_and_keeps_credentials_out_of_its_results() {
+        let url = "https://server.example.test/v1/models";
+        let key = "fixture-credential";
+        let headers = [("Authorization", format!("Bearer {key}"))];
+        let request = |status, body: &str| fetch(Provider::OpenAi, url, &headers, true, |at, sent, _| {
+            assert_eq!(at, url);
+            assert_eq!(sent, &headers);
+            Ok(Response { status, retry_after: None, body: body.into() })
+        });
+        assert_eq!(request(200, r#"{"data":[{"id":"z-model"},{"id":"A-model"}]}"#).unwrap(), ["A-model", "z-model"]);
+        assert_eq!(request(401, key).unwrap_err(), "the key was refused");
+        assert_eq!(request(403, key).unwrap_err(), "the key was refused");
+        assert_eq!(request(302, key).unwrap_err(), "the server answered 302");
+        let body = format!(r#"{{"data":[{{"id":"model-{key}"}}]}}"#);
+        assert!(!request(200, &body).unwrap_err().contains(key));
+    }
 
     #[test]
     fn lists() {
