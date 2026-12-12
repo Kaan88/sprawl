@@ -72,6 +72,8 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod advisor_draw;
+mod ask_ai;
+mod ask_ai_draw;
 mod advisor_more_draw;
 mod advisor_remembered_draw;
 mod advisor_page;
@@ -4653,6 +4655,26 @@ impl Next {
                 cx.request_redraw_all();
                 true
             }
+            Took::AiSetup => {
+                self.open_settings(cx, sprawl_shell::prefs::Sec::Ai);
+                true
+            }
+            Took::AiFilter(filter) => {
+                if self.page.tree.is_none() || self.page.header.job.is_some() {
+                    self.page.said = Some("Scan a drive or folder before applying a map filter.".into());
+                } else {
+                    match if filter.is_empty() { Ok(filter) } else { sprawl_shell::search_logic::filter_word(&filter) } {
+                        Ok(pattern) => {
+                            self.page.filter.field_mut().set_text(&pattern);
+                            self.apply_filter(false);
+                            self.show_tab(cx, page::TREE_TAB);
+                        }
+                        Err(why) => self.page.said = Some(why),
+                    }
+                }
+                cx.request_redraw_all();
+                true
+            }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
                 self.open_row_menu(self.view_target(surface, paths, picked, on_scan), x, y, by_key);
@@ -6689,6 +6711,18 @@ fn legacy_command_line() -> Vec<std::ffi::OsString> {
     if let Some(code) = run_install_route(&route, &mut machine(), sprawl_install::setup::uninstall) {
         std::process::exit(code);
     }
+    if route == sprawl_shell::legacy_args::Route::Mcp {
+        let args: Vec<_> = given.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        if ask_ai::claude_worker_args(&args, &std::env::temp_dir()) && !Settings::load().offline()
+            && (!sprawl_core::elevation().unwrap_or(true) || sprawl_shell::admin_store::get(settings_ai::CLI_ADMIN_KEY))
+        {
+            sprawl_advisor::mcp::main(&args, || {
+                let settings = Settings::load();
+                sprawl_advisor::program_folders::load(settings.get(sprawl_advisor::program_folders::SETTING).unwrap_or(""));
+            });
+            std::process::exit(0);
+        }
+    }
     let stdin = std::io::stdin();
     // stdout is the MCP client's: only `--mcp` writes to it
     if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, alert::check, stdin.lock(), std::io::stdout().lock()) {
@@ -6782,6 +6816,10 @@ fn main() {
     // run keeps the seams that do nothing)
     if policy.profile {
         sprawl_advisor::config::record_key_host();
+        sprawl_advisor::llm::use_saved_api_keys_only();
+        if let Ok(exe) = std::env::current_exe() {
+            sprawl_advisor::llm::set_mcp_exe(exe);
+        }
         app.ai_io = Some(settings_ai::Io::SYSTEM);
         app.elevate = ElevateIo::SYSTEM;
         app.admin_io = settings_data::AdminIo::SYSTEM;

@@ -148,6 +148,27 @@ pub(crate) fn page() -> CleanersPage {
     pg
 }
 
+#[test]
+fn cleaners_ai_suggestions_wait_for_a_tick_and_never_open_a_review() {
+    use sprawl_advisor::llm::agent::ChatEvent;
+    use crate::ask_ai::{Hit as AiHit, Message};
+    let mut pg = page();
+    let part = pg.rows.iter().flat_map(|c| &c.parts).find(|p| {
+        p.findings.iter().any(|&i| pg.auto_takes(pg.report().unwrap(), i))
+    }).unwrap().key.clone();
+    let (tx, _) = pg.ai.fixture(pg.report().unwrap().tree);
+    tx.send(Message::Event(ChatEvent::Suggest {
+        parts: vec![part, "privacy.chrome/cookies".into(), "missing/cache".into()],
+        why: "Try the cache.".into(), reasons: Vec::new(),
+    })).unwrap();
+    assert!(pg.poll_ai());
+    assert!(pg.cleanup.ticked().is_empty());
+    pg.act(&Hit::Ai(AiHit::TickSuggested));
+    assert!(!pg.cleanup.ticked().is_empty());
+    assert!(pg.cleanup.privacy_ticked().is_empty());
+    assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running().is_none());
+}
+
 pub(crate) type Saved = Arc<Mutex<Vec<(Memory, Memory)>>>;
 
 /// A memory writer that keeps what it was asked to write (mine, base), or fails.

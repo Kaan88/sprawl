@@ -54,7 +54,7 @@ pub fn list(provider: Provider, base_url: &str, typed: Option<&str>) -> Result<V
     let typed = typed.map(str::trim).filter(|k| !k.is_empty()).map(str::to_string);
     let (url, headers, sort) = match provider {
         Provider::Anthropic => {
-            let key = typed.or_else(|| config::key(provider)).or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            let key = typed.or_else(|| config::key(provider)).or_else(|| super::env_api_key("ANTHROPIC_API_KEY"))
                 .filter(|k| !k.trim().is_empty()).ok_or("enter an API key first")?;
             ("https://api.anthropic.com/v1/models?limit=1000".to_string(), vec![("x-api-key", key), ("anthropic-version", super::anthropic::VERSION.to_string())], false)
         }

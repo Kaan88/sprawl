@@ -176,13 +176,38 @@ impl Chat for Metered {
     }
 }
 
+thread_local! {
+    static REQUEST_STOP: std::cell::RefCell<Option<Stop>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_request_stop<T>(stop: Stop, request: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Stop>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REQUEST_STOP.with(|flag| flag.replace(self.0.take()));
+        }
+    }
+    let _reset = Reset(REQUEST_STOP.with(|flag| flag.replace(Some(stop))));
+    request()
+}
+
+fn request_gate() -> Result<(), String> {
+    if REQUEST_STOP.with(|flag| flag.borrow().as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))) {
+        return Err(STOPPED.into());
+    }
+    if crate::offline() { return Err(crate::OFFLINE_MSG.into()); }
+    Ok(())
+}
+
 /// POST JSON and read the answer as server-sent events, each `data:` payload going to
 /// `event` as it arrives. Retried like [`post_json`] while nothing has arrived yet.
 pub(crate) fn post_events(url: &str, headers: &[(&str, String)], body: &Value, timeout: Duration, event: &mut dyn FnMut(&str)) -> Result<(), String> {
+    request_gate()?;
     let text = body.to_string();
     log_request(&format!("POST {url} (streamed)"), &text);
     let mut wait = 4;
     for attempt in 0..3 {
+        request_gate()?;
         let mut sse = http::Sse::default();
         let mut got = false;
         let r = http::post_stream(url, headers, text.as_bytes(), timeout, &mut |bytes| {
@@ -241,6 +266,17 @@ pub trait Chat {
 pub type Sink = Box<dyn FnMut(&str)>;
 
 static MCP_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SAVED_KEYS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sprawl Next uses the credentials saved by its provider editor.
+pub fn use_saved_api_keys_only() {
+    SAVED_KEYS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn env_api_key(name: &str) -> Option<String> {
+    if SAVED_KEYS_ONLY.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    std::env::var(name).ok()
+}
 
 /// The program that serves `--mcp` (the app sets it to itself), so Claude Code can be given
 /// Sprawl's tools.
@@ -288,10 +324,12 @@ pub fn clear_request_log() -> std::io::Result<()> {
 
 /// POST JSON and parse the JSON answer. Retries twice on rate limits and server errors.
 pub(crate) fn post_json(url: &str, headers: &[(&str, String)], body: &Value, timeout: Duration) -> Result<Value, String> {
+    request_gate()?;
     let text = body.to_string();
     log_request(&format!("POST {url}"), &text);
     let mut wait = 4;
     for attempt in 0..3 {
+        request_gate()?;
         match http::post(url, headers, text.as_bytes(), timeout) {
             Ok(r) if (200..300).contains(&r.status) => {
                 return serde_json::from_str(&r.body).map_err(|e| format!("the answer isn't JSON ({e}): {}", short(&r.body)));

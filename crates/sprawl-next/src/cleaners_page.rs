@@ -30,8 +30,7 @@
 //! the Advisor; Preview counts what the ticks would remove without removing anything. The
 //! memory and the ticks here are the ones the Advisor uses too (`advisor_page` holds this page).
 //!
-//! Deliberately not here: a wipe, and anything that writes a rule. The AI's pane, the community
-//! fetch and the approval of the AI's cleaners are not wired either.
+//! The Ask the AI pane uses the cleaners' own read and offers suggestions for review.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,6 +54,7 @@ use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
 use sprawl_shell::advisor_report::{analyse, analyse_fixture, FixtureAnalysis, Report};
 use sprawl_shell::cleaners_logic::{status_parts, OwnFailed, UNCLAIMED_MAX, UNCLAIMED_MIN};
+use crate::ask_ai;
 use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
 use sprawl_shell::cleanup_logic::{key, safe_tick_candidate, untickable_in, Cleanup, SelectionContext};
 use sprawl_shell::settings::Settings;
@@ -163,9 +163,10 @@ pub enum Hit {
     Flow(FlowHit),
     /// Preview's Close.
     PreviewClose,
-    /// The details pane's two tabs: Details, and Ask the AI (which says it returns in 2.1).
+    /// The details pane's two tabs.
     PaneDetails,
     PaneAsk,
+    Ai(ask_ai::Hit),
 }
 
 impl From<FlowHit> for Hit {
@@ -532,6 +533,11 @@ pub struct CleanersPage {
     pub side_scroll: f32,
     /// The pane's Ask the AI tab is on show.
     pub ask: bool,
+    pub ai: ask_ai::Pane,
+    pub ai_web: ask_ai::ConsentSession,
+    ai_settings: Settings,
+    ai_out: Option<Took>,
+    ai_count: Option<(u64, ask_ai::Hit)>,
     pub rail_scroll: f32,
     /// The summary's height (and the legend's width it was laid out for) held while a clean-up
     /// runs or its result shows: a read made under the result (at the run's end, after a Put
@@ -632,6 +638,11 @@ impl CleanersPage {
             list_scroll: 0.0,
             side_scroll: 0.0,
             ask: false,
+            ai: ask_ai::Pane::new("Ask about cleaning"),
+            ai_web: ask_ai::ConsentSession::default(),
+            ai_settings: Settings::default(),
+            ai_out: None,
+            ai_count: None,
             rail_scroll: 0.0,
             summary_held: None,
             reveal: false,
@@ -725,6 +736,8 @@ impl CleanersPage {
             return;
         }
         let Some(reader) = self.reader.clone() else { return };
+        self.ai_count = None;
+        self.ai.invalidate(None);
         #[cfg(test)]
         assert!(!self.policy.profile, "a Cleaners test tried live root or exclusion discovery");
         self.own_failed = None;
@@ -2190,8 +2203,9 @@ impl CleanersPage {
                     self.preview_start();
                 }
             }
-            Hit::PaneDetails => self.ask = false,
-            Hit::PaneAsk => self.ask = true,
+            Hit::PaneDetails => { self.ask = false; self.ai.hide_input(); self.side_scroll = 0.0; }
+            Hit::PaneAsk => { self.ask = true; self.side_scroll = 0.0; }
+            Hit::Ai(hit) => self.ai_action(hit),
             Hit::PreviewClose => {
                 self.preview = None;
                 if self.sel == Some(Sel::Preview) {
@@ -2769,6 +2783,9 @@ impl CleanersPage {
     /// privacy cleaners on or off reads the folders again (their profiles are read only while
     /// they are on), and its ticks go (1.0.16's `privacy_settings_changed`).
     pub fn settings(&mut self, settings: &Settings) {
+        self.ai_settings = settings.clone();
+        self.ai_count = None;
+        self.ai.cancel();
         let privacy = settings.bool(sprawl_advisor::privacy::SETTING) == Some(true);
         self.usual_ticks = settings.bool(USUAL_TICKS_KEY) != Some(false);
         self.recycle_on = settings.bool("recycleOwn") != Some(false);
@@ -2942,6 +2959,7 @@ impl Body for CleanersPage {
         self.flow.window_scan = f.scan_id;
         self.shown();
         self.poll();
+        self.poll_ai();
         self.preview_poll();
         self.sync_flow();
         self.poll_flow();
@@ -2954,7 +2972,7 @@ impl Body for CleanersPage {
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
         self.scanning = f.scanning;
         self.flow.window_scan = f.scan_id;
-        if self.poll() | self.preview_poll() | self.poll_flow() {
+        if self.poll() | self.preview_poll() | self.poll_flow() | self.poll_ai() {
             cx.request_redraw_all();
         }
         // the review sheet takes the wheel, the keys and the presses it must hold while it is open
@@ -2964,6 +2982,15 @@ impl Body for CleanersPage {
             }
             return Took::Used;
         }
+        let ai_input = self.ask && self.cleanup.done().is_none() && self.cleanup.running().is_none();
+        if let Some(send) = ai_input.then(|| self.ai.input_event(cx, event, f.focused)).flatten() {
+            self.goal_focused = false;
+            if send { self.ai_action(ask_ai::Hit::Send); }
+            self.touch();
+            cx.request_redraw_all();
+            return self.ai_out.take().unwrap_or(Took::Used);
+        }
+        if matches!(event, Event::Press { .. }) { self.ai.focused = false; }
         // the goal box has its own keys, caret, menu and input method while it has the
         // keyboard, and a press on it
         let on_box = matches!(event, Event::Press { x, y, .. } if self.geo.goal.contains(*x, *y));
@@ -3004,7 +3031,7 @@ impl Body for CleanersPage {
         if changed {
             cx.request_redraw_all();
         }
-        if took { Took::Used } else { Took::Unused }
+        self.ai_out.take().unwrap_or(if took { Took::Used } else { Took::Unused })
     }
 
     fn leave(&mut self) {
@@ -3015,6 +3042,7 @@ impl Body for CleanersPage {
     }
 
     fn hide(&mut self) {
+        self.ai.hide_input();
         self.let_go();
         self.hover = None;
         self.goal_input.close_menu();
@@ -3038,7 +3066,7 @@ impl Body for CleanersPage {
     }
 
     fn settle(&mut self) -> bool {
-        self.poll()
+        self.poll() | self.poll_ai()
     }
 
     fn stamp(&self) -> u64 {
@@ -3089,31 +3117,33 @@ impl Body for CleanersPage {
     }
 
     fn menu_open(&self) -> bool {
-        self.goal_input.menu_open()
+        self.goal_input.menu_open() || self.ai.input.menu_open()
     }
 
     fn menu_bounds(&self) -> Option<Rect> {
-        self.goal_input.edit_menu_bounds()
+        self.ai.input.edit_menu_bounds().or_else(|| self.goal_input.edit_menu_bounds())
     }
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
         self.goal_input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
+        self.ai.input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
     }
 
     fn typing(&self) -> Option<Rect> {
-        (self.goal_focused && self.geo.goal.w > 0.0).then_some(self.geo.goal)
+        self.ai.typing().or_else(|| (self.goal_focused && self.geo.goal.w > 0.0).then_some(self.geo.goal))
     }
 
     fn caret(&mut self, anim: &mut Animator, blink: Option<Duration>, focused: bool) -> bool {
+        if self.ai.typing().is_some() { return self.ai.caret(anim, blink, focused); }
         self.goal.field_mut().blink_caret(anim, GOAL_CARET, blink, focused && self.goal_focused)
     }
 
     fn ime_rect(&self) -> Option<Rect> {
-        self.goal_ime()
+        self.ai.ime_rect().or_else(|| self.goal_ime())
     }
 
     fn owns_timer(&self, name: &str) -> bool {
-        matches!(name, GOAL_TIMER | PROCS_TIMER)
+        matches!(name, GOAL_TIMER | PROCS_TIMER | ask_ai::TIMER)
     }
 
     fn redraw_timer(&self) -> Option<(&'static str, Instant)> {
@@ -3134,6 +3164,7 @@ impl Body for CleanersPage {
     }
 
     fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
+        if name == ask_ai::TIMER { return self.ai.timer(cx); }
         self.goal_timer(name, |goal, input, rect| goal.on_timer(cx, input, rect, name))
     }
 
@@ -3144,6 +3175,8 @@ impl Body for CleanersPage {
         Ok(None)
     }
 }
+
+mod ai;
 
 #[cfg(test)]
 #[path = "cleaners_page_tests.rs"]

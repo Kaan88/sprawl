@@ -131,6 +131,8 @@ pub enum Took {
     /// The body took it, and asks the window to show something on the map and the tree (the
     /// Advisor's Show in Tree, and Growth's History and Tideline).
     Map(MapAsk),
+    AiSetup,
+    AiFilter(String),
 }
 
 /// A change of the Advisor's Keep list asked for in Settings: Add of a typed path, Remove of a
