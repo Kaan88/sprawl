@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use sprawl_core::compact::{CompactIndex, SortBy};
@@ -70,8 +70,6 @@ pub struct Place {
     pub read_since: Option<Instant>,
     /// When a live read finished, for checking an off-scan folder's modified time.
     pub read_at: Option<SystemTime>,
-    /// Old rows whose paths Sprawl moved after this index was read.
-    pub omitted: Vec<std::ops::Range<u32>>,
     /// Folders the read could not open.
     pub errors: u64,
     /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
@@ -82,6 +80,41 @@ pub struct Place {
     pub slot: Option<usize>,
     /// For the scan on screen: its tree and the node of each item.
     pub nodes: Option<Nodes>,
+    /// Subtrees omitted after a verified rename or confirmed deletion.
+    pub gone: Vec<std::ops::Range<u32>>,
+}
+
+pub(crate) struct Gone {
+    pub(crate) ix: Arc<CompactIndex>,
+    pub(crate) ranges: Vec<std::ops::Range<u32>>,
+}
+
+/// Find absent names in the indexes that existed when the Delete started, off the window thread.
+pub(crate) fn gone_ranges(places: &[Arc<Place>], paths: &[PathBuf]) -> Vec<Gone> {
+    places.iter().filter(|place| !place.scan).filter_map(|place| {
+        let ranges: Vec<_> = paths.iter().filter_map(|path| {
+            gone_range(&place.ix, path)
+        }).collect();
+        (!ranges.is_empty()).then(|| Gone { ix: place.ix.clone(), ranges })
+    }).collect()
+}
+
+fn gone_range(ix: &CompactIndex, path: &Path) -> Option<std::ops::Range<u32>> {
+    if ix.root_path().starts_with(path) {
+        return ix.subtree(0);
+    }
+    let rel = path.strip_prefix(ix.root_path()).ok()?;
+    let mut id = 0;
+    for name in rel.iter() {
+        let mut child = id + 1;
+        loop {
+            if child as usize >= ix.len() || ix.parent(child) != Some(id) { return None; }
+            if std::ffi::OsStr::new(&*ix.name(child)) == name { break; }
+            child = ix.subtree(child)?.end;
+        }
+        id = child;
+    }
+    ix.subtree(id)
 }
 
 impl Place {
@@ -106,12 +139,12 @@ impl Place {
             saved: p.as_of,
             read_since: None,
             read_at: Some(p.read_at),
-            omitted: Vec::new(),
             errors: p.errors,
             scan: false,
             exts: Vec::new(),
             slot: Some(k),
             nodes: None,
+            gone: Vec::new(),
         }
     }
 
@@ -132,7 +165,7 @@ pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = super::scan_folder(folder, &progress).map_err(|e| e.to_string())?;
     let ix = CompactIndex::build_live_until(&tree, || true).expect("an uncancelled index build completes");
-    Ok(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), omitted: Vec::new(), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
+    Ok(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new() })
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.
@@ -151,7 +184,7 @@ pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place
 pub fn of_scan_with_roots(tree: Arc<Tree>, scan_roots: Vec<String>, wanted: impl Fn() -> bool) -> Option<Place> {
     let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
-    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, read_at: None, omitted: Vec::new(), errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }) })
+    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, read_at: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }), gone: Vec::new() })
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
@@ -220,6 +253,8 @@ pub struct Hits {
     /// (place, item) in the sort order: the scan's matches all, the other places' at most the
     /// Search tab's cap (`searchMaxHits`).
     pub rows: Vec<(u32, u32)>,
+    /// Cached only if a mutation asks for row membership. Published rows are immutable.
+    pub(crate) listed: OnceLock<std::collections::HashSet<(u32, u32)>>,
     /// The rows listed: files, folders, and the files' bytes (1.0.16's count line counts these).
     pub files: u64,
     pub folders: u64,
@@ -237,6 +272,9 @@ pub struct Hits {
 }
 
 impl Hits {
+    pub(crate) fn listed(&self) -> &std::collections::HashSet<(u32, u32)> {
+        self.listed.get_or_init(|| self.rows.iter().copied().collect())
+    }
     /// The rows listed.
     pub fn total(&self) -> u64 {
         self.files + self.folders
@@ -426,7 +464,7 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
         if cancel.stop("overlap") {
             return None;
         }
-        let mut covered = p.omitted.clone();
+        let mut covered = p.gone.clone();
         if !p.scan {
             for cur in cur {
                 covered.extend(sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))?);
@@ -504,6 +542,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn l1_gone_ranges_follow_exact_case_and_depth_beyond_the_display_cap() {
+        let mut names = vec![("Foo", 0, 0, true), ("foo", 0, 0, true)];
+        for parent in 2..262 {
+            names.push(("d", parent, 0, true));
+        }
+        names.push(("leaf.bin", 262, 1, false));
+        names.push(("sibling.bin", 2, 1, false));
+        let mut tree = crate::listing::tests::tree_of(&names);
+        tree.root_path = r"C:\fixture".into();
+        let ix = CompactIndex::build(&tree);
+        let path = tree.root_path.join("foo").join(["d"; 260].join("\\"));
+        let range = gone_range(&ix, &path).expect("exact lowercase root and deep directory");
+        assert_eq!(range.len(), 2);
+        assert_eq!(ix.path_of(range.start), path);
+        assert_eq!(ix.name(range.end - 1), "leaf.bin");
+        assert!(gone_range(&ix, &tree.root_path.join("FOO")).is_none(), "keep ambiguous case spellings");
+    }
+
+    #[test]
     fn a_startup_folder_keeps_the_stamp_taken_while_reading_it() {
         use sprawl_shell::drives::VolumeStamp;
         let stamp = VolumeStamp { root: r"D:\".into(), identity: Some((9, "fixture".into())), network: None };
@@ -533,8 +590,7 @@ mod tests {
             saved: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
             read_since: None,
             read_at: None,
-            omitted: Vec::new(),
-            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
+            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new(),
         });
         for (a, b, expected) in [(1, 2, "new.bin"), (2, 1, "old.bin")] {
             let (outer, inner) = (saved(&outer, a), saved(&inner, b));
@@ -558,8 +614,7 @@ mod tests {
             saved: time.map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)),
             read_since: None,
             read_at: None,
-            omitted: Vec::new(),
-            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
+            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new(),
         })
     }
 

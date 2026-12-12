@@ -529,7 +529,7 @@ impl Next {
         for place in &mut self.page.places {
             if !place.scan && place.slot.is_none() && place.saved.is_none() {
                 if let Some(range) = range(&place.ix) {
-                    Arc::make_mut(place).omitted.push(range);
+                    Arc::make_mut(place).gone.push(range);
                 }
             }
         }
@@ -1314,7 +1314,7 @@ mod tests {
     #[test]
     fn the_ordinal_and_exact_spelling_omit_only_the_renamed_case_variant() {
         let dir = temp();
-        let mut tree = crate::listing::tests::tree_of(&[("A.txt", 0, 1, false), ("a.txt", 0, 2, false)]);
+        let mut tree = crate::listing::tests::tree_of(&[("A.txt", 0, 1, false), ("a.txt", 0, 2, false), ("deleted.txt", 0, 3, false)]);
         tree.root_path = dir.path().into();
         let first = Arc::new(CompactIndex::build(&tree));
         let second = Arc::new(CompactIndex::build(&tree));
@@ -1322,7 +1322,7 @@ mod tests {
         assert_eq!(first.name(2), "a.txt");
         let mut place = find::scan(dir.path(), &[]).unwrap();
         place.ix = first.clone();
-        let (mut next, _) = in_search(place, None, "ext:txt");
+        let (mut next, jobs) = in_search(place, None, "ext:txt");
         let other = Place { ix: second, ..(*next.page.places[0]).clone() };
         next.page.places.push(Arc::new(other));
         let target = Target {
@@ -1331,9 +1331,14 @@ mod tests {
         };
         next.omit_renamed_results(&target);
         for place in &next.page.places {
-            assert_eq!(place.omitted.len(), 1);
-            assert_eq!(place.omitted[0], 2..3);
+            assert_eq!(place.gone.len(), 1);
+            assert_eq!(place.gone[0], 2..3);
         }
+        let gone = find::gone_ranges(&next.page.places, &[dir.path().join("deleted.txt")]);
+        next.forget_gone_search_results(&gone);
+        assert!(answer(&mut next, &jobs));
+        assert_eq!(next.page.paths_of(&next.page.hits.rows, 10), [dir.path().join("A.txt")]);
+        assert_eq!(next.page.hits.rows.len(), 1, "both mutation results are omitted");
     }
 
     #[test]

@@ -364,7 +364,7 @@ impl Next {
         self.watch_mutation_rereads(cx);
     }
 
-    pub(super) fn record_mutation(&mut self, now: Instant, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
+    pub(crate) fn record_mutation(&mut self, now: Instant, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
         let area = Area::Paths(areas.iter().map(|area| search_places::norm(area)).collect());
         self.record_mutation_area(now, targets, area, uncertain);
     }
@@ -424,10 +424,7 @@ impl Next {
 
     pub(super) fn poll_mutation_rereads(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = Instant::now();
-        if self.page.rereads.busy() && self.file_op_refusal(crate::advisor_page::WHY_MENU_BUSY).is_some() {
-            self.page.rereads.supersede(now);
-            self.page.touch();
-        }
+        self.supersede_rereads_for_file_op(now);
         if self.page.rereads.finish_fences(now) {
             self.page.touch();
         }
@@ -437,6 +434,16 @@ impl Next {
         self.page.rereads.start_due(now);
         self.clear_mutation_wait_note();
         self.watch_mutation_rereads(cx);
+    }
+
+    pub(crate) fn supersede_rereads_for_file_op(&mut self, now: Instant) {
+        // Other-place Delete refuses overlap with the displayed scan and checks Search
+        // freshness again if a pending reread publishes a new answer.
+        let external_delete = self.page.deleting.run.as_ref().is_some_and(|run| run.other.is_some());
+        if !external_delete && self.page.rereads.busy() && self.file_op_refusal(crate::advisor_page::WHY_MENU_BUSY).is_some() {
+            self.page.rereads.supersede(now);
+            self.page.touch();
+        }
     }
 
     pub(super) fn clear_mutation_wait_note(&mut self) {

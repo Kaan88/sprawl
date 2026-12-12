@@ -5,8 +5,8 @@
 //! the box are Sprawl's own ([`sprawl_shell::search_query`]), and the box always holds the real
 //! query: a chip is lit from the words in it and never from a state of its own.
 //!
-//! Overwrite is restricted to Tree View and File View. Delete of the current scan's results
-//! runs through `deleting.rs`.
+//! Search's deletion routes are in `deleting.rs` and `search_delete.rs`.
+//! Overwrite is restricted to Tree View and File View.
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
@@ -134,10 +134,6 @@ pub enum Anchor {
     Saved,
     Scope,
 }
-
-/// A Delete of Search's results from other drives or saved scans (1.0.16's `search_delete.rs`):
-/// its own route, with its own checks, returns in 2.1; nothing is deleted.
-pub const NOT_HERE_OTHER_DELETE: &str = sprawl_shell::later::OTHER_PLACE_DELETE;
 
 /// The controls' state.
 #[derive(Default)]
