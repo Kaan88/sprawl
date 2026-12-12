@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
+use mdshared_ui::controls::button::{self, Kind};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::host::KeyPress;
 use mdshared_ui::keys::KeyName;
@@ -25,6 +26,7 @@ pub enum Action {
     Drive(usize),
     Folder,
     Recent(usize),
+    RestartAdmin,
     Earlier,
     More,
 }
@@ -49,12 +51,14 @@ pub struct Welcome {
     first: usize,
     local: LocalVolumes,
     pub focused: Option<Action>,
+    show_admin: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Row {
     Cards(usize),
     Recent(usize),
+    Admin,
 }
 
 impl Row {
@@ -63,11 +67,16 @@ impl Row {
             Row::Cards(_) => CARD_H + GAP,
             Row::Recent(0) => RECENT_H + 19.0,
             Row::Recent(_) => RECENT_H,
+            Row::Admin => 60.0,
         }
     }
 }
 
 impl Welcome {
+    pub(crate) fn set_admin_prompt(&mut self, can_restart: bool, elevated: bool) {
+        self.show_admin = can_restart && !elevated;
+    }
+
     pub fn load(inventory: DriveInventory) -> Self {
         Self::load_with(inventory, &facts::recent(), sprawl_shell::drives::disk_space, |p| sprawl_core::local::directory(p).is_ok())
     }
@@ -159,7 +168,7 @@ impl Welcome {
         let cols = ((width + GAP) / (CARD_W + GAP)).floor().max(1.0) as usize;
         let cards = self.drives.len() + 1;
         let rows: Vec<_> = (0..cards.div_ceil(cols)).map(Row::Cards)
-            .chain((0..self.recent.len()).map(Row::Recent)).collect();
+            .chain((0..self.recent.len()).map(Row::Recent)).chain(self.show_admin.then_some(Row::Admin)).collect();
         let mut y = top + if pane.h < 350.0 { 55.0 } else { 63.0 };
         let total: f32 = rows.iter().map(|r| r.height()).sum();
         let scrolls = y + total > bottom;
@@ -201,6 +210,19 @@ impl Welcome {
                     p.text(Face::Ui, 12.0, rect.x + 40.0 + path_w, rect.cy(), &crate::listing::size(*bytes), pal.muted, 82.0);
                     p.text(Face::Ui, 12.0, rect.right() - 106.0, rect.cy(), &facts::ago(*at, now), pal.muted, 102.0);
                 }
+                Row::Admin => {
+                    let action = Action::RestartAdmin;
+                    let label = "Restart as administrator";
+                    let button_w = button::width(p, label, Kind::Secondary);
+                    let rect = Rect::new(left + width.min(780.0) - button_w, y + 12.0, button_w, 30.0);
+                    p.paragraph_wrapped(Face::Ui, 12.0, left, y + 10.0, rect.x - left - 12.0,
+                        "As administrator, Sprawl reads a whole NTFS drive's file table directly: a full drive in seconds instead of minutes.", pal.muted, Wrap::Anywhere);
+                    button::draw(p, pal, rect, label, Kind::Secondary, button::Look {
+                        focused: self.focused == Some(action), hovered: hover == Some(Hover::Welcome(action)), pressed: pressed == Some(Hover::Welcome(action)),
+                        ..button::Look::default()
+                    });
+                    self.hits.push((action, rect));
+                }
             }
             y += row.height();
         }
@@ -215,6 +237,30 @@ impl Welcome {
     }
     fn outline(&self, action: Action, ink: &Ink, pal: &Palette) -> Rgb {
         if self.focused == Some(action) { ink.link } else { pal.line }
+    }
+}
+
+#[test]
+fn welcome_offers_the_administrator_restart_to_mouse_and_keyboard_only_when_eligible() {
+    use mdshared_ui::gfx::Gfx;
+    let mut pg = Welcome::default();
+    let (pal, ink) = crate::look::page_colors(true, false);
+    let mut gfx = Gfx::new();
+    let mut bitmap = mdshared_text::Bitmap::new(900, 500);
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let pane = Rect::new(0.0, 0.0, 900.0, 500.0);
+    let key = |name| KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false };
+    for (can_restart, elevated) in [(false, false), (true, true), (true, false)] {
+        pg.set_admin_prompt(can_restart, elevated);
+        pg.paint(&mut painter, pane, &pal, &ink, None, None);
+        let admin = pg.hits.iter().find_map(|&(action, rect)| (action == Action::RestartAdmin).then_some(rect));
+        assert_eq!(admin.is_some(), can_restart && !elevated);
+        if let Some(rect) = admin {
+            assert_eq!(pg.target(pane, rect.cx(), rect.cy()), Some(Action::RestartAdmin));
+            assert!(matches!(pg.key(pane, &key(KeyName::Tab)), Some(KeyAction::Move)));
+            assert!(matches!(pg.key(pane, &key(KeyName::Tab)), Some(KeyAction::Move)));
+            assert!(matches!(pg.key(pane, &key(KeyName::Enter)), Some(KeyAction::Activate(Action::RestartAdmin))));
+        }
     }
 }
 

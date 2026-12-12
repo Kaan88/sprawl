@@ -74,6 +74,8 @@ pub trait World {
     fn keeps_reader(&self) -> sprawl_shell::cleanup_logic::KeepsRead;
     /// The programs running now (None: Windows couldn't say).
     fn procs(&self) -> Option<HashSet<String>>;
+    /// Whether the community definitions reviewed for this run are still enabled on disk.
+    fn community_current(&self, _reviewed: &[&sprawl_advisor::cleaners::CleanerDef]) -> bool { false }
     /// A privacy part as the executor's own preview reads it now, counted in the reviewed
     /// selection `sel` (its plan, its Keep list) as WinUI's confirmation reads it: its exact
     /// files, the rows a database edit would take out, why it is held when that can be said
@@ -116,6 +118,15 @@ impl World for Live {
 
     fn privacy_setting_on(&self) -> bool {
         sprawl_shell::settings::Settings::disk_enabled(sprawl_advisor::privacy::SETTING)
+    }
+
+    fn community_current(&self, reviewed: &[&sprawl_advisor::cleaners::CleanerDef]) -> bool {
+        let settings = sprawl_shell::settings::Settings::load();
+        if settings.unreadable().is_some() { return false; }
+        let Ok(memory) = Memory::load_app() else { return false; };
+        let prefs = crate::community_downloads::Preferences::read(&settings);
+        let current = sprawl_advisor::community::catalogue(&memory.community_packs_off);
+        crate::community_downloads::selection_current(prefs, &memory, reviewed, &current)
     }
 
     fn elevated_risk(&self, command: &str) -> Option<String> {
@@ -631,6 +642,14 @@ pub fn prepare(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShow
     // A command held back on screen cannot become runnable behind that review, even if
     // another instance removed a protection. The executor also checks current protections.
     let (picked, mut held) = c.shown_as_runnable(picked);
+    let community: Option<Vec<_>> = picked.iter().filter_map(|(_, f)| match &f.source {
+        Source::Rule(id) if sprawl_advisor::community::is_community(id) => Some(id),
+        _ => None,
+    }).map(|id| sprawl_advisor::cleaners::part_of(&a.report.catalogue, id).map(|(def, _)| def)).collect();
+    if community.is_none_or(|defs| !defs.is_empty() && !world.community_current(&defs)) {
+        c.close_review();
+        return Err(Refusal::Owed);
+    }
     let needs_ok = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
     if needs_ok && !c.own_ok() {
         return Err(Refusal::OwnConsent);

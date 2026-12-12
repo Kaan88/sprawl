@@ -149,7 +149,7 @@ fn chat_inner(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, f
         events(ChatEvent::Failed("AI is off. Choose a provider with Set up AI.".into()));
         return;
     }
-    let model = if cfg.model.trim().is_empty() { cfg.provider.default_model().to_string() } else { cfg.model.trim().to_string() };
+    let model = cfg.model_for_request().to_string();
     events(ChatEvent::Progress("Reading the scan...".into()));
     let mut facts = Facts::gather();
     facts.attach_usage(tree);
@@ -182,7 +182,7 @@ fn chat_inner(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, f
         let c: Box<dyn Chat> = match cfg.provider {
             Provider::Off => return Err("AI is off".into()),
             Provider::Anthropic => {
-                let key = config::key(Provider::Anthropic).or_else(|| super::env_api_key("ANTHROPIC_API_KEY")).filter(|k| !k.trim().is_empty());
+                let key = anthropic_key()?;
                 Box::new(Anthropic::new(key.ok_or("No Anthropic API key. Add one in Options > AI setup.")?, &model, system, opening.clone(), &specs).with_effort(effort.clone()))
             }
             Provider::OpenAi => Box::new(OpenAi::new(&cfg.base_url, openai_key(&cfg.base_url)?, &model, system, opening.clone(), &specs).with_effort(effort.clone())),
@@ -517,7 +517,7 @@ fn open(cfg: &AiConfig, model: &str, report: &str, mode: &Mode, stop: &Stop) -> 
     Ok(match cfg.provider {
         Provider::Off => return Err("AI is off. Choose a provider in Options > AI setup.".into()),
         Provider::Anthropic => {
-            let key = config::key(Provider::Anthropic).or_else(|| super::env_api_key("ANTHROPIC_API_KEY")).filter(|k| !k.trim().is_empty());
+            let key = anthropic_key()?;
             let key = key.ok_or("No Anthropic API key. Add one in Options > AI setup.")?;
             Box::new(Anthropic::new(key, model, system, first, &tools).with_effort(effort))
         }
@@ -678,9 +678,7 @@ fn named(p: Provider, model: &str) -> String {
 fn one_shot(cfg: &AiConfig, model: &str, system: &str, text: String, stop: &Stop, usage: &Rc<RefCell<Usage>>) -> Option<String> {
     let effort = super::effort::pick(cfg, model);
     let chat: Result<Box<dyn Chat>, String> = match cfg.provider {
-        Provider::Anthropic => config::key(Provider::Anthropic)
-            .or_else(|| super::env_api_key("ANTHROPIC_API_KEY"))
-            .filter(|k| !k.trim().is_empty())
+        Provider::Anthropic => anthropic_key().ok().flatten()
             .map(|k| Box::new(Anthropic::new(k, model, system.into(), text.clone(), &[]).with_effort(effort.clone())) as Box<dyn Chat>)
             .ok_or_else(|| "no key".to_string()),
         Provider::OpenAi => openai_key(&cfg.base_url).map(|k| Box::new(OpenAi::new(&cfg.base_url, k, model, system.into(), text.clone(), &[]).with_effort(effort.clone())) as Box<dyn Chat>),
@@ -778,15 +776,31 @@ fn server(host: &str, secure: bool, port: u16) -> String {
 /// recorded: the host of the saved address); no key ever goes over plain http to another machine.
 pub(crate) fn openai_key(base_url: &str) -> Result<Option<String>, String> {
     let host = host_of(base_url);
-    let (saved, bound) = match host.as_deref().and_then(config::key_for_host) {
+    let unreadable = |_| "Couldn't read the saved API key from Windows Credential Manager.";
+    let host_key = host.as_deref().map(config::read_key_for_host).transpose().map_err(unreadable)?.flatten();
+    let (saved, bound) = match host_key {
         // the key saved for this server
         Some(k) => (Some(k), host),
         // the single key of before, for the host it was saved for
         // (a key from before hosts were recorded had its host written once at start:
         // `config::record_key_host`; with none, it goes nowhere)
-        None => (config::key(Provider::OpenAi).filter(|k| !k.trim().is_empty()), config::key_host(Provider::OpenAi)),
+        None => {
+            let bound = config::read_key_host(Provider::OpenAi).map_err(unreadable)?;
+            let saved = if bound.as_deref().zip(host.as_deref()).is_some_and(|(bound, host)| bound.eq_ignore_ascii_case(host)) {
+                config::read_key(Provider::OpenAi).map_err(unreadable)?.filter(|k| !k.trim().is_empty())
+            } else {
+                None
+            };
+            (saved, bound)
+        }
     };
     key_for(base_url, saved, bound, super::env_api_key("OPENAI_API_KEY"))
+}
+
+pub(crate) fn anthropic_key() -> Result<Option<String>, String> {
+    config::read_key(Provider::Anthropic)
+        .map(|key| key.or_else(|| super::env_api_key("ANTHROPIC_API_KEY")).filter(|k| !k.trim().is_empty()))
+        .map_err(|_| "Couldn't read the saved API key from Windows Credential Manager.".into())
 }
 
 /// A key is saved that would go to the OpenAI-compatible server at `base_url`.
@@ -844,7 +858,7 @@ fn run_inner(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, al
     if tree.method == sprawl_core::ScanMethod::Csv {
         return Err("This view came from a CSV file. Scan the folder to get advice.".into());
     }
-    let model = if cfg.model.trim().is_empty() { cfg.provider.default_model().to_string() } else { cfg.model.trim().to_string() };
+    let model = cfg.model_for_request().to_string();
     progress("Gathering what Windows knows about your apps".into());
     let mut facts = Facts::gather();
     facts.attach_usage(tree);

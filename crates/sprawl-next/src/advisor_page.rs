@@ -228,6 +228,7 @@ pub enum Hit {
     /// pattern).
     Undo(String),
     ForgetLearning,
+    CopyMcpSetup,
     KeptShow,
     MemShow,
     Pref,
@@ -479,7 +480,6 @@ pub struct AdvisorPage {
     /// The pane's Ask the AI tab is on show.
     pub ask: bool,
     pub ai: ask_ai::Pane,
-    ai_settings: Settings,
     ai_out: Option<Took>,
     ai_finding_keys: Vec<String>,
     checked_rules_gen: Option<u64>,
@@ -558,6 +558,11 @@ pub struct AdvisorPage {
     pub geo: Geo,
     pointer: (f32, f32),
     rev: u64,
+    /// A real window also takes in reports for the MCP bridge while this tab is hidden.
+    mcp_live: bool,
+    report_revision: u64,
+    analysis_done: Option<Receiver<()>>,
+    analysis_pending: bool,
     /// The window asked to close while a clean-up ran: it closes when the clean-up has stopped.
     close_after: bool,
     /// The window was asked to close while an uncompress ran: it closes once that has ended,
@@ -626,7 +631,6 @@ impl AdvisorPage {
             sel: None,
             ask: false,
             ai: ask_ai::Pane::new("Ask about this scan"),
-            ai_settings: Settings::default(),
             ai_out: None,
             ai_finding_keys: Vec::new(),
             checked_rules_gen: None,
@@ -676,6 +680,10 @@ impl AdvisorPage {
             geo: Geo::default(),
             pointer: (0.0, 0.0),
             rev: 0,
+            mcp_live: false,
+            report_revision: 0,
+            analysis_done: None,
+            analysis_pending: false,
             close_after: false,
             close_after_uncompress: false,
             window_said: None,
@@ -753,6 +761,9 @@ impl AdvisorPage {
         };
         let unblocked = self.blocked.is_some() && blocked.is_none();
         if blocked != self.blocked {
+            if blocked.is_some() && self.sheet_open() {
+                self.flow_act(FlowHit::Back);
+            }
             self.blocked = blocked;
             // an analysis begun before a filter came on is dropped: it would install advice
             // under the filter
@@ -761,9 +772,9 @@ impl AdvisorPage {
                 if let Some(a) = self.analysing.take() {
                     a.progress.cancel();
                 }
+                self.analysis_pending = false;
                 self.dupes = None;
                 self.dupes_ready = None;
-                self.extras = None;
             }
             self.forget_rows();
             self.touch();
@@ -793,7 +804,10 @@ impl AdvisorPage {
         self.dupes = None;
         self.dupes_ready = None;
         self.dupes_note = None;
-        self.extras = None;
+        if let Some(extras) = self.extras.take() {
+            extras.progress.cancel();
+        }
+        self.analysis_pending = false;
         self.growth_lens = None;
         self.goal_options = false;
         self.growth_done = false;
@@ -818,12 +832,19 @@ impl AdvisorPage {
         // a search or a read for the report that is replaced ends with it
         self.dupes = None;
         self.dupes_ready = None;
-        self.extras = None;
+        if let Some(extras) = self.extras.take() {
+            extras.progress.cancel();
+        }
+        if !self.analysis_idle() {
+            self.analysis_pending = true;
+            return;
+        }
+        self.analysis_pending = false;
         self.gen += 1;
         let gen = self.gen;
-        let (memory, profile) = {
+        let (memory, profile, community_choice) = {
             let cl = self.cl.borrow();
-            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy.profile)
+            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy.profile, cl.community_prefs.choice)
         };
         let load = self.load_memory;
         let progress = Progress::new();
@@ -832,13 +853,16 @@ impl AdvisorPage {
         let (t2, p2, p3) = (tree.clone(), progress.clone(), progress);
         let (picture, began) = (self.picture, self.began.unwrap_or_else(SystemTime::now));
         let job = move || {
-            let (loaded, memory) = match memory {
+            let (loaded, mut memory) = match memory {
                 Some(m) => (None, m),
                 None => match load() {
                     Ok(m) => (Some(Ok(m.clone())), m),
                     Err(e) => (Some(Err(e)), Memory::fresh()),
                 },
             };
+            if let Some(on) = community_choice {
+                memory.community_off = !on;
+            }
             // the rules this report is made with: the memory's it was made from (read here on
             // the first report, which can be newer than the page's)
             let rules_gen = memory.rules_gen;
@@ -878,18 +902,25 @@ impl AdvisorPage {
         if self.picture {
             job();
         } else {
-            std::thread::spawn(job);
+            let (done, finished) = channel();
+            self.analysis_done = Some(finished);
+            std::thread::spawn(move || {
+                sprawl_shell::advisor_logic::caught(job);
+                let _ = done.send(());
+                crate::views_body::wake();
+            });
         }
         self.analysing = Some(Analysing { progress: p3, rx, extras: erx, tree });
         self.touch();
     }
 
-    /// The report, when it is made: its ticks set (1.0.16's `cleanup_defaults`) and the "up
-    /// to" items counted. Taken only while the tab is on screen: a report made while another
-    /// tab shows waits, so it never rebinds the ticks under that tab's review. True when
-    /// something changed.
+    /// Take in a report for the visible Advisor or the live bridge. Bind ticks and count the
+    /// "up to" items when the Advisor is shown, so an off-screen report leaves other tabs' ticks alone.
     pub fn poll_analysis(&mut self) -> bool {
-        if !self.visible {
+        if self.analysis_idle() && self.analysis_pending && !self.scanning && self.blocked.is_none() {
+            self.start_analysis();
+        }
+        if !self.visible && !self.mcp_live {
             return false;
         }
         let Some(a) = &self.analysing else { return false };
@@ -926,9 +957,19 @@ impl AdvisorPage {
         }
         if self.report.is_some() {
             self.ticks_owed = true;
-            self.bind_report_ticks();
+            if self.visible {
+                self.bind_report_ticks();
+            }
         }
         self.touch();
+        true
+    }
+
+    fn analysis_idle(&mut self) -> bool {
+        if self.analysis_done.as_ref().is_some_and(|done| matches!(done.try_recv(), Err(TryRecvError::Empty))) {
+            return false;
+        }
+        self.analysis_done = None;
         true
     }
 
@@ -1037,7 +1078,7 @@ impl AdvisorPage {
 
     /// The report is being made.
     pub fn analysing(&self) -> bool {
-        self.analysing.is_some()
+        self.analysing.is_some() || self.analysis_pending
     }
 
     // ---- the groups ------------------------------------------------------------------------
@@ -1503,6 +1544,7 @@ impl AdvisorPage {
             Hit::ManageLibrary => self.manage_library(),
             Hit::Undo(k) => self.undo_kept(&k),
             Hit::ForgetLearning => self.forget_learning(),
+            Hit::CopyMcpSetup => self.copy_mcp_setup(mdshared_ui::platform::set_clipboard_text),
             Hit::KeptShow => self.show_kept = !self.show_kept,
             Hit::MemShow => self.show_memory = !self.show_memory,
             Hit::QuietShow => self.show_quiet = !self.show_quiet,
@@ -1982,6 +2024,7 @@ impl AdvisorPage {
         let world = self.world();
         let count = self.counts_live();
         let mut cl = self.cl.borrow_mut();
+        b.redraw |= cl.community_poll();
         b.redraw |= cl.poll_flow();
         // a count owed while the ticks are bound to the Advisor's report: made for it
         b.redraw |= self.make_owed_count(&mut cl, &*world, count);
@@ -2648,6 +2691,7 @@ impl AdvisorPage {
     /// owed after a Put back made again.
     fn settle_shown(&mut self, f: &Frame) -> bool {
         self.visible = true;
+        self.cl.borrow_mut().community_visit();
         let (whole, began, scanning, filtered) = frame_scan(f);
         self.scan(whole, began, scanning, filtered);
         self.cl.borrow_mut().flow.window_scan = f.scan_id;
@@ -2685,6 +2729,48 @@ impl Body for AdvisorPage {
 
     fn map_advice(&self) -> Option<(&Arc<Tree>, &Report)> {
         Some((self.analysed.as_ref()?, self.report.as_ref()?))
+    }
+
+    fn program_folders_changed(&mut self) -> bool {
+        if self.sheet_open() {
+            self.flow_act(FlowHit::Back);
+        }
+        self.report = None;
+        self.analysed = None;
+        self.cached = Cached::default();
+        self.forget_rows();
+        if let Some(a) = self.analysing.take() { a.progress.cancel(); }
+        if let Some(extras) = self.extras.take() { extras.progress.cancel(); }
+        if !self.scanning { self.start_analysis(); }
+        self.touch();
+        true
+    }
+
+    fn publish_mcp(&mut self, bridge: &mut crate::mcp_bridge::Bridge, display: &crate::mcp_bridge::Display<'_>) {
+        self.mcp_live = true;
+        self.scan(display.tree, display.began, display.scanning, display.filtered);
+        let mut cl = self.cl.borrow_mut();
+        let own = use_cleaners_read(display, cl.own.is_some(), || cl.roots_all().0);
+        let (tree, began, report) = if own {
+            match &cl.own {
+                Some(own) => (Some(&own.tree), Some(own.began), Some(&own.report)),
+                None => (None, None, None),
+            }
+        } else {
+            let report = self.map_advice().filter(|(source, _)| {
+                !display.scanning && !self.analysing() && self.blocked.is_none()
+                    && display.tree.is_some_and(|tree| Arc::ptr_eq(source, tree))
+            }).map(|(_, report)| report);
+            (display.tree, display.began, report)
+        };
+        let memory_revision = cl.mcp_memory_revision();
+        let revision = if own { cl.mcp_report_revision() } else { self.report_revision };
+        let report = report.map(|r| {
+            let cleaners = bridge.cleaners_revision(&cl.cleanup, cl.recycle_on, memory_revision);
+            (r, crate::mcp_bridge::ReportStamp { generation: r.tree, advisor: revision, cleaners })
+        });
+        let memory = cl.memory_loaded().then_some((&cl.memory, (memory_revision, 0)));
+        bridge.publish(display, tree, began, report, |r| crate::mcp_bridge::cleaners_text(tree.expect("a report has a source"), r, &cl), memory);
     }
 
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
@@ -2835,7 +2921,6 @@ impl Body for AdvisorPage {
     fn apply_settings(&mut self, settings: &Settings) {
         // Settings > Cleaning, "Send my own files to the Recycle Bin", is the Cleaners page's
         self.cl.borrow_mut().recycle_on = settings.bool("recycleOwn") != Some(false);
-        self.ai_settings = settings.clone();
         self.touch();
     }
 
@@ -2890,8 +2975,7 @@ impl Body for AdvisorPage {
         self.touch();
     }
 
-    fn update_ai_settings(&mut self, settings: &Settings) {
-        self.ai_settings = settings.clone();
+    fn ai_settings_changed(&mut self) {
         self.ai.cancel();
         self.touch();
     }
@@ -2934,6 +3018,24 @@ impl Body for AdvisorPage {
     }
 }
 
+pub(crate) fn scan_covers_cleaners(tree: Option<&Arc<Tree>>, roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    use sprawl_shell::search_places::{current_roots, norm, within};
+    let Some(tree) = tree.filter(|tree| tree.method != sprawl_core::ScanMethod::Csv) else { return false };
+    let tops = current_roots(Some(tree));
+    roots().iter().all(|path| {
+        let path = norm(path);
+        tops.iter().any(|top| within(&path, top))
+    })
+}
+
+fn use_cleaners_read(display: &crate::mcp_bridge::Display<'_>, has_own: bool, roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    display.cleaners && if display.scanning {
+        has_own
+    } else {
+        display.filtered || !scan_covers_cleaners(display.tree, roots)
+    }
+}
+
 /// The flow polled now: a run that ended taken in (tallied, its record written, the memory
 /// saved). True when no run is left.
 fn poll_run_now(cl: &Shared) -> bool {
@@ -2956,8 +3058,8 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
-    fn update_ai_settings(&mut self, settings: &Settings) {
-        self.0.borrow_mut().update_ai_settings(settings);
+    fn ai_settings_changed(&mut self) {
+        self.0.borrow_mut().ai_settings_changed();
     }
     fn ai_notes(&mut self) -> Option<usize> {
         let mut cl = self.0.borrow_mut();
@@ -2975,6 +3077,10 @@ impl Body for CleanersTab {
         let mut cl = self.0.borrow_mut();
         cl.act(&crate::cleaners_page::Hit::Rail(crate::cleaners_page::Entry::Proposed));
         cl.list_scroll = 0.0;
+    }
+
+    fn community_status(&mut self) -> Option<String> {
+        self.0.borrow_mut().community_status()
     }
 
     fn restart_refusal(&self) -> Option<&'static str> {
@@ -3074,13 +3180,6 @@ impl Body for CleanersTab {
 
     fn registry_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
         Some(self.0.borrow_mut().settings_put_back(offer, busy))
-    }
-
-    /// The Advisor's report (and an analysis in flight) was made with the old program folders:
-    /// the Advisor makes it again when it next shows, cancelling the one in flight.
-    fn program_folders_changed(&mut self) -> bool {
-        self.0.borrow_mut().flow.remake_advisor = true;
-        true
     }
 
     fn kept_paths(&self) -> Option<Vec<PathBuf>> {

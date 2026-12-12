@@ -74,7 +74,7 @@ impl AdvisorPage {
         if cl.cleanup.running().is_some() || cl.cleanup.is_reviewing() || cl.flow.file_op {
             return Err("Finish the current file operation before asking.".into());
         }
-        let cfg = ask_ai::config(cl.policy, &self.ai_settings)?;
+        let cfg = ask_ai::config(cl.policy)?;
         let generation = self.ai_generation().ok_or("Scan a drive or folder and wait for Advisor to finish checking it.")?;
         if !cl.memory_ready() {
             return Err("Couldn't read what Advisor remembers.".into());

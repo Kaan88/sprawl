@@ -1835,31 +1835,34 @@ mod clear_tests;
 mod tests {
     use super::*;
 
-    fn fixture(tag: &str) -> (PathBuf, PathBuf, Tree) {
-        let dir = crate::fixtures::dir(&format!("sprawl-history-{tag}"));
+    fn fixture(tag: &str) -> (PathBuf, PathBuf, Tree, crate::fixtures::Cleanup) {
+        let (dir, cleanup) = crate::fixtures::dir(&format!("sprawl-history-{tag}"));
         let data = dir.join("data");
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("a.bin"), b"data").unwrap();
         let tree = sprawl_core::scan(&data, |_| {}).unwrap();
-        (dir.clone(), dir.join("history"), tree)
+        (dir.clone(), dir.join("history"), tree, cleanup)
     }
 
     #[test]
     fn concurrent_same_second_saves_keep_every_snapshot() {
-        let (dir, base, tree) = fixture("concurrent");
+        let (dir, base, tree, _cleanup) = fixture("concurrent");
         let taken = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 60);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let mut jobs = Vec::new();
-        for size in 1..=8 {
-            let mut tree = tree.clone();
-            let file = tree.nodes[ROOT].children[0];
-            tree.nodes[file].size = size;
-            tree.compute_totals();
-            let pending = prepare(&tree, taken, false);
-            let (barrier, base) = (barrier.clone(), base.clone());
-            jobs.push(std::thread::spawn(move || { barrier.wait(); pending.save(&base, u64::MAX).unwrap(); }));
-        }
-        for job in jobs { job.join().unwrap(); }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for size in 1..=8 {
+                let mut tree = tree.clone();
+                let file = tree.nodes[ROOT].children[0];
+                tree.nodes[file].size = size;
+                tree.compute_totals();
+                let pending = prepare(&tree, taken, false);
+                let (barrier, base) = (barrier.clone(), base.clone());
+                jobs.push(scope.spawn(move || { barrier.wait(); pending.save(&base, u64::MAX).unwrap(); }));
+            }
+            let joined: Vec<_> = jobs.into_iter().map(|job| job.join()).collect();
+            for result in joined { result.unwrap(); }
+        });
         let entries = list(&base);
         assert_eq!(entries.len(), 8);
         let mut sizes: Vec<_> = entries.iter().map(|e| { assert_eq!(e.taken, taken); load(e).unwrap().nodes[ROOT].size }).collect();
@@ -1871,7 +1874,7 @@ mod tests {
 
     #[test]
     fn comparisons_exclude_the_current_second_and_newer_scans() {
-        let (dir, base, tree) = fixture("time-bound");
+        let (dir, base, tree, _cleanup) = fixture("time-bound");
         let current = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 3600);
         for taken in [current - Duration::from_secs(60), current, current + Duration::from_secs(60)] {
             prepare(&tree, taken, false).save(&base, u64::MAX).unwrap();
@@ -1884,7 +1887,7 @@ mod tests {
 
     #[test]
     fn replaced_files_and_wrong_roots_are_refused() {
-        let (dir, base, tree) = fixture("identity");
+        let (dir, base, tree, _cleanup) = fixture("identity");
         let taken = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 60);
         prepare(&tree, taken, false).save(&base, u64::MAX).unwrap();
         let entry = list(&base).pop().unwrap();
@@ -1908,7 +1911,7 @@ mod tests {
 
     #[test]
     fn case_distinct_roots_and_single_file_snapshots_remain_separate() {
-        let (dir, base, mut upper) = fixture("case-identity");
+        let (dir, base, mut upper, _cleanup) = fixture("case-identity");
         upper.root_path = PathBuf::from(r"C:\CaseSensitive\Project");
         upper.nodes[ROOT].name = upper.root_path.display().to_string();
         let mut lower = upper.clone();
@@ -1944,7 +1947,7 @@ mod tests {
 
     #[test]
     fn legacy_buckets_load_only_their_recorded_root() {
-        let (dir, base, tree) = fixture("legacy");
+        let (dir, base, tree, _cleanup) = fixture("legacy");
         let bucket = base.join(legacy_key(&tree.root_path));
         fs::create_dir_all(&bucket).unwrap();
         fs::write(bucket.join("root.txt"), tree.root_path.display().to_string()).unwrap();
@@ -1961,7 +1964,7 @@ mod tests {
 
     #[test]
     fn redirected_buckets_and_base_never_escape_history() {
-        let (dir, base, tree) = fixture("junction");
+        let (dir, base, tree, _cleanup) = fixture("junction");
         let taken = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 60);
         prepare(&tree, taken, false).save(&base, u64::MAX).unwrap();
         let entry = list(&base).pop().unwrap();
@@ -1989,7 +1992,7 @@ mod tests {
 
     #[test]
     fn failed_writes_only_remove_their_own_temporary_handle() {
-        let (dir, base, _) = fixture("write-failure");
+        let (dir, base, _, _cleanup) = fixture("write-failure");
         let held = ensure_dir(&base).unwrap();
         fs::write(base.join("existing"), b"keep").unwrap();
         assert!(write_atomic(&base, "existing", false, |file| file.write_all(b"replacement")).is_err());
@@ -2013,7 +2016,7 @@ mod tests {
 
     #[test]
     fn cancelled_history_write_cannot_replace_an_existing_result() {
-        let (dir, base, _) = fixture("write-cancel");
+        let (dir, base, _, _cleanup) = fixture("write-cancel");
         let held = ensure_dir(&base).unwrap();
         fs::write(base.join("existing"), b"keep").unwrap();
         let cancelled = std::cell::Cell::new(false);
@@ -2095,8 +2098,8 @@ mod tests {
 
     #[test]
     fn save_list_project() {
-        let base = crate::fixtures::dir("dt-hist");
-        let data = crate::fixtures::dir("dt-hist-data");
+        let (base, _cleanup) = crate::fixtures::dir("dt-hist");
+        let (data, _cleanup) = crate::fixtures::dir("dt-hist-data");
         fs::create_dir_all(data.join("sub")).unwrap();
         fs::write(data.join("sub").join("a.bin"), vec![1u8; 1000]).unwrap();
         fs::write(data.join("b.bin"), vec![1u8; 300]).unwrap();
@@ -2200,16 +2203,17 @@ mod tests {
         build(root, &view)
     }
 
-    pub(super) fn scratch(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("sprawl-history-{}-{tag}", std::process::id()));
+    pub(super) fn scratch(tag: &str) -> (PathBuf, PathBuf, crate::fixtures::Cleanup) {
+        let mut dir = std::env::temp_dir().join(format!("sprawl-history-{}-{tag}", std::process::id()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("history");
-        (dir, base)
+        (dir, base, cleanup)
     }
 
-    fn same_second_pruning_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<Entry>, PathBuf, u64, SystemTime) {
-        let (dir, base) = scratch(tag);
+    fn same_second_pruning_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<Entry>, PathBuf, u64, SystemTime, crate::fixtures::Cleanup) {
+        let (dir, base, cleanup) = scratch(tag);
         let root = dir.join("data");
         let held = ensure_dir(&base.join(key(&root))).unwrap();
         fs::write(held.path.join("root.txt"), root.display().to_string()).unwrap();
@@ -2242,12 +2246,12 @@ mod tests {
         let tip = held.path.join(&names[2]);
         assert_eq!(entries[1].file, tip);
         let cap = entries[3].bytes;
-        (dir, base, entries, tip, cap, now)
+        (dir, base, entries, tip, cap, now, cleanup)
     }
 
     #[test]
     fn pruning_interrupted_after_one_deletion_leaves_a_valid_chain_and_can_resume() {
-        let (dir, base, entries, tip, cap, now) = same_second_pruning_fixture("prune-interrupted");
+        let (dir, base, entries, tip, cap, now, _cleanup) = same_second_pruning_fixture("prune-interrupted");
         let plan = plan_checked(&entries, cap, now, 3, &|| Ok(())).unwrap();
         assert_eq!(plan.remove.len(), 3);
         let stopped = std::cell::Cell::new(false);
@@ -2271,7 +2275,7 @@ mod tests {
     #[test]
     fn a_dependent_blocked_by_windows_sharing_keeps_its_bases() {
         use std::os::windows::fs::OpenOptionsExt;
-        let (dir, base, entries, tip, cap, now) = same_second_pruning_fixture("prune-sharing");
+        let (dir, base, entries, tip, cap, now, _cleanup) = same_second_pruning_fixture("prune-sharing");
         let share = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&tip).unwrap();
         assert_eq!(remove_entry(&entries[1]).unwrap_err().raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
         prune(&base, cap, now).unwrap();
@@ -2294,7 +2298,7 @@ mod tests {
 
     #[test]
     fn clear_reports_a_blocked_delta_and_the_bases_it_keeps() {
-        let (dir, base, entries, tip, _, _) = same_second_pruning_fixture("clear-sharing");
+        let (dir, base, entries, tip, _, _, _cleanup) = same_second_pruning_fixture("clear-sharing");
         let open = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(tip).unwrap();
         assert_eq!(clear(&base).unwrap(), (1, 3), "the unrelated keyframe can go, but the chain must stay");
         drop(open);
@@ -2313,7 +2317,7 @@ mod tests {
     #[test]
     fn a_stranded_or_damaged_delta_no_longer_switches_trimming_and_clear_off() {
         for damage in ["base lost", "header damaged", "header cut short"] {
-            let (dir, base, entries, tip, cap, now) = same_second_pruning_fixture(&format!("stranded-{}", damage.len()));
+            let (dir, base, entries, tip, cap, now, _cleanup) = same_second_pruning_fixture(&format!("stranded-{}", damage.len()));
             let middle = entries.iter().find(|e| e.delta && e.file != tip).unwrap().file.clone();
             match damage {
                 "base lost" => fs::remove_file(&middle).unwrap(),
@@ -2329,7 +2333,7 @@ mod tests {
             assert_eq!(clear(&base).unwrap(), (1, 0), "{damage}");
             fs::remove_dir_all(dir).unwrap();
 
-            let (dir, base, entries, tip, _, _) = same_second_pruning_fixture(&format!("stranded-clear-{}", damage.len()));
+            let (dir, base, entries, tip, _, _, _cleanup) = same_second_pruning_fixture(&format!("stranded-clear-{}", damage.len()));
             let middle = entries.iter().find(|e| e.delta && e.file != tip).unwrap().file.clone();
             match damage {
                 "base lost" => fs::remove_file(&middle).unwrap(),
@@ -2346,7 +2350,7 @@ mod tests {
     /// a newer one) is not damage. Nothing is trimmed or cleared on its account, and it stays.
     #[test]
     fn a_snapshot_of_a_newer_format_is_never_deleted() {
-        let (dir, base, entries, tip, cap, now) = same_second_pruning_fixture("newer-format");
+        let (dir, base, entries, tip, cap, now, _cleanup) = same_second_pruning_fixture("newer-format");
         let middle = entries.iter().find(|e| e.delta && e.file != tip).unwrap().file.clone();
         let mut newer = b"DTSN".to_vec();
         newer.extend_from_slice(&99u32.to_le_bytes());
@@ -2387,7 +2391,7 @@ mod tests {
         assert_eq!(remove, [PathBuf::from("headerless"), PathBuf::from("on-orphan"), PathBuf::from("orphan")], "the readable chain stays whole");
         assert!(plan.promote.is_empty());
         // a header that couldn't be read at all is an error, not a damaged file
-        let (dir, _) = scratch("kind");
+        let (dir, _, _cleanup) = scratch("kind");
         let p = dir.join("x.df.dtsn");
         fs::write(&p, b"DT").unwrap();
         assert_eq!(kind(&mut fs::File::open(&p).unwrap()).unwrap(), (true, None), "cut short: damaged");
@@ -2400,7 +2404,7 @@ mod tests {
     /// snapshot folder. A trimming pass removes the stale ones and nothing else.
     #[test]
     fn stale_staging_files_are_swept_when_history_is_trimmed() {
-        let (dir, base, entries, _, _, now) = same_second_pruning_fixture("staging");
+        let (dir, base, entries, _, _, now, _cleanup) = same_second_pruning_fixture("staging");
         let bucket = entries[0].file.parent().unwrap().to_path_buf();
         let aged = |name: &str, hours: u64| {
             let f = fs::File::create(bucket.join(name)).unwrap();
@@ -2424,7 +2428,7 @@ mod tests {
     /// are counted and left alone; every other root is trimmed and cleared as usual.
     #[test]
     fn a_folder_without_its_root_does_not_stop_the_others() {
-        let (dir, base, entries, _, cap, now) = same_second_pruning_fixture("stray-bucket");
+        let (dir, base, entries, _, cap, now, _cleanup) = same_second_pruning_fixture("stray-bucket");
         let stray = base.join("0123456789abcdef");
         fs::create_dir_all(&stray).unwrap();
         fs::write(stray.join(format!("{}.fo.dtsn", secs(now) - 5)), b"whose?").unwrap();
@@ -2442,7 +2446,7 @@ mod tests {
 
     #[test]
     fn a_save_whose_selected_base_is_pruned_publishes_a_keyframe() {
-        let (dir, base) = scratch("publish-after-prune");
+        let (dir, base, _cleanup) = scratch("publish-after-prune");
         let root = dir.join("data").display().to_string();
         let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 180);
         let t1 = t0 + Duration::from_secs(60);
@@ -2496,7 +2500,7 @@ mod tests {
             }
         }
         impl std::error::Error for BlockingDiagnostic {}
-        let (dir, base) = scratch("promotion-diagnostic");
+        let (dir, base, _cleanup) = scratch("promotion-diagnostic");
         let root = dir.join("data").display().to_string();
         let week = 7 * DAY;
         // Two points in the same retention week; the newer delta needs promotion.
@@ -2533,7 +2537,7 @@ mod tests {
 
     #[test]
     fn a_chain_of_deltas_rebuilds_every_snapshot_and_keeps_a_keyframe_every_eight() {
-        let (dir, base) = scratch("chain");
+        let (dir, base, _cleanup) = scratch("chain");
         let root = dir.join("data").display().to_string();
         let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 20 * 3600);
         let trees: Vec<Tree> = (0..12).map(|i| round(&root, i)).collect();
@@ -2570,7 +2574,7 @@ mod tests {
 
     #[test]
     fn a_delta_more_than_half_a_whole_one_is_written_as_a_keyframe() {
-        let (dir, base) = scratch("half");
+        let (dir, base, _cleanup) = scratch("half");
         let root = dir.join("data").display().to_string();
         let names: Vec<String> = (0..300).map(|i| format!("folder{i}")).collect();
         let renames: Vec<String> = (0..300).map(|i| format!("renamed-folder-{i}")).collect();
@@ -2594,7 +2598,7 @@ mod tests {
 
     #[test]
     fn a_version_one_file_is_a_keyframe_a_delta_can_continue() {
-        let (dir, base) = scratch("v1");
+        let (dir, base, _cleanup) = scratch("v1");
         let root = dir.join("data").display().to_string();
         let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 3600);
         let old = build(&root, &[("a", &[("x", 1)]), ("b", &[("y", 2)])]);
@@ -2623,7 +2627,7 @@ mod tests {
 
     #[test]
     fn a_lost_or_damaged_file_hides_only_what_is_built_on_it() {
-        let (dir, base) = scratch("lost");
+        let (dir, base, _cleanup) = scratch("lost");
         let root = dir.join("data").display().to_string();
         let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 20 * 3600);
         let trees: Vec<Tree> = (0..10).map(|i| round(&root, i)).collect();
@@ -2653,7 +2657,7 @@ mod tests {
 
         // damage inside a file rather than its loss: the reader refuses it, and the app drops
         // it and the deltas built on it from the slider (see `dependents`)
-        let (dir2, base2) = scratch("damaged");
+        let (dir2, base2, _cleanup) = scratch("damaged");
         for (i, tree) in trees.iter().enumerate() {
             prepare(tree, t0 + Duration::from_secs(60 * i as u64), false).save(&base2, u64::MAX).unwrap();
         }
@@ -2772,7 +2776,7 @@ mod tests {
 
     #[test]
     fn a_subfolder_already_shown_by_a_fresh_scan_above_it_is_not_saved() {
-        let (dir, base) = scratch("covered");
+        let (dir, base, _cleanup) = scratch("covered");
         let parent = dir.display().to_string();
         let sub = dir.join("data").display().to_string();
         let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 3600);
@@ -2794,7 +2798,7 @@ mod tests {
     /// `--nocapture` to see the sizes.
     #[test]
     fn ten_snapshots_with_deltas_take_a_fraction_of_ten_whole_ones() {
-        let (dir, base) = scratch("size");
+        let (dir, base, _cleanup) = scratch("size");
         let root = dir.join("drive").display().to_string();
         let mut cur = big_tree(&root, 250, 100, 4);
         assert!(snapshot::folders_only(&cur).nodes.len() >= 50_000);
@@ -2833,7 +2837,7 @@ mod tests {
     /// the tree a whole snapshot of that day gives.
     #[test]
     fn thinning_still_thins_a_month_of_daily_snapshots_and_every_kept_one_loads() {
-        let (dir, base) = scratch("thinning");
+        let (dir, base, _cleanup) = scratch("thinning");
         let root = dir.join("data").display().to_string();
         let now = SystemTime::now();
         let today = secs(now);
@@ -2946,7 +2950,7 @@ mod tests {
     #[ignore]
     fn the_worst_case_chain_rebuild() {
         for (label, files) in [("50,000 nodes", 4usize), ("2,000,000 nodes", 79)] {
-            let (dir, base) = scratch(&format!("cold-{files}"));
+            let (dir, base, _cleanup) = scratch(&format!("cold-{files}"));
             let root = dir.join("drive").display().to_string();
             let mut tree = big_tree(&root, 250, 100, files);
             let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 20 * 3600);

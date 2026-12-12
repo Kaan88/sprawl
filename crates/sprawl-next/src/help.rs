@@ -29,8 +29,8 @@ const MAP: &[Row] = &[
 pub(crate) const WELCOME: &[Row] = &[
     ("Tab", "Move between the Welcome cards"),
     ("Shift+Tab", "Move back between the Welcome cards"),
-    ("Enter", "Scan the focused Welcome card"),
-    ("Space", "Scan the focused Welcome card"),
+    ("Enter", "Open the focused Welcome item"),
+    ("Space", "Open the focused Welcome item"),
 ];
 
 fn shortcut_columns() -> [Vec<Group>; 2] {

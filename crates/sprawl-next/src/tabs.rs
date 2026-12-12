@@ -259,6 +259,9 @@ pub trait Body {
         None
     }
 
+    /// The Advisor keeps the bridge up to date with the scan and its shared Cleaners state.
+    fn publish_mcp(&mut self, _bridge: &mut crate::mcp_bridge::Bridge, _display: &crate::mcp_bridge::Display<'_>) {}
+
     /// The paths of the clean-ups this body started since the last call, with when each began:
     /// the window does not pulse the map for the folder changes they make.
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
@@ -279,6 +282,10 @@ pub trait Body {
     /// The tree on screen was replaced (a new scan, a filter on or off): rows, picks and
     /// places in the old one mean nothing now.
     fn tree_changed(&mut self, _tree: Option<&Arc<Tree>>) {}
+
+    fn tree_patched(&mut self, tree: Option<&Arc<Tree>>) {
+        self.tree_changed(tree);
+    }
 
     /// A number that changes whenever [`paint`](Self::paint) would draw anything else, for the
     /// frosted menus' copy of what is under them (`Page::under_stamp`).
@@ -357,6 +364,8 @@ pub trait Body {
 
     /// The settings file was read: the columns the user left are taken from it.
     fn apply_settings(&mut self, _settings: &Settings) {}
+
+    fn community_status(&mut self) -> Option<String> { None }
 
     /// A picture's run only: the view set up as the flags ask (levels opened, rows picked, titles
     /// clicked, columns shown, a type picked, a menu open). An answer of [`Took::RowMenu`] is the
@@ -478,7 +487,7 @@ pub trait Body {
 
     fn clear_ai_conversation(&mut self) {}
 
-    fn update_ai_settings(&mut self, _settings: &Settings) {}
+    fn ai_settings_changed(&mut self) {}
 
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).

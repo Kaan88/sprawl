@@ -1024,13 +1024,16 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
         Action::Tool { command } if crate::remedies::is_shrink(action) => {
             // The attachment signal only authorizes recovery for the very path in this command.
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
-                // said at the next start if this Sprawl ends before the disk is detached
                 #[cfg(not(test))]
-                let recorded = crate::remedies::shrink_begins(path);
-                tool(command, stop, &mut o);
-                recover_shrink(path, &mut o, |out| tool(&crate::remedies::detach_command(path), &AtomicBool::new(false), out));
-                #[cfg(not(test))]
-                crate::remedies::shrink_ended(path, shrink_record_done(&o, recorded));
+                run_recorded_shrink(path, &mut o, || crate::remedies::prepare_shrink(path), |out, pins| {
+                    let run = tool_with_limit(command, stop, out, &[], pins.clone(), Duration::from_secs(3600));
+                    recover_shrink(path, out, |recovery| {
+                        tool_with(&crate::remedies::detach_command(path), &AtomicBool::new(false), recovery, &[], pins);
+                    });
+                    run
+                });
+                #[cfg(test)]
+                o.problem(path, "a shrink in tests needs a fixture record and tool");
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }
@@ -1079,14 +1082,34 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
 }
 
 /// Whether the record of a disk being shrunk can go. A detach Windows confirmed (the shrink's
-/// own, or the recovery's after a Stop) always lets it go. A run that never said it attached
-/// lets it go only when it ended by itself and the record wasn't there before it: a run refused
-/// because an earlier one left the disk attached must not clear that earlier run's record.
-fn shrink_record_done(o: &Outcome, recorded_before: bool) -> bool {
+/// own, or the recovery's after a Stop) always lets it go. Without an attachment signal, only
+/// a refusal before launch can clear the fresh entry. The script may fail before sending a
+/// signal, even after an attachment.
+fn shrink_record_done(o: &Outcome, recorded_before: bool, run: &ToolRun) -> bool {
     match o.shrink_attachment {
         Some(ShrinkAttachment::Detached) => true,
-        None => !recorded_before && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed,
+        None => !recorded_before && matches!(run, ToolRun::NotStarted),
         Some(_) => false,
+    }
+}
+
+fn run_recorded_shrink(path: &Path, out: &mut Outcome,
+    prepare: impl FnOnce() -> std::io::Result<crate::remedies::ShrinkRun>,
+    run: impl FnOnce(&mut Outcome, ToolPins) -> ToolRun,
+) {
+    use std::sync::Arc;
+    let record = match prepare() {
+        Ok(record) => Arc::new(record),
+        Err(error) => {
+            out.problem(path, format!("shrink did not start because Sprawl couldn't save its recovery record ({error})"));
+            return;
+        }
+    };
+    let run = run(out, ToolPins::hold(record.clone()));
+    if shrink_record_done(out, record.recorded_before, &run) {
+        if let Err(error) = Arc::into_inner(record).map_or(Ok(()), crate::remedies::ShrinkRun::retire) {
+            out.notes.push(format!("Sprawl couldn't clear its shrink recovery record ({error})."));
+        }
     }
 }
 
@@ -4340,6 +4363,7 @@ fn encoded(s: &str) -> String {
 /// A built-in tool command, by Windows PowerShell without a window, from System32 (so no tool
 /// reads settings from the folder Sprawl started in); its last lines of output are kept. The
 /// tool and anything it starts run in a job, so Stop (or closing Sprawl) ends all of them.
+#[cfg(test)]
 fn tool(command: &str, stop: &AtomicBool, o: &mut Outcome) {
     tool_with(command, stop, o, &[], ToolPins::default());
 }
@@ -4362,26 +4386,40 @@ pub(crate) fn uncompress_batch(pinned: Vec<sprawl_core::local::Directory>, direc
 /// The most output a tool's answer is read whole up to.
 const TOOL_OUTPUT: usize = 1 << 20;
 
+enum ToolRun {
+    NotStarted,
+    Started(Option<String>),
+}
+
+impl ToolRun {
+    fn output(self) -> Option<String> {
+        match self {
+            Self::NotStarted => None,
+            Self::Started(output) => output,
+        }
+    }
+}
+
 /// [`tool`], with `env` set for it. Its whole output (each line as the tool wrote it, never
 /// wrapped) when that was read completely and is at most [`TOOL_OUTPUT`]; None when it was
 /// longer, a read failed, or the run was stopped.
 fn tool_with(command: &str, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins) -> Option<String> {
-    tool_with_limit(command, stop, o, env, pins, Duration::from_secs(3600))
+    tool_with_limit(command, stop, o, env, pins, Duration::from_secs(3600)).output()
 }
 
 /// The time a tool command may take before it is ended: an hour, as DISM can run long. The
 /// free-space wipe has its own, longer one ([`run_tool`]).
-fn tool_with_limit(command: &str, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> Option<String> {
-    let Some(sys) = system_dir() else { o.problem(Path::new(command), "Windows' System32 folder wasn't found"); return None };
+fn tool_with_limit(command: &str, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> ToolRun {
+    let Some(sys) = system_dir() else { o.problem(Path::new(command), "Windows' System32 folder wasn't found"); return ToolRun::NotStarted };
     let command = system_command(command, &sys);
     let command = command.as_str();
     let elevated = match checked_tool_elevation(sprawl_core::elevation()) {
         Ok(elevated) => elevated,
-        Err(error) => { o.problem(Path::new(command), error); return None }
+        Err(error) => { o.problem(Path::new(command), error); return ToolRun::NotStarted }
     };
     if let Some(why) = refusal_unless_allowed(elevated_risk_at(command, elevated), crate::ELEVATED_USER_TOOLS.load(Ordering::Relaxed)) {
         o.problem(Path::new(command), why);
-        return None;
+        return ToolRun::NotStarted;
     }
     run_powershell(command, &sys, elevated, stop, o, env, pins, limit)
 }
@@ -4409,9 +4447,9 @@ pub(crate) fn run_wipe_cipher(args: impl FnOnce() -> std::io::Result<String>, st
 }
 
 /// The run itself, once [`tool_with`] has let `command` through: see there.
-fn run_powershell(command: &str, sys: &Path, elevated: bool, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> Option<String> {
+fn run_powershell(command: &str, sys: &Path, elevated: bool, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> ToolRun {
     use std::ffi::OsStr;
-    if stop.load(Ordering::Relaxed) { o.stopped = true; return None; }
+    if stop.load(Ordering::Relaxed) { o.stopped = true; return ToolRun::NotStarted; }
     let ps = sys.join(r"WindowsPowerShell\v1.0\powershell.exe");
     // the command on lines of its own (a trailing comment can't swallow the rest), its exit code
     // kept, and the output in UTF-8
@@ -4440,9 +4478,9 @@ fn run_powershell(command: &str, sys: &Path, elevated: bool, stop: &AtomicBool, 
     let child = match tool_job::environment(command.starts_with("git "), &env)
         .and_then(|env| tool_job::Running::start(&ps, &args, sys, &env, pins)) {
         Ok(c) => c,
-        Err(e) => { o.problem(Path::new(command), format!("not started in a stoppable job: {e}")); return None }
+        Err(e) => { o.problem(Path::new(command), format!("not started in a stoppable job: {e}")); return ToolRun::NotStarted }
     };
-    wait_output(child, command, limit, stop, o, shrink)
+    ToolRun::Started(wait_output(child, command, limit, stop, o, shrink))
 }
 
 fn wait_output(child: tool_job::Running, command: &str, limit: Duration, stop: &AtomicBool, o: &mut Outcome, mut shrink: Option<ShrinkSignals>) -> Option<String> {
@@ -4535,7 +4573,7 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
     o.output = lines[lines.len().saturating_sub(12)..].to_vec();
     if o.timed_out {
         let allowed = limit_words(limit.as_secs());
-        let ended = if end.unconfirmed { "; Windows hasn't confirmed it ended" } else { " and was ended" };
+        let ended = if end.unconfirmed { "" } else { " and was ended" };
         o.problem(path, format!("ran past the {allowed} Sprawl allows{ended}"));
     }
     if let Status::Exited(c) = end.status {
@@ -4547,6 +4585,78 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfirmed_timeout_records_the_limit_without_a_stale_end_status() {
+        let mut out = Outcome::default();
+        let end = tool_job::End {
+            status: tool_job::Status::TimedOut, unconfirmed: true, interrupted: true, problems: Vec::new(), truncated: false,
+        };
+        finish_tool("cipher", &mut out, Duration::from_secs(7 * 86_400), end, Vec::new(), false);
+        assert!(out.timed_out && out.tool_unconfirmed);
+        assert_eq!(out.problems, ["cipher: ran past the 7 days Sprawl allows"]);
+    }
+
+    #[test]
+    fn shrink_tool_requires_a_durable_unlocked_recovery_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-durable").unwrap();
+        let record = dir.path().join("shrink-attached.txt");
+        let disk = dir.path().join("fixture.vhdx");
+        std::fs::write(&record, disk.to_str().unwrap()).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&record).unwrap();
+        let mut refused = Outcome::default();
+        run_recorded_shrink(&disk, &mut refused, || crate::remedies::prepare_shrink_at(&record, &disk),
+            |_, _| panic!("a failed record must prevent launch"));
+        assert!(refused.problems[0].contains("couldn't save its recovery record"));
+        drop(held);
+        std::fs::remove_file(&record).unwrap();
+        let mut held_by_job = None;
+        let mut pending = Outcome::default();
+        let prepare = || crate::remedies::prepare_shrink_at(&record, &disk);
+        run_recorded_shrink(&disk, &mut pending, prepare, |o, pins| {
+            assert!(record.is_file(), "the tool must see a newly published record");
+            assert!(std::fs::File::open(&record).is_err(), "the record must stay held during launch");
+            held_by_job = Some(pins);
+            o.shrink_attachment = Some(ShrinkAttachment::Detached);
+            ToolRun::Started(None)
+        });
+        assert!(pending.problems.is_empty());
+        assert!(prepare().is_err(), "another run must wait for the job to release its pin");
+        drop(held_by_job);
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), disk.to_str().unwrap());
+
+        let mut finished = Outcome::default();
+        run_recorded_shrink(&disk, &mut finished, prepare, |o, _| {
+            o.shrink_attachment = Some(ShrinkAttachment::Detached);
+            ToolRun::Started(None)
+        });
+        assert!(finished.problems.is_empty() && !record.exists());
+    }
+
+    #[test]
+    fn a_started_shrink_with_no_attachment_signal_preserves_its_fresh_record() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-silent-exit").unwrap();
+        let record = dir.path().join("shrink-attached.txt");
+        let disk = dir.path().join("fixture.vhdx");
+        let prepare = || crate::remedies::prepare_shrink_at(&record, &disk);
+        let mut out = Outcome::default();
+        run_recorded_shrink(&disk, &mut out, prepare, |out, _| {
+            finish_tool("fixture shrink", out, Duration::from_secs(1), tool_job::End {
+                status: tool_job::Status::Exited(1), problems: Vec::new(), unconfirmed: false, truncated: false, interrupted: false,
+            }, Vec::new(), false);
+            ToolRun::Started(None)
+        });
+        assert!(out.shrink_attachment.is_none() && !out.problems.is_empty());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), disk.to_str().unwrap());
+        std::fs::remove_file(&record).unwrap();
+
+        let mut refused = Outcome::default();
+        run_recorded_shrink(&disk, &mut refused, prepare, |out, pins| {
+            run_powershell("fixture", dir.path(), false, &AtomicBool::new(true), out, &[], pins, Duration::from_secs(1))
+        });
+        assert!(refused.stopped && !record.exists());
+    }
 
     #[test]
     fn a_tools_limit_is_said_as_it_was_with_singular_and_plural() {
@@ -4724,7 +4834,7 @@ pub(crate) mod tests {
 
     #[test]
     fn linking_preserves_a_concurrent_replacement_and_external_alias() {
-        let root = crate::fixtures::dir("sprawl-link-race");
+        let (root, _cleanup) = crate::fixtures::dir("sprawl-link-race");
         let keep = root.join("keep.bin");
         let copy = root.join("copy.bin");
         let alias = root.join("external.bin");
@@ -4761,7 +4871,8 @@ pub(crate) mod tests {
 
     #[test]
     fn excluded_live_privacy_journal_holds_the_whole_set() {
-        let base = std::env::temp_dir().join(format!("sprawl-set-excluded-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("sprawl-set-excluded-{}", std::process::id()));
+        let _cleanup_base = crate::fixtures::Cleanup::isolate(&mut base);
         let places = crate::privacy::Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let profile = places.local.join(r"Google\Chrome\User Data\Default\Network");
         std::fs::create_dir_all(&profile).unwrap();
@@ -4834,9 +4945,8 @@ pub(crate) mod tests {
     /// delete mark can be taken back until the handle closes.
     #[test]
     fn a_delete_mark_can_be_taken_back() {
-        let base = std::env::temp_dir().join(format!("sprawl-mark-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-mark").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let (a, b) = (base.join("a.db"), base.join("b.db"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
@@ -4882,7 +4992,8 @@ pub(crate) mod tests {
 
     #[test]
     fn removes_without_following_links() {
-        let base = crate::fixtures::dir("sprawl-clean");
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-clean").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let target = base.join("keep");
         let cache = base.join("cache");
         std::fs::create_dir_all(target.join("inner")).unwrap();
@@ -4932,7 +5043,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_path_that_leads_elsewhere_is_left_alone() {
-        let base = crate::fixtures::dir("sprawl-swap");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-swap");
         let target = base.join("target");
         std::fs::create_dir_all(target.join("cache")).unwrap();
         std::fs::write(target.join("cache").join("victim.txt"), b"keep me").unwrap();
@@ -5034,7 +5145,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_new_since_the_scan_stays() {
-        let base = crate::fixtures::dir("sprawl-new");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-new");
         let cache = base.join("cache");
         std::fs::create_dir_all(cache.join("old_dir")).unwrap();
         std::fs::write(cache.join("old.bin"), vec![0u8; 100]).unwrap();
@@ -5074,7 +5185,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_the_user_keeps_stays_at_any_depth() {
-        let base = crate::fixtures::dir("sprawl-keep");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-keep");
         let temp = base.join("Temp");
         std::fs::create_dir_all(temp.join("MyTool").join("deep")).unwrap();
         std::fs::create_dir_all(temp.join("junk")).unwrap();
@@ -5148,7 +5259,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_would_go_is_counted_by_the_run_s_own_tests() {
-        let base = crate::fixtures::dir("sprawl-would");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-would");
         let logs = base.join("logs");
         std::fs::create_dir_all(logs.join("sub")).unwrap();
         std::fs::write(logs.join("a.log"), vec![0u8; 100]).unwrap();
@@ -5182,12 +5293,12 @@ pub(crate) mod tests {
     /// (3), and `outside.bin` (9) beside `cache`, all 40 days old by every time; once the run has
     /// picked by the cut, `cache\old\late.bin` (7) and the empty folder `cache\old\later` are
     /// made, as another program could.
-    fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome) {
+    fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome, crate::fixtures::Cleanup) {
         clear_race_with(name, action, false)
     }
 
     /// [`clear_race`], with the fixture's own Recycle Bin (`base\bin`) when `with_bin`.
-    fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome) {
+    fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome, crate::fixtures::Cleanup) {
         race(name, action, with_bin, made_late)
     }
 
@@ -5200,20 +5311,20 @@ pub(crate) mod tests {
 
     /// [`clear_race_with`]'s folders, with `late` (given the fixture's folder) run once the run
     /// has picked by the cut.
-    fn race(name: &str, action: &Action, with_bin: bool, late: impl FnOnce(&Path) + 'static) -> (PathBuf, Outcome) {
-        let base = race_fixture(name);
+    fn race(name: &str, action: &Action, with_bin: bool, late: impl FnOnce(&Path) + 'static) -> (PathBuf, Outcome, crate::fixtures::Cleanup) {
+        let (base, cleanup) = race_fixture(name);
         let cache = base.join("cache");
         let at = base.clone();
         AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || late(&at))));
         let mut bin = with_bin.then(|| test_bin(&base, 1 << 30));
         let o = run_with(&cache, action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
         assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
-        (base, o)
+        (base, o, cleanup)
     }
 
     /// [`race`]'s folders, all 40 days old by every time, and nothing run.
-    fn race_fixture(name: &str) -> PathBuf {
-        let base = crate::fixtures::dir(name);
+    fn race_fixture(name: &str) -> (PathBuf, crate::fixtures::Cleanup) {
+        let (base, cleanup) = crate::fixtures::dir(name);
         let cache = base.join("cache");
         let old = cache.join("old");
         let deep = old.join("deep");
@@ -5226,7 +5337,7 @@ pub(crate) mod tests {
         for p in [cache.join("top.bin"), old.join("a.bin"), old.join("b.bin"), deep.join("c.bin"), deep.clone(), old.clone(), base.join("outside.bin")] {
             aged(&p, 40);
         }
-        base
+        (base, cleanup)
     }
 
     /// One byte added to the end of `p`.
@@ -5237,7 +5348,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_an_old_file_written_after_the_cut() {
-        let (base, o) = race("sprawl-clear-append", &Action::Clear { days: 7 }, false, |base| appended(&base.join(r"cache\old\a.bin")));
+        let (base, o, _cleanup) = race("sprawl-clear-append", &Action::Clear { days: 7 }, false, |base| appended(&base.join(r"cache\old\a.bin")));
         let old = base.join("cache").join("old");
         assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "written after the cut, it stays: {:?}", o.problems);
         assert!(!old.join("b.bin").exists() && !old.join("deep").exists(), "what is old beside it goes");
@@ -5247,7 +5358,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_to_the_bin_doesnt_move_whole_a_folder_holding_an_old_file_written_after_the_cut() {
-        let (base, o) = race("sprawl-clear-bin-append", &Action::Clear { days: 7 }, true, |base| appended(&base.join(r"cache\old\a.bin")));
+        let (base, o, _cleanup) = race("sprawl-clear-bin-append", &Action::Clear { days: 7 }, true, |base| appended(&base.join(r"cache\old\a.bin")));
         let old = base.join("cache").join("old");
         assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "it stays in place: {:?}", o.problems);
         let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
@@ -5258,7 +5369,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_a_file_made_two_levels_down_after_the_cut() {
-        let (base, o) = race("sprawl-clear-deep", &Action::Clear { days: 7 }, false, |base| std::fs::write(base.join(r"cache\old\deep\new.bin"), b"new").unwrap());
+        let (base, o, _cleanup) = race("sprawl-clear-deep", &Action::Clear { days: 7 }, false, |base| std::fs::write(base.join(r"cache\old\deep\new.bin"), b"new").unwrap());
         let deep = base.join("cache").join("old").join("deep");
         assert!(deep.join("new.bin").exists(), "it stays: {:?}", o.problems);
         assert!(!deep.join("c.bin").exists() && !deep.parent().unwrap().join("a.bin").exists(), "the old files around it go");
@@ -5270,7 +5381,7 @@ pub(crate) mod tests {
     fn clear_leaves_a_junction_made_after_the_cut() {
         let made = std::rc::Rc::new(std::cell::RefCell::new(None));
         let m = made.clone();
-        let (base, o) = race("sprawl-clear-junction", &Action::Clear { days: 7 }, false, move |base| {
+        let (base, o, _cleanup) = race("sprawl-clear-junction", &Action::Clear { days: 7 }, false, move |base| {
             std::fs::create_dir_all(base.join("target")).unwrap();
             std::fs::write(base.join("target").join("precious.txt"), b"keep").unwrap();
             *m.borrow_mut() = Some(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join(r"cache\old\j")).arg(base.join("target")).output());
@@ -5297,7 +5408,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_an_old_file_moved_in_after_the_cut() {
-        let (base, o) = race("sprawl-clear-moved", &Action::Clear { days: 7 }, false, |base| std::fs::rename(base.join("outside.bin"), base.join(r"cache\old\moved.bin")).unwrap());
+        let (base, o, _cleanup) = race("sprawl-clear-moved", &Action::Clear { days: 7 }, false, |base| std::fs::rename(base.join("outside.bin"), base.join(r"cache\old\moved.bin")).unwrap());
         let old = base.join("cache").join("old");
         assert!(old.join("moved.bin").exists(), "moved in after the cut, with its old dates, it stays: {:?}", o.problems);
         assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 1, 0), "{:?}", o.problems);
@@ -5306,7 +5417,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_to_the_bin_doesnt_move_whole_a_folder_holding_what_is_new() {
-        let (base, o) = clear_race_with("sprawl-clear-bin-late", &Action::Clear { days: 7 }, true);
+        let (base, o, _cleanup) = clear_race_with("sprawl-clear-bin-late", &Action::Clear { days: 7 }, true);
         let cache = base.join("cache");
         let old = cache.join("old");
         assert!(old.join("late.bin").exists() && old.join("later").is_dir(), "what is new stays in place: {:?}", o.problems);
@@ -5319,7 +5430,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_leaves_what_is_made_in_an_old_folder_after_the_cut() {
-        let (base, o) = clear_race("sprawl-clear-late", &Action::Clear { days: 7 });
+        let (base, o, _cleanup) = clear_race("sprawl-clear-late", &Action::Clear { days: 7 });
         let old = base.join("cache").join("old");
         assert!(old.join("late.bin").exists(), "a file made after the cut stays: {:?}", o.problems);
         assert!(old.join("later").is_dir(), "so does a folder made after it");
@@ -5329,7 +5440,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clear_keeps_the_folder_holding_it_and_takes_the_old_files_beside_it() {
-        let (base, o) = clear_race("sprawl-clear-beside", &Action::Clear { days: 7 });
+        let (base, o, _cleanup) = clear_race("sprawl-clear-beside", &Action::Clear { days: 7 });
         let cache = base.join("cache");
         let old = cache.join("old");
         assert!(old.is_dir(), "the folder holding what stays stays: {:?}", o.problems);
@@ -5341,7 +5452,7 @@ pub(crate) mod tests {
 
     #[test]
     fn remove_still_takes_what_is_made_after_the_point_of_clear_s_cut() {
-        let (base, o) = clear_race("sprawl-remove-late", &Action::Remove);
+        let (base, o, _cleanup) = clear_race("sprawl-remove-late", &Action::Remove);
         assert!(!base.join("cache").exists(), "Remove takes it all: {:?}", o.problems);
         assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (135, 5, 0, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
@@ -5373,7 +5484,7 @@ pub(crate) mod tests {
     #[test]
     fn exported_delete_with_the_cut_leaves_what_became_new() {
         // a name outside ANSI: the script must be read as the UTF-8 Sprawl writes
-        let base = race_fixture("sprawl-ps-clear-cut-\u{fc}\u{11f}");
+        let (base, _cleanup) = race_fixture("sprawl-ps-clear-cut-\u{fc}\u{11f}");
         let old = base.join("cache").join("old");
         made_late(&base);
         appended(&old.join("a.bin"));
@@ -5406,7 +5517,7 @@ pub(crate) mod tests {
         let cut = filetime(SystemTime::now() - Duration::from_secs(7 * 86_400));
         let stop = AtomicBool::new(false);
         for (name, append) in [("sprawl-whole-late", false), ("sprawl-whole-append", true)] {
-            let base = race_fixture(name);
+            let (base, _cleanup) = race_fixture(name);
             let old = base.join("cache").join("old");
             let whole_by = |cut| whole(&old, &Spare::default(), &stop, &RunCtx::default(), false, cut).map(|w| (w.bytes, w.files));
             assert_eq!(whole_by(Some(cut)), Some((123, 3)), "{name}: old by every time, it can go whole");
@@ -5448,7 +5559,7 @@ pub(crate) mod tests {
     /// on the files and bytes.
     #[test]
     fn preview_and_clear_agree_on_a_file_moved_in_before_the_scan() {
-        let base = race_fixture("sprawl-clear-preview-moved");
+        let (base, _cleanup) = race_fixture("sprawl-clear-preview-moved");
         let cache = base.join("cache");
         let old = cache.join("old");
         std::fs::rename(base.join("outside.bin"), old.join("moved.bin")).unwrap();
@@ -5471,7 +5582,7 @@ pub(crate) mod tests {
     #[test]
     fn preview_and_clear_agree_on_links_and_files_with_other_names() {
         for to_bin in [false, true] {
-            let base = race_fixture(if to_bin { "sprawl-preview-links-bin" } else { "sprawl-preview-links" });
+            let (base, _cleanup) = race_fixture(if to_bin { "sprawl-preview-links-bin" } else { "sprawl-preview-links" });
             let cache = base.join("cache");
             let old = cache.join("old");
             std::fs::hard_link(old.join("a.bin"), base.join("elsewhere.bin")).unwrap();
@@ -5521,7 +5632,7 @@ pub(crate) mod tests {
     /// one), or a problem for what can't be told old (a folder that can't be read, an odd name).
     #[test]
     fn clear_counts_what_its_first_pick_leaves_by_why() {
-        let base = race_fixture("sprawl-clear-first-pick");
+        let (base, _cleanup) = race_fixture("sprawl-clear-first-pick");
         let cache = base.join("cache");
         std::fs::write(cache.join("fresh.bin"), b"new").unwrap();
         std::fs::create_dir(cache.join("young")).unwrap();
@@ -5555,7 +5666,7 @@ pub(crate) mod tests {
     /// after the cut) is counted where it was left, and not again.
     #[test]
     fn clear_counts_what_arrives_in_a_folder_after_it_was_listed() {
-        let base = race_fixture("sprawl-clear-arrived");
+        let (base, _cleanup) = race_fixture("sprawl-clear-arrived");
         let old = base.join("cache").join("old");
         let at = old.clone();
         AFTER_LIST.with(|h| {
@@ -5579,7 +5690,7 @@ pub(crate) mod tests {
     /// The same for Remove's own folder: what arrives after it was listed stays and is counted.
     #[test]
     fn remove_counts_what_arrives_in_its_folder_after_it_was_listed() {
-        let (base, o) = race("sprawl-remove-arrived", &Action::Remove, false, |base| std::fs::write(base.join(r"cache\arrived.bin"), b"late").unwrap());
+        let (base, o, _cleanup) = race("sprawl-remove-arrived", &Action::Remove, false, |base| std::fs::write(base.join(r"cache\arrived.bin"), b"late").unwrap());
         let cache = base.join("cache");
         assert!(cache.join("arrived.bin").exists(), "{:?}", o.problems);
         assert!(!cache.join("old").exists() && !cache.join("top.bin").exists(), "the rest goes");
@@ -5593,7 +5704,7 @@ pub(crate) mod tests {
     /// whole, said as a problem and not as kept by age, and Preview leaves it too.
     #[test]
     fn clear_keeps_a_folder_its_first_pick_could_read_only_in_part() {
-        let base = race_fixture("sprawl-clear-age-part");
+        let (base, _cleanup) = race_fixture("sprawl-clear-age-part");
         let cache = base.join("cache");
         let old = cache.join("old");
         let at = old.clone();
@@ -5617,7 +5728,7 @@ pub(crate) mod tests {
     #[test]
     fn clear_keeps_whole_what_holds_a_cloud_folder_it_doesnt_list() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = race_fixture("sprawl-clear-age-cloud");
+        let (base, _cleanup) = race_fixture("sprawl-clear-age-cloud");
         let cache = base.join("cache");
         let old = cache.join("old");
         let (inner, top) = (old.join("cloud"), cache.join("cloud2"));
@@ -5661,7 +5772,7 @@ pub(crate) mod tests {
     /// link removed as itself. Preview agrees. All of it is old by every time.
     #[test]
     fn clear_keeps_whole_what_holds_a_special_folder_it_doesnt_list() {
-        let base = race_fixture("sprawl-clear-age-special");
+        let (base, _cleanup) = race_fixture("sprawl-clear-age-special");
         let cache = base.join("cache");
         let old = cache.join("old");
         let (inner, top) = (old.join("special"), cache.join("special2"));
@@ -5708,7 +5819,7 @@ pub(crate) mod tests {
     #[test]
     fn preview_of_an_item_below_a_guarded_folder_counts_what_the_run_frees() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-preview-guarded");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-guarded");
         let (offline, target, plain) = (base.join("offline"), base.join("target"), base.join("plain"));
         for d in [&offline, &target, &plain] {
             std::fs::create_dir_all(d.join("sub")).unwrap();
@@ -5744,7 +5855,7 @@ pub(crate) mod tests {
     /// pressed.
     #[test]
     fn arrived_reads_nothing_once_stop_is_pressed() {
-        let base = crate::fixtures::dir("sprawl-arrived-stop");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-arrived-stop");
         std::fs::write(base.join("a.bin"), b"a").unwrap();
         let was = listed(&[base.join("a.bin")], true, true);
         std::fs::write(base.join("late.bin"), b"late").unwrap();
@@ -5761,7 +5872,7 @@ pub(crate) mod tests {
     #[test]
     fn clear_counts_a_kept_file_renamed_in_its_folder_once() {
         for to in ["renamed.bin", "b.bin"] {
-            let base = race_fixture(&format!("sprawl-clear-kept-renamed-{}", &to[..1]));
+            let (base, _cleanup) = race_fixture(&format!("sprawl-clear-kept-renamed-{}", &to[..1]));
             let old = base.join("cache").join("old");
             let (deep, from, onto) = (old.join("deep"), old.join("a.bin"), old.join(to));
             AFTER_LIST.with(|h| {
@@ -5790,7 +5901,7 @@ pub(crate) mod tests {
     /// that one, arrived, and is counted.
     #[test]
     fn clear_counts_another_name_of_a_file_it_took_that_arrives() {
-        let base = race_fixture("sprawl-clear-took-name-arrives");
+        let (base, _cleanup) = race_fixture("sprawl-clear-took-name-arrives");
         let old = base.join("cache").join("old");
         let elsewhere = base.join("elsewhere.bin");
         std::fs::hard_link(old.join("b.bin"), &elsewhere).unwrap();
@@ -5819,7 +5930,7 @@ pub(crate) mod tests {
     /// then can't be listed again to count that, says so.
     #[test]
     fn clear_says_when_a_folder_it_left_cant_be_listed_again() {
-        let base = race_fixture("sprawl-clear-arrived-unlisted");
+        let (base, _cleanup) = race_fixture("sprawl-clear-arrived-unlisted");
         let old = base.join("cache").join("old");
         let at = old.clone();
         AFTER_LIST.with(|h| {
@@ -5845,7 +5956,7 @@ pub(crate) mod tests {
     /// that is said, and what was read is counted.
     #[test]
     fn clear_says_when_a_folder_it_left_is_listed_again_only_in_part() {
-        let base = race_fixture("sprawl-clear-arrived-part");
+        let (base, _cleanup) = race_fixture("sprawl-clear-arrived-part");
         let old = base.join("cache").join("old");
         let at = old.clone();
         AFTER_LIST.with(|h| {
@@ -5876,7 +5987,7 @@ pub(crate) mod tests {
     /// it counts nothing for one, and the run frees nothing by it.
     #[test]
     fn deleting_for_good_leaves_a_special_folder_that_isnt_a_link() {
-        let base = crate::fixtures::dir("sprawl-remove-special");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-special");
         let special = |p: &Path, full: bool| {
             std::fs::create_dir_all(p).unwrap();
             if full {
@@ -5930,7 +6041,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_for_good_leaves_an_offline_link() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-remove-offline-link");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-offline-link");
         let target = base.join("target");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("precious.txt"), b"keep me").unwrap();
@@ -5988,7 +6099,7 @@ pub(crate) mod tests {
     /// is put on and seen on before the test that panics, so a failure to set it up can't pass.
     #[test]
     fn a_test_reparse_tag_comes_off_when_the_test_panics() {
-        let base = crate::fixtures::dir("sprawl-reparse-guard");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-reparse-guard");
         let special = base.join("special");
         std::fs::create_dir(&special).unwrap();
         let tag = win::set_test_reparse(&special).unwrap();
@@ -6010,7 +6121,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_for_good_leaves_a_cloud_folder_that_is_a_reparse_point() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-remove-cloud-reparse");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-cloud-reparse");
         // an empty folder with a tag that isn't a link, and marked offline
         let cloud = |p: &Path| {
             std::fs::create_dir_all(p).unwrap();
@@ -6065,7 +6176,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_for_good_leaves_a_cloud_or_offline_file() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::fixtures::dir("sprawl-remove-cloud-file");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-remove-cloud-file");
         let placeholder = |p: &Path| {
             std::fs::write(p, vec![0u8; 13]).unwrap();
             // FILE_WRITE_ATTRIBUTES; FILE_FLAG_OPEN_REPARSE_POINT; FILE_ATTRIBUTE_OFFLINE
@@ -6106,7 +6217,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deep_folders_dont_overflow() {
-        let base = crate::fixtures::dir("sprawl-deep");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-deep");
         let mut p = base.clone();
         for _ in 0..1200 {
             p.push("d");
@@ -6181,7 +6292,7 @@ pub(crate) mod tests {
     /// protected by name: kept even when the warned set names it.
     #[test]
     fn named_items_in_app_data_stay_even_when_warned() {
-        let base = crate::fixtures::dir("sprawl-named-appdata");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-named-appdata");
         if !never().in_app_data(&base.to_string_lossy()) {
             eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
             return;
@@ -6201,7 +6312,7 @@ pub(crate) mod tests {
     /// kept, the mail store carved out of it; the run leaves it and removes the link as a link.
     #[test]
     fn what_is_protected_inside_is_carved_out_and_left() {
-        let base = crate::fixtures::dir("sprawl-carve");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-carve");
         let (temp, outside) = (base.join("Temp"), base.join("outside"));
         std::fs::create_dir_all(temp.join("old")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -6252,7 +6363,7 @@ pub(crate) mod tests {
     /// Preview counts what the run would take, by the run's tests, and deletes nothing.
     #[test]
     fn preview_lists_what_would_go_and_removes_nothing() {
-        let base = crate::fixtures::dir("sprawl-preview");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview");
         std::fs::create_dir_all(base.join("sub")).unwrap();
         let old = |p: &std::path::Path, n: usize| {
             std::fs::write(p, vec![0u8; n]).unwrap();
@@ -6341,7 +6452,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mail_profile_inside_is_found_and_left() {
-        let base = crate::fixtures::dir("sprawl-tbird");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-tbird");
         let prof = base.join("old").join("Thunderbird").join("Profiles").join("x.default");
         std::fs::create_dir_all(&prof).unwrap();
         std::fs::write(prof.join("Inbox"), b"mail").unwrap();
@@ -6386,7 +6497,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_whole_folder_move_spares_what_the_item_check_spares_and_obeys_stop() {
-        let base = crate::fixtures::dir("sprawl-bin-moved");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-bin-moved");
         let cache = base.join("Cache");
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("old.bin"), vec![0u8; 40]).unwrap();
@@ -6498,16 +6609,16 @@ pub(crate) mod tests {
         let mut o = Outcome::default();
         let long = "x".repeat(300);
         let sys = system_dir().unwrap();
-        let text = run_powershell(&format!("1..40 | ForEach-Object {{ Write-Output ('{long}' + $_) }}"), &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(20)).expect("read whole");
+        let text = run_powershell(&format!("1..40 | ForEach-Object {{ Write-Output ('{long}' + $_) }}"), &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(20)).output().expect("read whole");
         assert_eq!(text.lines().count(), 40, "{:?}", o.problems);
         assert!(text.lines().all(|l| l.len() > 300));
         let mut o = Outcome::default();
-        assert!(run_powershell("1..3000 | ForEach-Object { Write-Output ('y' * 400) }", &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(30)).is_none(), "1.2 MB is cut");
+        assert!(run_powershell("1..3000 | ForEach-Object { Write-Output ('y' * 400) }", &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(30)).output().is_none(), "1.2 MB is cut");
         assert!(o.problems.is_empty() && !o.timed_out && !o.output.is_empty(), "truncation drains the job without marking an I/O failure: {o:?}");
         // the binding reaches the tool
         let mut o = Outcome::default();
         let dir = std::ffi::OsString::from(r"C:\Reviewed\cache");
-        let text = run_powershell(r#"Write-Output "$env:SPRAWL_TOOL_DIR""#, &sys, false, &stop, &mut o, &[("SPRAWL_TOOL_DIR", dir.as_os_str())], ToolPins::default(), Duration::from_secs(20)).unwrap();
+        let text = run_powershell(r#"Write-Output "$env:SPRAWL_TOOL_DIR""#, &sys, false, &stop, &mut o, &[("SPRAWL_TOOL_DIR", dir.as_os_str())], ToolPins::default(), Duration::from_secs(20)).output().unwrap();
         assert_eq!(text.trim(), r"C:\Reviewed\cache");
         drop(owned);
     }
@@ -6634,7 +6745,7 @@ pub(crate) mod tests {
         let mut o = Outcome::default();
         let out = run_powershell(&script, &system_dir().unwrap(), false, &AtomicBool::new(false), &mut o,
             &[], ToolPins::default(), Duration::from_secs(30));
-        assert_eq!(out.as_deref().map(str::trim), Some("fixture succeeded"), "{:?}", o.problems);
+        assert_eq!(out.output().as_deref().map(str::trim), Some("fixture succeeded"), "{:?}", o.problems);
         assert!(o.problems.is_empty());
     }
 
@@ -6728,7 +6839,8 @@ pub(crate) mod tests {
 
     #[test]
     fn own_files_go_to_the_bin_whole_or_one_by_one() {
-        let base = crate::fixtures::dir("sprawl-bin");
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-bin").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let proj = base.join("Old project");
         std::fs::create_dir_all(proj.join("src")).unwrap();
         std::fs::write(proj.join("src").join("main.rs"), vec![1u8; 300]).unwrap();
@@ -6835,7 +6947,8 @@ pub(crate) mod tests {
     #[test]
     fn an_unreadable_entry_is_said_on_its_folder() {
         // read_dir can't be made to fail on one entry in a test; the count and the words can
-        let dir = std::env::temp_dir().join(format!("sprawl-list-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-list-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), b"x").unwrap();
@@ -6851,7 +6964,8 @@ pub(crate) mod tests {
         // fixed time: a slow start on a busy machine can't make this pass or fail by chance.
         // Elevated, the compound command below is refused by design (elevated_tool_ok).
         if !matches!(sprawl_core::elevation(), Ok(false)) { return eprintln!("elevated: the unelevated tool run is not tested here"); }
-        let marker = std::env::temp_dir().join(format!("sprawl-stop-{}", std::process::id()));
+        let mut marker = std::env::temp_dir().join(format!("sprawl-stop-{}", std::process::id()));
+        let _cleanup_marker = crate::fixtures::Cleanup::isolate(&mut marker);
         let _ = std::fs::remove_file(&marker);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (s, m) = (stop.clone(), marker.clone());
@@ -7284,7 +7398,7 @@ pub(crate) mod tests {
     /// it (then it is warned about by name, and goes).
     #[test]
     fn new_protected_names_stay_unless_listed() {
-        let temp = crate::fixtures::dir("sprawl-newnamed");
+        let (temp, _cleanup) = crate::fixtures::dir("sprawl-newnamed");
         assert!(never().in_app_data(&temp.to_string_lossy()), "this test needs %TEMP% inside AppData: {}", temp.display());
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).unwrap();
@@ -7428,14 +7542,13 @@ pub(crate) mod tests {
     #[test]
     fn the_shrink_record_goes_only_when_the_disk_is_known_detached() {
         let o = |a: Option<ShrinkAttachment>| Outcome { shrink_attachment: a, ..Default::default() };
-        assert!(shrink_record_done(&o(Some(ShrinkAttachment::Detached)), false));
-        assert!(shrink_record_done(&Outcome { tool_interrupted: true, stopped: true, ..o(Some(ShrinkAttachment::Detached)) }, true));
-        assert!(!shrink_record_done(&o(Some(ShrinkAttachment::Attached)), false));
-        // refused before it attached anything
-        assert!(shrink_record_done(&o(None), false));
-        assert!(!shrink_record_done(&o(None), true), "an earlier run's record is not this run's to clear");
-        assert!(!shrink_record_done(&Outcome { timed_out: true, ..o(None) }, false));
-        assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
+        let launched = ToolRun::Started(None);
+        assert!(shrink_record_done(&o(Some(ShrinkAttachment::Detached)), false, &launched));
+        assert!(shrink_record_done(&Outcome { tool_interrupted: true, stopped: true, ..o(Some(ShrinkAttachment::Detached)) }, true, &launched));
+        assert!(!shrink_record_done(&o(Some(ShrinkAttachment::Attached)), false, &launched));
+        assert!(shrink_record_done(&o(None), false, &ToolRun::NotStarted));
+        assert!(!shrink_record_done(&o(None), true, &ToolRun::NotStarted), "an earlier run's record is not this run's to clear");
+        assert!(!shrink_record_done(&o(None), false, &launched));
     }
 
     /// Tests: the file or folder at `p` marked offline, as a cloud placeholder is.
@@ -7458,7 +7571,7 @@ pub(crate) mod tests {
     fn the_clean_up_sees_cloud_placeholders_as_they_are() {
         // a Windows without the call (before 10 1709) has no cloud files filter
         let Some(before) = win::placeholder_mode() else { return };
-        let base = crate::fixtures::dir("sprawl-placeholders");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-placeholders");
         let fill = |d: &Path| {
             std::fs::create_dir_all(d.join("sub")).unwrap();
             std::fs::write(d.join("sub").join("a.bin"), vec![0u8; 7]).unwrap();
@@ -7507,7 +7620,7 @@ pub(crate) mod tests {
     /// counts it.
     #[test]
     fn an_unidentified_item_stays_in_a_crowded_folder_in_every_order() {
-        let base = crate::fixtures::dir("sprawl-crowd");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-crowd");
         let roles = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
         let actions = [("remove", Action::Remove), ("clear", Action::Clear { days: 0 }), ("match", Action::Match { pattern: "*.bin".into() }), ("bin", Action::Remove)];
         let names = ["a.bin", "b.bin", "c.bin"];
@@ -7585,7 +7698,7 @@ pub(crate) mod tests {
     /// offline file or folder that stays, and a new folder from which nothing went, are not.
     #[test]
     fn a_new_item_is_counted_as_taken_only_once_it_is_gone() {
-        let base = crate::fixtures::dir("sprawl-took-gone");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-took-gone");
         std::fs::write(base.join("old.txt"), b"x").unwrap();
         let mut spare = scanned_now(&base);
         spare.take_new = true;
@@ -7613,7 +7726,7 @@ pub(crate) mod tests {
     /// (here, one marked offline) counts nothing, rather than being unknown.
     #[test]
     fn preview_checks_the_folders_above_before_the_item() {
-        let base = crate::fixtures::dir("sprawl-preview-parent");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-parent");
         let cloud = base.join("cloud");
         std::fs::create_dir(&cloud).unwrap();
         mark_offline(&cloud);
@@ -7634,7 +7747,7 @@ pub(crate) mod tests {
     /// and Preview counts nothing for it.
     #[test]
     fn a_privacy_set_with_a_cloud_or_offline_file_holds_whole() {
-        let (base, places) = crate::privacy::tests::fixture("offline-set");
+        let (base, places, _cleanup) = crate::privacy::tests::fixture("offline-set");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         mark_offline(&prof.join(r"Network\Cookies-journal"));
@@ -7653,7 +7766,7 @@ pub(crate) mod tests {
     /// isn't a link, as the item itself, is said to be a folder, and a file marked offline a file.
     #[test]
     fn to_the_bin_a_special_folder_itself_is_called_a_folder() {
-        let base = crate::fixtures::dir("sprawl-bin-special-word");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-bin-special-word");
         let special = base.join("special");
         std::fs::create_dir(&special).unwrap();
         let tag = win::set_test_reparse(&special).unwrap();
@@ -7678,7 +7791,7 @@ pub(crate) mod tests {
     /// plan's other item in another folder), such an item goes, and Preview counts it.
     #[test]
     fn items_of_one_plan_side_by_side_stay_in_either_order() {
-        let base = crate::fixtures::dir("sprawl-plan-crowd");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-plan-crowd");
         let make = |case: &str| {
             let dir = base.join(case).join("folder");
             std::fs::create_dir_all(dir.join("a")).unwrap();
@@ -7733,7 +7846,7 @@ pub(crate) mod tests {
     /// bin agrees.
     #[test]
     fn to_the_bin_a_crowded_unidentified_item_keeps_its_folder_from_going_whole() {
-        let base = crate::fixtures::dir("sprawl-crowd-whole");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-crowd-whole");
         let case = base.join("parent").join("case");
         std::fs::create_dir_all(&case).unwrap();
         std::fs::write(case.join("known.bin"), vec![0u8; 5]).unwrap();
@@ -7761,7 +7874,7 @@ pub(crate) mod tests {
     #[test]
     fn the_delete_check_sees_cloud_placeholders_as_they_are() {
         let Some(before) = win::placeholder_mode() else { return };
-        let base = crate::fixtures::dir("sprawl-surprises-placeholders");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-surprises-placeholders");
         std::fs::create_dir_all(base.join("item").join("sub")).unwrap();
         std::fs::write(base.join("item").join("sub").join("a.bin"), vec![0u8; 3]).unwrap();
         let paths = [base.join("item")];
@@ -7840,7 +7953,7 @@ pub(crate) mod tests {
     /// a different item at the same name in between.
     #[test]
     fn preview_holds_the_folders_above_while_it_opens_the_item() {
-        let base = crate::fixtures::dir("sprawl-preview-pin");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-pin");
         let held = base.join("held");
         std::fs::create_dir(&held).unwrap();
         std::fs::write(held.join("item.bin"), vec![0u8; 5]).unwrap();
@@ -7869,7 +7982,7 @@ pub(crate) mod tests {
     #[test]
     fn the_clean_up_puts_back_a_thread_mode_of_0() {
         let Some(before) = win::placeholder_mode() else { return };
-        let base = crate::fixtures::dir("sprawl-placeholders-0");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-placeholders-0");
         std::fs::create_dir_all(base.join("item").join("sub")).unwrap();
         std::fs::write(base.join("item").join("sub").join("a.bin"), vec![0u8; 7]).unwrap();
         assert!(win::set_placeholder_mode(0).is_some_and(|m| m >= 0));
@@ -7894,7 +8007,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preview_told_to_stop_ends_between_folders() {
         // by its long path (a runner's TEMP can be a short 8.3 form, which the walk refuses)
-        let base = crate::fixtures::dir("sprawl-preview-stop");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-preview-stop");
         for d in ["a", "b", "c", "a\\x", "b\\y"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
             std::fs::write(base.join(d).join("f.bin"), b"12345").unwrap();

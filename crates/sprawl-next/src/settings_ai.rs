@@ -4,16 +4,18 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 
-use sprawl_advisor::config::{self, AiConfig, CredentialTarget, Detected, Provider};
-use sprawl_advisor::llm::{Stop, effort, models};
+use sprawl_advisor::config::{self, AiConfig, CredentialTarget, Detected, KeyFailures, KeyRepair, Provider};
+use sprawl_advisor::llm::{Stop, codex, effort, models};
 use sprawl_shell::{format::plural, settings::Settings, wizard_logic};
 
-use crate::settings_data::{Store, snapshot};
+use crate::settings_data::{Store, saved_provider, snapshot};
 
 pub(crate) const CLI_ADMIN_KEY: &str = "adminClaudeCode";
 
-type Save = fn(&AiConfig, &AiConfig, Option<&str>, Option<&CredentialTarget>) -> std::io::Result<(AiConfig, Vec<&'static str>)>;
+type Save = fn(&Store, &AiConfig, &AiConfig, bool, Option<&str>, &[CredentialTarget], &[KeyRepair]) -> std::io::Result<(AiConfig, KeyFailures)>;
 type List = fn(Provider, &str, Option<&str>) -> Result<Vec<String>, String>;
+type Receiver<T> = mpsc::Receiver<Option<T>>;
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The system side of the editor. A fixture can supply its own config and credentials,
 /// detection and transport, including the process-wide offline gate.
@@ -21,46 +23,62 @@ type List = fn(Provider, &str, Option<&str>) -> Result<Vec<String>, String>;
 pub(crate) struct Io {
     pub load: fn() -> std::io::Result<Option<AiConfig>>,
     pub save: Save,
-    pub key_saved: fn(Provider, &str) -> bool,
+    pub key_saved: fn(Provider, &str) -> std::io::Result<bool>,
     pub probe: fn() -> Detected,
     pub list: List,
     pub local_models: fn(Provider) -> Vec<String>,
+    pub codex_cache: fn() -> codex::ModelCache,
     pub test_cli: fn(&AiConfig, Stop) -> Result<(), String>,
     pub offline: fn() -> bool,
+    pub spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 }
 
 impl Io {
     pub const SYSTEM: Self = Self {
         load: AiConfig::load_existing,
-        save: |edit, base, key, forget| edit.save_edited(base, key.is_some(), |saved| {
-            (saved.clone(), config::save_key_changes(saved, key, forget))
+        save: |_, edit, base, from_wizard, key, forget, repairs| edit.save_provider_edit(base, from_wizard, key.is_some(), |saved| {
+            (saved.clone(), config::apply_key_changes(saved, key, forget, repairs))
         }).map(|(_, saved)| saved),
-        key_saved: config::key_saved,
+        key_saved: config::key_presence,
         probe: Detected::probe,
         list: models::list,
         local_models: models::local,
+        codex_cache: codex::model_cache,
         test_cli: models::test_cli,
-        offline: sprawl_advisor::offline,
+        offline: sprawl_advisor::read_only,
+        spawn: |work| std::thread::Builder::new().name("Sprawl AI setup".into()).spawn(work).map(|_| ()),
     };
+
+    fn launch<T: Send + 'static>(self, wake: Option<Wake>, work: impl FnOnce() -> T + Send + 'static) -> std::io::Result<Receiver<T>> {
+        let (tx, rx) = mpsc::channel();
+        (self.spawn)(Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
+            let _ = tx.send(result);
+            if let Some(wake) = wake { wake(); }
+        }))?;
+        Ok(rx)
+    }
+}
+
+fn completed<T>(rx: &Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(answer) => Some(answer),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(None),
+    }
 }
 
 fn wizard_config(settings: &Settings) -> AiConfig {
-    let provider = match settings.get("wizardAiProvider") {
-        Some("anthropic") => Provider::Anthropic,
-        Some("claude-code") => Provider::ClaudeCode,
-        Some("codex") => Provider::Codex,
-        Some("open-ai") => Provider::OpenAi,
-        _ => Provider::Off,
-    };
+    let provider = saved_provider(settings).unwrap_or(Provider::Off);
     AiConfig {
         provider, model: provider.default_model().into(),
         web_lookup: settings.bool("aiWebLookup").unwrap_or(false), ..AiConfig::default()
     }
 }
 
-pub(crate) fn saved_config(settings: &Settings) -> Result<AiConfig, String> {
+pub(crate) fn saved_config() -> Result<AiConfig, String> {
     AiConfig::load_existing()
-        .map(|cfg| cfg.unwrap_or_else(|| wizard_config(settings)))
+        .map(|cfg| cfg.unwrap_or_else(|| wizard_config(&Settings::load())))
         .map_err(|e| format!("Couldn't read the saved AI settings ({e})."))
 }
 
@@ -90,7 +108,7 @@ enum Answer { Detected(Detected), Tested(Vec<String>) }
 type Reply = Result<Answer, String>;
 
 struct Job {
-    rx: mpsc::Receiver<Reply>,
+    rx: Receiver<Reply>,
     stop: Stop,
 }
 
@@ -103,29 +121,39 @@ impl Drop for Job {
 pub(crate) struct Editor {
     pub config: AiConfig,
     disk: AiConfig,
+    from_wizard: bool,
     load_failed: bool,
     pub io: Option<Io>,
     named_from: String,
     typed: String,
-    forget: Option<CredentialTarget>,
+    forget: Vec<CredentialTarget>,
+    repairs: Vec<KeyRepair>,
     pub has_key: bool,
+    pub key_read_failed: bool,
     pub detected: Option<Detected>,
     models: Vec<String>,
+    codex: Option<codex::ModelCache>,
+    codex_rx: Option<Receiver<codex::ModelCache>>,
+    codex_needs_read: bool,
+    offline_rx: Option<Receiver<Settings>>,
     job: Option<Job>,
     key_saved_for: Option<CredentialTarget>,
 }
 
 impl Editor {
     pub fn new(settings: &Settings, fixture: &AiConfig, io: Option<Io>) -> Self {
-        let (config, disk, load_failed) = match io.map(|io| (io.load)()) {
-            Some(Ok(Some(saved))) => (saved.clone(), saved, false),
-            Some(Ok(None)) => (wizard_config(settings), AiConfig::default(), false),
-            Some(Err(_)) => (AiConfig::default(), AiConfig::default(), true),
-            None => (fixture.clone(), fixture.clone(), false),
+        let (config, from_wizard, load_failed) = match io.map(|io| (io.load)()) {
+            Some(Ok(Some(saved))) => (saved, false, false),
+            Some(Ok(None)) => (wizard_config(settings), true, false),
+            Some(Err(_)) => (AiConfig::default(), false, true),
+            None if settings.get(crate::settings_data::WIZARD_PROVIDER).is_some() => (wizard_config(settings), false, false),
+            None => (fixture.clone(), false, false),
         };
         let mut editor = Self {
-            named_from: config.custom.clone(), config, disk, load_failed, io, typed: String::new(),
-            forget: None, has_key: false, detected: None, models: Vec::new(), job: None, key_saved_for: None,
+            named_from: config.custom.clone(), disk: config.clone(), config, from_wizard, load_failed, io, typed: String::new(),
+            forget: Vec::new(), repairs: Vec::new(), has_key: false, key_read_failed: false, detected: None,
+            models: Vec::new(), codex: None, codex_rx: None, codex_needs_read: true,
+            offline_rx: None, job: None, key_saved_for: None,
         };
         editor.check_key();
         editor.models = editor.local_models();
@@ -142,9 +170,9 @@ impl Editor {
         }
     }
 
-    pub fn request_refusal(&self, store: &Store, settings: &Settings, draft_offline: bool) -> Option<&'static str> {
+    pub fn request_refusal(&self, store: &Store, saved_offline: bool, draft_offline: bool) -> Option<&'static str> {
         self.unavailable(store).or_else(|| {
-            let offline = settings.offline() || self.io.is_some_and(|io| (io.offline)());
+            let offline = saved_offline || self.io.is_some_and(|io| (io.offline)());
             (!wizard_logic::request_allowed(draft_offline, offline)).then_some(sprawl_advisor::OFFLINE_MSG)
         })
     }
@@ -156,35 +184,91 @@ impl Editor {
     }
 
     pub fn forgetting(&self) -> bool {
-        self.forget.is_some() && self.forget == self.target()
+        self.target().is_some_and(|target| self.forget.contains(&target))
     }
 
     pub fn has_saved_provider(&self) -> bool {
         !self.named_from.is_empty()
     }
 
+    pub fn saved_provider_pick(&self) -> usize {
+        self.config.customs.iter().position(|c| c.name.eq_ignore_ascii_case(&self.named_from)).map_or(0, |i| i + 1)
+    }
+
     fn check_key(&mut self) {
         let target = self.target();
         if target != self.key_saved_for {
-            self.has_key = target.is_some() && self.io.is_some_and(|io| (io.key_saved)(self.config.provider, &self.config.base_url));
+            let read = self.io.filter(|_| target.is_some()).map_or(Ok(false), |io| (io.key_saved)(self.config.provider, &self.config.base_url));
+            self.key_read_failed = read.is_err();
+            self.has_key = read.unwrap_or(false);
             self.key_saved_for = target;
         }
     }
 
     fn local_models(&self) -> Vec<String> {
-        self.io.map_or_else(Vec::new, |io| (io.local_models)(self.config.provider))
+        if self.config.provider == Provider::ClaudeCode {
+            self.io.map_or_else(Vec::new, |io| (io.local_models)(Provider::ClaudeCode))
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn reload_codex_cache(&mut self) {
+        self.codex_needs_read = true;
+    }
+
+    pub fn load_codex_cache(&mut self, wake: Option<Wake>) -> Result<(), &'static str> {
+        let (Some(io), Some(wake)) = (self.io, wake) else { return Ok(()); };
+        if self.config.provider == Provider::Codex && self.codex_needs_read && self.codex_rx.is_none() {
+            self.codex_needs_read = false;
+            self.codex_rx = Some(io.launch(Some(wake), io.codex_cache).map_err(|_| "Couldn't start reading the Codex model list.")?);
+        }
+        Ok(())
+    }
+
+    pub fn poll_codex_cache(&mut self) -> Option<bool> {
+        let cache = completed(self.codex_rx.as_ref()?)?;
+        self.codex_rx = None;
+        let loaded = cache.is_some();
+        if let Some(cache) = cache { self.codex = Some(cache); }
+        Some(loaded)
+    }
+
+    pub fn refresh_offline(&mut self, store: Store, settings: Settings, wake: Option<Wake>) -> Result<(), &'static str> {
+        let (Some(io), Some(wake)) = (self.io, wake) else { return Ok(()); };
+        self.offline_rx = Some(io.launch(Some(wake), move || snapshot(&store, &settings))
+            .map_err(|_| "Couldn't start reading Work offline.")?);
+        Ok(())
+    }
+
+    pub fn poll_offline(&mut self) -> Option<Option<Settings>> {
+        let result = completed(self.offline_rx.as_ref()?)?;
+        self.offline_rx = None;
+        Some(result)
+    }
+
+    pub fn cancel_offline_refresh(&mut self) {
+        self.offline_rx = None;
     }
 
     pub fn model_choices(&self) -> &[String] {
-        &self.models
+        if self.config.provider == Provider::Codex {
+            self.codex.as_ref().map_or(&[], |cache| cache.models.as_slice())
+        } else {
+            &self.models
+        }
     }
 
     pub fn model_pick(&self) -> usize {
-        self.models.iter().position(|model| model == self.config.model.trim()).map_or(0, |i| i + 1)
+        self.model_choices().iter().position(|model| model == self.config.model.trim()).map_or(0, |i| i + 1)
     }
 
     pub fn effort_levels(&self) -> Vec<String> {
-        effort::levels(self.config.provider, &self.config.base_url, &self.config.model)
+        if self.config.provider == Provider::Codex {
+            self.codex.as_ref().map_or_else(Vec::new, |cache| cache.efforts(&self.config.model))
+        } else {
+            effort::levels(self.config.provider, &self.config.base_url, &self.config.model)
+        }
     }
 
     pub fn cancel_request(&mut self) {
@@ -235,11 +319,11 @@ impl Editor {
                 if let Some(url) = models::preset_url(i) { self.address(url.into()); }
             }
             (Field::Address, Text(url)) => {
-                let before = (self.has_key, self.forgetting(), models::preset_index(&self.config.base_url), self.effort_levels());
+                let before = (self.has_key, self.key_read_failed, self.forgetting(), models::preset_index(&self.config.base_url), self.effort_levels());
                 let had_key_or_models = !self.typed.is_empty() || !self.models.is_empty();
                 self.address(url);
                 return had_key_or_models || before != (
-                    self.has_key, self.forgetting(), models::preset_index(&self.config.base_url), self.effort_levels(),
+                    self.has_key, self.key_read_failed, self.forgetting(), models::preset_index(&self.config.base_url), self.effort_levels(),
                 );
             }
             (Field::Name, Text(name)) => {
@@ -258,7 +342,7 @@ impl Editor {
                 return levels != self.effort_levels();
             }
             (Field::ModelList, Choice(i)) => {
-                if let Some(model) = i.checked_sub(1).and_then(|i| self.models.get(i)) {
+                if let Some(model) = i.checked_sub(1).and_then(|i| self.model_choices().get(i)) {
                     self.config.model = model.clone();
                     self.cancel_request();
                 }
@@ -280,9 +364,8 @@ impl Editor {
 
     pub fn running(&self) -> bool { self.job.is_some() }
 
-    pub fn start(&mut self, action: Action, store: &Store, settings: &Settings, draft_offline: bool,
-        wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<&'static str, String> {
-        if let Some(why) = self.request_refusal(store, settings, draft_offline) { return Err(why.into()); }
+    pub fn start(&mut self, action: Action, store: &Store, settings: &Settings,
+        wake: Option<Wake>) -> Result<&'static str, String> {
         if self.running() { return Err("An AI check is already running.".into()); }
         let Some(io) = self.io else { return Err("AI settings are unavailable in this run.".into()); };
         let mut config = self.config.clone();
@@ -293,33 +376,29 @@ impl Editor {
             if config.provider == Provider::Off { return Err("Choose a provider first.".into()); }
             if let Some(why) = wizard_logic::ai_address_error(&config) { return Err(why); }
         }
+        let clear_models = action == Action::Test && config.provider.needs_key();
         let store = store.clone();
         let settings = settings.clone();
-        let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { rx, stop: stop.clone() });
-        std::thread::spawn(move || {
-            let result = if stop.load(Relaxed) || (io.offline)() || snapshot(&store, &settings).offline() {
+        let stopped = stop.clone();
+        let rx = io.launch(wake, move || {
+            if stopped.load(Relaxed) || (io.offline)() || snapshot(&store, &settings).offline() {
                 Err(sprawl_advisor::OFFLINE_MSG.into())
             } else if action == Action::Detect {
                 Ok(Answer::Detected((io.probe)()))
             } else if config.provider.needs_key() {
                 (io.list)(config.provider, &config.base_url, (!key.is_empty()).then_some(key.as_str())).map(Answer::Tested)
             } else {
-                (io.test_cli)(&config, stop).map(|()| Answer::Tested(Vec::new()))
-            };
-            let _ = tx.send(result);
-            if let Some(wake) = wake { wake(); }
-        });
+                (io.test_cli)(&config, stopped).map(|()| Answer::Tested(Vec::new()))
+            }
+        }).map_err(|_| "Couldn't start the AI check. Try again.")?;
+        self.job = Some(Job { rx, stop });
+        if clear_models { self.models.clear(); }
         Ok(if action == Action::Detect { "Looking for providers on this PC..." } else { "Testing the connection..." })
     }
 
     pub fn poll(&mut self) -> Option<(String, bool)> {
-        let result = match self.job.as_ref()?.rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => Err("The check didn't finish. Try again.".into()),
-        };
+        let result = completed(&self.job.as_ref()?.rx)?.unwrap_or_else(|| Err("The check didn't finish. Try again.".into()));
         self.job = None;
         Some(match result {
             Ok(Answer::Detected(found)) => {
@@ -348,8 +427,8 @@ impl Editor {
     }
 
     pub fn forget_key(&mut self) {
-        if self.has_key {
-            self.forget = self.target();
+        if self.has_key && !self.forgetting() {
+            self.forget.extend(self.target());
             self.connection_changed();
         }
     }
@@ -362,43 +441,60 @@ impl Editor {
 
     pub fn reset(&mut self) {
         self.select(Provider::Off);
-        self.forget = None;
+        self.forget.clear();
+        self.repairs.clear();
     }
 
     pub fn cancel(&mut self, original: &AiConfig) {
         self.config = original.clone();
         self.named_from = original.custom.clone();
-        self.forget = None;
+        self.forget.clear();
+        self.repairs.clear();
         self.connection_changed();
     }
 
     pub fn dirty(&self, original: &AiConfig, web_lookup: bool) -> bool {
-        &self.config != original || web_lookup != original.web_lookup || !self.typed.trim().is_empty() || self.forget.is_some()
+        &self.config != original || web_lookup != original.web_lookup || !self.typed.trim().is_empty()
+            || !self.forget.is_empty() || !self.repairs.is_empty()
     }
 
     pub fn prepare(&self, web_lookup: bool) -> Result<AiConfig, String> {
         let mut config = self.config.clone();
         config.web_lookup = web_lookup;
-        config.base_url = config.base_url.trim().into();
-        config.model = config.model.trim().into();
-        config.custom = wizard_logic::ai_name(&config.custom);
+        let connection = |cfg: &AiConfig| (cfg.provider, cfg.base_url.clone(), cfg.model.clone(), cfg.custom.clone());
+        // A key retry or permission edit does not edit the named provider. The active
+        // connection and the saved entry can legitimately differ after a concurrent save.
+        if connection(&self.config) != connection(&self.disk) {
+            config.base_url = config.base_url.trim().into();
+            config.model = config.model.trim().into();
+            config.custom = wizard_logic::ai_name(&config.custom);
+            if !config.keep_custom(&self.named_from) {
+                return Err("Another saved provider already has that name.".into());
+            }
+        }
         if let Some(why) = wizard_logic::ai_address_error(&config) { return Err(why); }
-        if !config.keep_custom(&self.named_from) {
-            return Err("Another saved provider already has that name.".into());
+        if matches!(config.provider, Provider::ClaudeCode | Provider::Codex) {
+            models::cli_model(&config)?;
         }
         Ok(config)
     }
 
-    pub fn save(&mut self, edit: &AiConfig) -> Result<(AiConfig, Vec<&'static str>), String> {
+    pub fn save(&mut self, store: &Store, edit: &AiConfig) -> Result<(AiConfig, Vec<&'static str>), String> {
         let io = self.io.ok_or("AI settings are unavailable in this run.")?;
         let key = self.typed.trim();
-        let (saved, issues) = (io.save)(edit, &self.disk, (!key.is_empty()).then_some(key), self.forget.as_ref())
+        let (saved, failures) = (io.save)(store, edit, &self.disk, self.from_wizard, (!key.is_empty()).then_some(key), &self.forget, &self.repairs)
             .map_err(|e| format!("Couldn't save the AI settings. {e}"))?;
+        let issues = failures.messages();
+        let retry_key = if failures.put { std::mem::take(&mut self.typed) } else { String::new() };
         self.disk = saved.clone();
-        if issues.is_empty() {
-            self.key_saved_for = None;
-            self.cancel(&saved);
-        }
+        self.from_wizard = false;
+        self.key_saved_for = None;
+        self.has_key = false;
+        self.key_read_failed = false;
+        self.cancel(&saved);
+        self.typed = retry_key;
+        self.forget = failures.forget;
+        self.repairs = failures.repairs;
         Ok((saved, issues))
     }
 }

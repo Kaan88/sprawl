@@ -233,7 +233,8 @@ mod tests {
     /// The room left counts what the bin already holds, by its records.
     #[test]
     fn what_the_bin_holds_is_counted() {
-        let dir = std::env::temp_dir().join(format!("sprawl-held-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-held-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("$IAAAAAA.txt"), record(Path::new(r"C:\a.txt"), 700, 0)).unwrap();

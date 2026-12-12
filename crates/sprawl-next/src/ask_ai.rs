@@ -2,7 +2,6 @@
 //! reports results; the page decides whether they still belong to the scan on screen.
 
 use std::path::PathBuf;
-use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
@@ -17,7 +16,6 @@ use sprawl_advisor::llm::{Stop, agent::{self, AiRun, ChatEvent}};
 use sprawl_advisor::memory::{CleanerProposal, Label, Memory, Pref, Proposal};
 use sprawl_advisor::Finding;
 use sprawl_core::Tree;
-use sprawl_shell::settings::Settings;
 
 use crate::cleaners_page::Policy;
 
@@ -67,13 +65,19 @@ pub enum Message {
 
 struct Worker {
     rx: mpsc::Receiver<Message>,
-    questions: Option<mpsc::Sender<String>>,
+    questions: Option<(AiConfig, mpsc::Sender<String>)>,
     stop: Stop,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+    }
+}
+
+impl Worker {
+    fn ask(&self, cfg: &AiConfig, question: &str) -> bool {
+        self.questions.as_ref().is_some_and(|(active, tx)| active == cfg && tx.send(question.into()).is_ok())
     }
 }
 
@@ -195,12 +199,12 @@ impl Pane {
         self.invalidate(Some(context.generation));
         self.generation = Some(context.generation);
         let sent = if extra.is_empty() { q.to_string() } else { format!("{q}\n\n{extra}") };
-        if self.worker.as_ref().and_then(|w| w.questions.as_ref()).is_none_or(|tx| tx.send(sent.clone()).is_err()) {
+        if !self.worker.as_ref().is_some_and(|w| w.ask(&cfg, &sent)) {
             self.cancel();
             let (tx, questions) = mpsc::channel();
             let (events, rx) = mpsc::channel();
             let stop = Stop::default();
-            self.worker = Some(Worker { rx, questions: Some(tx.clone()), stop: stop.clone() });
+            self.worker = Some(Worker { rx, questions: Some((cfg.clone(), tx.clone())), stop: stop.clone() });
             let allowed = web.allowed.clone();
             let _ = tx.send(sent);
             std::thread::spawn(move || {
@@ -340,7 +344,7 @@ fn send(tx: &mpsc::Sender<Message>, event: Message) {
 
 fn worker_allowed(stop: &Stop) -> Result<(), String> {
     if stop.load(Relaxed) { return Err("Stopped.".into()); }
-    if sprawl_advisor::offline() || Settings::load().offline() { return Err(sprawl_advisor::OFFLINE_MSG.into()); }
+    if sprawl_advisor::offline() { return Err(sprawl_advisor::OFFLINE_MSG.into()); }
     Ok(())
 }
 
@@ -350,7 +354,7 @@ fn ask_consent(tx: &mpsc::Sender<Message>, stop: &Stop, allowed: &AtomicBool, qu
     let (reply, rx) = mpsc::channel();
     send(tx, Message::Consent(query.into(), reply));
     let until = std::time::Instant::now() + Duration::from_secs(600);
-    while std::time::Instant::now() < until && !stop.load(Relaxed) && !sprawl_advisor::offline() {
+    while std::time::Instant::now() < until && !stop.load(Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(answer) => return answer && !stop.load(Relaxed) && !sprawl_advisor::offline(),
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
@@ -360,11 +364,11 @@ fn ask_consent(tx: &mpsc::Sender<Message>, stop: &Stop, allowed: &AtomicBool, qu
     false
 }
 
-pub fn config(policy: Policy, settings: &Settings) -> Result<AiConfig, String> {
+pub fn config(policy: Policy) -> Result<AiConfig, String> {
     if cfg!(test) {
         return Err("AI is unavailable in this run.".into());
     }
-    configured(policy, settings.offline() || sprawl_advisor::offline(), || crate::settings_ai::saved_config(settings))
+    configured(policy, sprawl_advisor::offline(), crate::settings_ai::saved_config)
 }
 
 fn configured(policy: Policy, offline: bool, read: impl FnOnce() -> Result<AiConfig, String>) -> Result<AiConfig, String> {
@@ -382,25 +386,6 @@ fn configured(policy: Policy, offline: bool, read: impl FnOnce() -> Result<AiCon
         return Err(why);
     }
     Ok(cfg)
-}
-
-/// Only the scan snapshot and effects file made for an in-app Claude Code turn.
-pub fn claude_worker_args(args: &[String], temp: &Path) -> bool {
-    let [mcp, tree_arg, tree, out_arg, out, model_arg, _model, tail @ ..] = args else { return false };
-    if mcp != "--mcp" || tree_arg != "--tree" || out_arg != "--out" || model_arg != "--model"
-        || !tail.is_empty() && !matches!(tail, [a] if a == "--chat")
-            && !matches!(tail, [a, b] if a == "--chat" && b == "--web")
-    {
-        return false;
-    }
-    let (Ok(tree), Ok(out), Ok(temp)) = (sprawl_core::local::lexical(Path::new(tree)), sprawl_core::local::lexical(Path::new(out)), sprawl_core::local::lexical(temp)) else {
-        return false;
-    };
-    let Some(dir) = tree.parent() else { return false };
-    let root = temp.join("sprawl-claude-runs");
-    tree.ends_with("scan.dtsn") && out == dir.join("out.jsonl") && dir.parent() == Some(root.as_path())
-        && dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("run-"))
-            .is_some_and(|n| n.split('-').count() == 3 && n.split('-').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
 }
 
 pub fn explain(paths: impl IntoIterator<Item = (PathBuf, u64)>, apps: bool) -> String {
@@ -458,6 +443,19 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_session_only_reuses_its_own_saved_provider_settings() {
+        let (tx, rx) = mpsc::channel();
+        let (_, replies) = mpsc::channel();
+        let cfg = AiConfig { provider: Provider::OpenAi, model: "fixture".into(), ..AiConfig::default() };
+        let worker = Worker { rx: replies, questions: Some((cfg.clone(), tx)), stop: Stop::default() };
+        let changed = AiConfig { web_lookup: !cfg.web_lookup, ..cfg.clone() };
+        assert!(!worker.ask(&changed, "About the new configuration"));
+        assert!(worker.ask(&cfg, "About the same scan"));
+        assert_eq!(rx.try_recv().unwrap(), "About the same scan");
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn chat_shows_progress_and_answer_and_clear_cancels_the_session() {
         let mut pane = Pane::new("Question");
         let (tx, stop) = pane.fixture(7);
@@ -509,23 +507,6 @@ mod tests {
         assert!(ask_consent(&tx, &stop, &web.allowed, "Third query"));
         pane.action(&Hit::Stop, &web);
         assert!(!ask_consent(&tx, &stop, &web.allowed, "Stopped query"));
-    }
-
-    #[test]
-    fn only_in_app_claude_snapshot_arguments_are_routed_to_disk_tools() {
-        let args = |tail: &[&str]| {
-            ["--mcp", "--tree", r"C:\Temp\sprawl-claude-runs\run-1-2-3\scan.dtsn",
-                "--out", r"C:\Temp\sprawl-claude-runs\run-1-2-3\out.jsonl", "--model", "fixture"]
-                .into_iter().chain(tail.iter().copied()).map(str::to_string).collect::<Vec<_>>()
-        };
-        let temp = Path::new(r"C:\Temp");
-        assert!(claude_worker_args(&args(&[]), temp));
-        assert!(claude_worker_args(&args(&["--chat", "--web"]), temp));
-        assert!(!claude_worker_args(&args(&["--web"]), temp));
-        assert!(!claude_worker_args(&["--mcp".into()], temp));
-        let mut elsewhere = args(&[]);
-        elsewhere[4] = r"C:\Users\Ada\out.jsonl".into();
-        assert!(!claude_worker_args(&elsewhere, temp));
     }
 
     #[test]

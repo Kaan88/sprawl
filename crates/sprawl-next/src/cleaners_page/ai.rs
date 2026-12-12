@@ -176,7 +176,7 @@ impl CleanersPage {
         if self.frozen().is_some() || self.cleanup.is_reviewing() {
             return Err("Finish the current file operation before asking.".into());
         }
-        let cfg = ask_ai::config(self.policy, &self.ai_settings)?;
+        let cfg = ask_ai::config(self.policy)?;
         let generation = self.ai_generation().ok_or("Wait for Cleaners to finish reading, then ask.")?;
         if !self.memory_ready() { return Err("Couldn't read what Advisor remembers.".into()); }
         if self.cleanup.is_measuring() && !matches!(hit, Hit::ExplainApps) {

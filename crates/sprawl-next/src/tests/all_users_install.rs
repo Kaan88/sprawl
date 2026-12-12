@@ -45,14 +45,14 @@ type Run = Option<Option<std::os::windows::io::OwnedHandle>>;
 /// A window whose Check for Updates finds `latest()` and whose all-users look answers `look`;
 /// Setup downloads into a temp folder of its own, and `run` stands for running it as
 /// administrator (None: the prompt was declined; Some(None): started, no process to wait on).
-fn window_with(tag: &str, look: Result<Option<Avail>, String>, run: Run) -> (Next, Receiver<Msg>, Arc<Seen>, PathBuf) {
+fn window_with(tag: &str, look: Result<Option<Avail>, String>, run: Run) -> (sprawl_core::local::OwnedDir, Next, Receiver<Msg>, Arc<Seen>, PathBuf) {
     let (mut n, _, _, messages) = window(Ok(Some(latest())));
-    let parent = std::env::temp_dir().join(format!("sprawl-next-all-users-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&parent);
+    let cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), &format!("sprawl-next-all-users-{tag}")).unwrap();
+    let parent = cleanup.path().join("setup");
     let seen = Arc::new(Seen::default());
     let mut m = Machine::inert();
     m.setup_parent = Some(parent.clone());
-    m.fetch = Arc::new(|_, _| Ok(SETUP.to_vec()));
+    m.fetch = Arc::new(|_, _, permit| { permit()?; Ok(SETUP.to_vec()) });
     let s = seen.clone();
     let run = Mutex::new(Some(run));
     m.run_setup = Arc::new(move |_, path, args| {
@@ -60,8 +60,20 @@ fn window_with(tag: &str, look: Result<Option<Avail>, String>, run: Run) -> (Nex
         run.lock().unwrap().take().flatten()
     });
     n.updater.machine = m;
-    n.updater.look_all = Arc::new(move || look.clone());
-    (n, messages, seen, parent)
+    n.updater.look_all = Arc::new(move |permit| { permit()?; look.clone() });
+    (cleanup, n, messages, seen, parent)
+}
+
+#[test]
+fn equal_tags_get_distinct_owned_setup_parents() {
+    let (first, n1, _, _, p1) = window_with("busy", Ok(None), None);
+    let (second, n2, _, _, p2) = window_with("busy", Ok(None), None);
+    assert_ne!(p1, p2);
+    let root1 = first.path().to_path_buf();
+    let root2 = second.path().to_path_buf();
+    drop((n1, n2));
+    drop((first, second));
+    assert!(!root1.exists() && !root2.exists());
 }
 
 /// `cmd /c exit <code>`: a stand-in for Setup that ends with `code`.
@@ -164,7 +176,7 @@ fn the_card_s_install_is_chosen_only_by_its_own_press_and_no_is_the_default() {
 /// Install closes it and starts the all-users look.
 #[test]
 fn the_window_starts_the_install_only_from_the_offer_s_install() {
-    let (mut n, messages, seen, _) = window_with("card", Err("GitHub didn't answer".into()), Some(None));
+    let (_cleanup, mut n, messages, seen, _) = window_with("card", Err("GitHub didn't answer".into()), Some(None));
     for name in [KeyName::Enter, KeyName::Escape] {
         open_offer(&mut n);
         n.help_card_event(&key(name, false, false));
@@ -190,7 +202,7 @@ fn install_looks_for_the_latest_release_and_runs_its_checked_setup_as_administra
         return;
     }
     // Setup started with no process to wait on: held, and this copy closes (1.0.16)
-    let (mut n, messages, seen, parent) = window_with("ok", Ok(Some(latest())), Some(None));
+    let (_cleanup, mut n, messages, seen, parent) = window_with("ok", Ok(Some(latest())), Some(None));
     press_install(&mut n);
     assert_eq!(n.page.said.as_deref(), Some(updates::ALL_USERS_LOOKING));
     assert!(n.updater.all_users);
@@ -217,7 +229,7 @@ fn an_install_that_ends_any_other_way_leaves_nothing_for_the_next_update() {
         return;
     }
     // the prompt declined: nothing ran
-    let (mut n, messages, seen, parent) = window_with("declined", Ok(Some(latest())), None);
+    let (_cleanup, mut n, messages, seen, parent) = window_with("declined", Ok(Some(latest())), None);
     press_install(&mut n);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
@@ -226,8 +238,8 @@ fn an_install_that_ends_any_other_way_leaves_nothing_for_the_next_update() {
     an_ordinary_look_offers_the_bar(&mut n, &messages, &seen);
     let _ = std::fs::remove_dir_all(parent);
     // a Setup that doesn't download intact is never run
-    let (mut n, messages, seen, parent) = window_with("bad", Ok(Some(latest())), Some(None));
-    n.updater.machine.fetch = Arc::new(|_, _| Ok(b"something else".to_vec()));
+    let (_cleanup, mut n, messages, seen, parent) = window_with("bad", Ok(Some(latest())), Some(None));
+    n.updater.machine.fetch = Arc::new(|_, _, permit| { permit()?; Ok(b"something else".to_vec()) });
     press_install(&mut n);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
@@ -236,7 +248,7 @@ fn an_install_that_ends_any_other_way_leaves_nothing_for_the_next_update() {
     an_ordinary_look_offers_the_bar(&mut n, &messages, &seen);
     let _ = std::fs::remove_dir_all(parent);
     // Setup ran and failed: the window comes back and says so
-    let (mut n, messages, seen, parent) = window_with("failed", Ok(Some(latest())), Some(Some(ends_with(1))));
+    let (_cleanup, mut n, messages, seen, parent) = window_with("failed", Ok(Some(latest())), Some(Some(ends_with(1))));
     press_install(&mut n);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
     assert_eq!(next_step(&mut n, &messages), Effect::Hide, "hidden while Setup runs");
@@ -245,7 +257,7 @@ fn an_install_that_ends_any_other_way_leaves_nothing_for_the_next_update() {
     an_ordinary_look_offers_the_bar(&mut n, &messages, &seen);
     let _ = std::fs::remove_dir_all(parent);
     // a file operation started while Setup downloaded: Setup is not run
-    let (mut n, messages, seen, parent) = window_with("busy", Ok(Some(latest())), Some(None));
+    let (_cleanup, mut n, messages, seen, parent) = window_with("busy", Ok(Some(latest())), Some(None));
     press_install(&mut n);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
     n.page.deleting.pretend_running();
@@ -260,7 +272,7 @@ fn an_install_that_ends_any_other_way_leaves_nothing_for_the_next_update() {
 /// for Updates still offers its bar, and the flag is cleared.
 #[test]
 fn a_flag_left_set_never_sends_an_update_to_setup() {
-    let (mut n, messages, seen, _) = window_with("stale", Ok(Some(latest())), Some(None));
+    let (_cleanup, mut n, messages, seen, _) = window_with("stale", Ok(Some(latest())), Some(None));
     n.updater.all_users = true;
     n.update_look(true);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
@@ -273,7 +285,7 @@ fn a_flag_left_set_never_sends_an_update_to_setup() {
 /// A latest release older than this copy is not installed: Setup has no check of its own.
 #[test]
 fn install_refuses_a_release_older_than_this_copy() {
-    let (mut n, messages, seen, _) = window_with("older", Ok(Some(release("0.0.1"))), Some(None));
+    let (_cleanup, mut n, messages, seen, _) = window_with("older", Ok(Some(release("0.0.1"))), Some(None));
     press_install(&mut n);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
     assert_eq!(n.page.said.as_deref(), Some(updates::all_users_failed(&updates::all_users_older("0.0.1", logic::current())).as_str()));
@@ -287,7 +299,7 @@ fn install_refuses_a_release_older_than_this_copy() {
 #[test]
 fn no_release_or_a_failed_look_says_so_and_changes_nothing() {
     for (look, why) in [(Ok(None), updates::ALL_USERS_NONE.to_string()), (Err("GitHub didn't answer".to_string()), "GitHub didn't answer".to_string())] {
-        let (mut n, messages, seen, _) = window_with("none", look, Some(None));
+        let (_cleanup, mut n, messages, seen, _) = window_with("none", look, Some(None));
         press_install(&mut n);
         assert_eq!(next_step(&mut n, &messages), Effect::None);
         assert_eq!(n.page.said.as_deref(), Some(updates::all_users_failed(&why).as_str()));
@@ -301,7 +313,7 @@ fn no_release_or_a_failed_look_says_so_and_changes_nothing() {
 #[test]
 fn install_is_refused_where_1_0_16_refused_it() {
     let refused = |tag: &str, set: &dyn Fn(&mut Next), said: Option<&str>| {
-        let (mut n, messages, seen, _) = window_with(tag, Ok(Some(latest())), Some(None));
+        let (_cleanup, mut n, messages, seen, _) = window_with(tag, Ok(Some(latest())), Some(None));
         set(&mut n);
         n.install_for_all_users();
         assert_eq!(n.page.said.as_deref(), said, "{tag}");
@@ -323,5 +335,5 @@ fn install_is_refused_where_1_0_16_refused_it() {
     refused("running", &|n| n.updater.running = true, None);
     refused("working", &|n| n.updater.working = true, None);
     // a test build's own all-users look never goes online
-    assert!((crate::updates::Updater::default().look_all)().is_err());
+    assert!((crate::updates::Updater::default().look_all)(&mut || Ok(())).is_err());
 }

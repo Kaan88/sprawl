@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn search_uses_the_search_tabs_language() {
-        let dir = crate::fixtures::dir("sprawl-more-search");
+        let (dir, _cleanup) = crate::fixtures::dir("sprawl-more-search");
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::write(dir.join("a").join("big.iso"), vec![0u8; 20_000]).unwrap();
         std::fs::write(dir.join("small.iso"), vec![0u8; 100]).unwrap();
@@ -405,7 +405,8 @@ mod tests {
 
     #[test]
     fn search_by_last_opened_reads_the_files_time() {
-        let dir = std::env::temp_dir().join(format!("sprawl-more-da-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-more-da-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("note.txt"), b"x").unwrap();
         let t = tree_of(&dir);
@@ -428,7 +429,8 @@ mod tests {
     /// for are "not checked" (times-20).
     #[test]
     fn an_empty_range_is_not_reported_as_nothing_checked() {
-        let dir = std::env::temp_dir().join(format!("sprawl-more-decided-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-more-decided-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for n in ["a.txt", "b.txt", "c.txt", "gone.txt"] {
@@ -453,7 +455,8 @@ mod tests {
     #[test]
     fn a_scan_only_or_csv_view_cannot_search_by_a_time() {
         use crate::used::{Accessed, Unseen};
-        let dir = std::env::temp_dir().join(format!("sprawl-more-times-off-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-more-times-off-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("note.txt"), b"x").unwrap();
@@ -471,7 +474,8 @@ mod tests {
     /// A folder and a matching file inside it count once in the total, not twice.
     #[test]
     fn a_folder_and_its_matching_child_count_once() {
-        let dir = std::env::temp_dir().join(format!("sprawl-more-once-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-more-once-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("iso")).unwrap();
         std::fs::write(dir.join("iso").join("big.iso"), vec![0u8; 20_000]).unwrap();
@@ -487,7 +491,8 @@ mod tests {
     #[test]
     fn growth_selects_case_distinct_current_siblings_exactly() {
         use sprawl_core::{Node, ScanMethod};
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-case-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-case-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let root = dir.join("Synthetic");
         let mut old = Tree { volumes: Vec::new(), root_path: root.clone(), nodes: vec![
             Node { name: root.display().to_string(), is_dir: true, children: vec![1, 2], ..Default::default() },
@@ -510,7 +515,8 @@ mod tests {
 
     #[test]
     fn growth_compares_with_history() {
-        let dir = std::env::temp_dir().join(format!("sprawl-more-growth-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-more-growth-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let base = dir.join("history");
         let root = dir.join("data");
         std::fs::create_dir_all(root.join("keeps")).unwrap();

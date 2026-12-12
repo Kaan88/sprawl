@@ -728,12 +728,13 @@ fn driven(args: &[String], tree_file: PathBuf, out_path: Option<PathBuf>, mode: 
     };
     let mut facts = Facts::gather();
     facts.attach_usage(&tree);
-    // An in-app run creates its effects file before starting the server. Keep the parent
-    // pinned and open the existing file itself, refusing links and replacement.
-    let held = out_path.as_ref().and_then(|p| p.parent()).and_then(|p| sprawl_core::local::directory(p).ok());
-    let out = held.as_ref().zip(out_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str())).and_then(|(parent, name)| {
+    // Keep the parent pinned and open or create the effects file through that handle.
+    // The in-app worker already creates its file. A separate invocation can name a new file.
+    let local_out = out_path.as_deref().and_then(|p| sprawl_core::local::lexical(p).ok());
+    let held = local_out.as_deref().and_then(|p| p.parent()).and_then(|p| sprawl_core::local::directory(p).ok());
+    let out = held.as_ref().zip(local_out.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str())).and_then(|(parent, name)| {
         use sprawl_core::local::{APPEND_DATA, Disposition, Kind, READ_ATTRIBUTES, SHARE_READ, SHARE_WRITE};
-        parent.open_in(name, APPEND_DATA | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, Disposition::Open, Kind::File, true).ok()
+        parent.open_in(name, APPEND_DATA | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, Disposition::OpenOrCreate, Kind::File, true).ok()
     });
     if out_path.is_some() && out.is_none() {
         for call in recv { let _ = call.reply.send(Err("Sprawl couldn't open the scan's effects file.".into())); }
@@ -1350,17 +1351,18 @@ mod tests {
         assert!(chat_config(Path::new("s.exe"), Path::new("t"), Path::new("o"), "m", true).contains("--web"));
     }
 
-    fn bridge_fixture() -> (PathBuf, Tree) {
-        let dir = std::env::temp_dir().join(format!("sprawl-bridge-{}", crate::store::nonce()));
+    fn bridge_fixture() -> (PathBuf, Tree, crate::fixtures::Cleanup) {
+        let mut dir = std::env::temp_dir().join(format!("sprawl-bridge-{}", crate::store::nonce()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lib.rs"), b"// test fixture").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
-        (dir, tree)
+        (dir, tree, cleanup)
     }
 
     #[test]
     fn bridge_answers() {
-        let (dir, tree) = bridge_fixture();
+        let (dir, tree, _cleanup) = bridge_fixture();
         let facts = Facts::from_apps(Vec::new());
         let mut shown = None;
         let root = tree.path_of(sprawl_core::ROOT).display().to_string();
@@ -1410,7 +1412,7 @@ mod tests {
 
     #[test]
     fn elevated_app_reads_only_the_screen_for_a_client_that_isnt() {
-        let (dir, tree) = bridge_fixture();
+        let (dir, tree, _cleanup) = bridge_fixture();
         let root = tree.path_of(sprawl_core::ROOT).display().to_string();
         let app = crate::facts::App { name: "Here".into(), publisher: None, kind: crate::facts::AppKind::Installed, locations: vec![PathBuf::from(&root)], last_used: Some((std::time::SystemTime::now(), crate::facts::UsedFrom::Prefetch)), how_to_remove: String::new() };
         let away = crate::facts::App { name: "Elsewhere app".into(), locations: vec![PathBuf::from(r"Q:\Programs\Away")], ..app.clone() };

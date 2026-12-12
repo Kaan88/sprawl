@@ -35,6 +35,7 @@ sprawl-shell = { path = "../sprawl-shell" }
 # the installed copy's start: Setup's hand-off, the per-user copy, Settings > Apps' Uninstall
 sprawl-install = { path = "../sprawl-install" }
 sprawl-map = { path = "../sprawl-map" }
+serde_json = "1"
 # The map's swap chain is handed to the toolkit's composition layer (a DirectComposition visual).
 windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Globalization"] }
 

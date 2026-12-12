@@ -141,6 +141,8 @@ pub fn remembered(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32, geo: &mut
         y = line_with_button(k, view, y, &n, "Review in Cleaners", crate::ask_ai::Hit::ReviewCleaners.into(), None);
         k.hline(view.x, y - 1.0, view.w);
     }
+    let command = format!("Use Sprawl from your own Claude Code\n{}", crate::mcp_setup::setup_command());
+    y = line_with_button(k, view, y, &command, "Copy setup command", Hit::CopyMcpSetup, None);
     // the preferences and folder labels, and the box to remember one
     y = fold(k, view, y, &rem::remembers_line(m, pg.show_memory), pg.show_memory, Hit::MemShow);
     if pg.show_memory {
