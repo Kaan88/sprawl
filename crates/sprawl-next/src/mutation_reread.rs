@@ -32,7 +32,9 @@ pub(crate) struct Rereads {
     approximate: bool,
     pub(crate) unpublished_patch: bool,
     changed_areas: BTreeMap<String, Instant>,
+    completed_renames: BTreeMap<String, Instant>,
     changed_anywhere: Option<Instant>,
+    rename_note: Option<String>,
 }
 
 enum Area {
@@ -111,7 +113,7 @@ impl Rereads {
         self.supersede(Instant::now());
         self.unpublished_patch = false;
         self.approximate = false;
-        self.stale_scan = roots.iter().any(|root| self.overlaps_change(root, Some(began)));
+        self.stale_scan = roots.iter().any(|root| self.overlaps_change(root, Some(began)) || self.overlaps_rename(root, Some(began)));
     }
 
     fn mark_changed(&mut self, area: &Area, when: Instant) {
@@ -135,7 +137,16 @@ impl Rereads {
 
     fn stale_place(&self, place: &Place) -> bool {
         let read_since = place.read_since.filter(|_| place.saved.is_none() && place.errors == 0);
-        !place.scan && self.overlaps_change(&search_places::norm(&place.root), read_since)
+        let root = search_places::norm(&place.root);
+        !place.scan && (self.overlaps_change(&root, read_since) || self.overlaps_rename(&root, place.read_since))
+    }
+
+    fn overlaps_rename(&self, root: &str, read_since: Option<Instant>) -> bool {
+        self.completed_renames.iter().any(|(path, changed)| read_since.is_none_or(|started| started <= *changed) && overlaps(path, root))
+    }
+
+    pub(super) fn read_precedes_rename(&self, place: &Place) -> bool {
+        place.read_since.is_some_and(|started| self.overlaps_rename(&search_places::norm(&place.root), Some(started)))
     }
 
     pub(crate) fn scan_refusal(&self) -> Option<&'static str> {
@@ -320,6 +331,32 @@ impl Next {
         self.record_mutation_area(now, targets, area, uncertain);
     }
 
+    /// A rename is already complete when it returns. Its rereads are observations
+    /// and need no delayed fence for a drive read started after the rename.
+    pub(super) fn reread_after_rename(&mut self, cx: &mut Cx<'_, Msg>, scan: u64, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
+        self.record_completed_rename(Instant::now(), scan, targets, areas, uncertain);
+        self.watch_mutation_rereads(cx);
+    }
+
+    pub(super) fn record_completed_rename(&mut self, now: Instant, scan: u64, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
+        let same_scan = scan == self.page.scan_id;
+        let targets = if same_scan { targets } else { Vec::new() };
+        let area = Area::Paths(areas.iter().map(|area| search_places::norm(area)).collect());
+        let uncovered = targets.is_empty() && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| area.overlaps(root));
+        self.page.rereads.stale_scan |= (same_scan && uncertain) || uncovered;
+        self.page.more.cancel_overlapping_drive_reads(areas);
+        for path in areas {
+            self.page.rereads.completed_renames.insert(search_places::norm(path), now);
+        }
+        self.page.rereads.enqueue(now, self.page.scan_id, targets, Area::Paths(Vec::new()));
+        self.page.touch();
+    }
+
+    pub(super) fn say_rename_reread(&mut self, note: String) {
+        self.page.rereads.rename_note = Some(note.clone());
+        self.page.said = Some(note);
+    }
+
     fn record_mutation_area(&mut self, now: Instant, targets: Vec<RowPath>, area: Area, uncertain: bool) {
         let uncovered = targets.is_empty() && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| {
             area.overlaps(root)
@@ -356,6 +393,11 @@ impl Next {
     pub(super) fn clear_mutation_wait_note(&mut self) {
         if self.page.said.as_deref() == Some(WAIT) && self.page.rereads.scan_refusal() != Some(WAIT) {
             self.page.said = None;
+        }
+        if !self.page.rereads.busy() && !self.page.rereads.unpublished_patch {
+            if let Some(note) = self.page.rereads.rename_note.take() {
+                if self.page.said.as_deref() == Some(note.as_str()) { self.page.said = None; }
+            }
         }
     }
 
@@ -418,6 +460,40 @@ mod tests {
     use super::*;
     use crate::{find, header::Scanned, listing::tests::tree_of, Poster};
     use std::sync::Arc;
+
+    #[test]
+    fn a_completed_rename_only_invalidates_overlapping_reads_older_than_it() {
+        let (mut n, _) = crate::tests::dispatching();
+        let now = Instant::now();
+        let old: PathBuf = r"X:\Parent\Old".into();
+        let new: PathBuf = r"X:\Parent\New".into();
+        let mut dormant = find::of_scan(Arc::new(tree_of(&[("file", 0, 1, false)])));
+        dormant.scan = false;
+        dormant.read_since = Some(now - Duration::from_millis(1));
+        dormant.root = r"X:\Parent".into();
+        let sibling = Place { root: r"X:\Parent\Sibling".into(), ..dormant.clone() };
+        let refreshed = Place { read_since: Some(now + Duration::from_millis(1)), errors: 1, ..dormant.clone() };
+        n.record_completed_rename(now, n.page.scan_id, Vec::new(), &[old, new], false);
+        assert_eq!(n.page.rereads.next_wake(now), None, "a completed rename creates no fence");
+        assert!(n.page.rereads.stale_place(&dormant));
+        assert!(n.page.rereads.read_precedes_rename(&dormant));
+        assert!(!n.page.rereads.stale_place(&sibling));
+        assert!(!n.page.rereads.read_precedes_rename(&sibling));
+        assert!(!n.page.rereads.stale_place(&refreshed));
+    }
+
+    #[test]
+    fn a_failed_final_rename_reread_clears_its_temporary_status() {
+        let (mut n, _) = crate::tests::dispatching();
+        n.page.tree = Some(Arc::new(tree_of(&[("new.txt", 0, 1, false)])));
+        let path = n.page.tree.as_ref().unwrap().path_of(1);
+        n.say_rename_reread("Renamed old.txt to new.txt. Reading its folder again…".into());
+        let round = Round { scan: n.page.scan_id, results: vec![(path, Read::Unknown)], last: true };
+        n.apply_mutation_round(round);
+        n.clear_mutation_wait_note();
+        assert!(n.page.said.is_none(), "the temporary success line cannot hide the final stale warning");
+        assert_eq!(n.page.rereads.note([]), Some(STALE_SCAN));
+    }
 
     #[test]
     fn rereview_reverting_to_the_shown_filter_rebuilds_it_after_a_patch() {

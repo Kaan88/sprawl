@@ -264,6 +264,59 @@ pub const SHARE_READ: u32 = 1;
 pub const SHARE_WRITE: u32 = 2;
 pub const SHARE_DELETE: u32 = 4;
 
+/// The real directories reviewed for a folder rename. These handles keep them from
+/// being renamed away while the check runs and let the caller recheck their listings.
+pub struct RenameFolders(Vec<(File, std::time::SystemTime)>);
+
+impl RenameFolders {
+    pub fn unchanged(&self) -> bool {
+        self.0.iter().all(|(file, time)| file.metadata().and_then(|m| m.modified()).is_ok_and(|now| now == *time))
+    }
+}
+
+/// Visit a directory's live entries by handles, passing their paths relative to the
+/// source. A link is an entry in its own right. None means the visitor refused an entry.
+pub fn review_rename_folder(source: &File, mut visit: impl FnMut(&Path) -> bool) -> io::Result<Option<RenameFolders>> {
+    use crate::attr::{DIRECTORY, REPARSE_POINT};
+    let mut folders = vec![(source.try_clone()?, source.metadata()?.modified()?)];
+    let mut pending = vec![(0, PathBuf::new())];
+    let mut buffer = Vec::new();
+    while let Some((at, relative)) = pending.pop() {
+        let mut children = Vec::new();
+        let mut result = Ok(true);
+        let listed = crate::walk::dir::list(&folders[at].0, &mut buffer, &mut |wide, attrs, _, _, _, id| {
+            let Ok(name) = String::from_utf16(wide) else {
+                result = Err(io::Error::other("A folder entry has an unreadable name"));
+                return false;
+            };
+            if matches!(name.as_str(), "." | "..") {
+                return true;
+            }
+            if !visit(&relative.join(&name)) {
+                result = Ok(false);
+                return false;
+            }
+            if attrs & DIRECTORY != 0 && attrs & REPARSE_POINT == 0 {
+                children.push((name, id));
+            }
+            true
+        });
+        if !result? { return Ok(None); }
+        if !listed { return Err(io::Error::other("A folder listing could not be read")); }
+        for (name, id) in children {
+            let (child, _) = open_rel(&folders[at].0, &name, READ_DATA | READ_ATTRIBUTES, SHARE_READ, Disposition::Open, Kind::Folder)?;
+            check_plain(&child, Kind::Folder)?;
+            if id != 0 && identity(&child)?.1 != id {
+                return Err(io::Error::other("A directory entry changed during the check"));
+            }
+            pending.push((folders.len(), relative.join(name)));
+            let time = child.metadata()?.modified()?;
+            folders.push((child, time));
+        }
+    }
+    Ok(Some(RenameFolders(folders)))
+}
+
 /// One plain name: no separator, stream, wildcard or device character, not `.` or `..`, and
 /// not ending in a dot or space (which Windows paths would drop).
 fn plain_name(name: &str) -> io::Result<Vec<u16>> {

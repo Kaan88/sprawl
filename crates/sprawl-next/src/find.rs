@@ -131,7 +131,8 @@ pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let started = Instant::now();
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = super::scan_folder(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), omitted: Vec::new(), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
+    let ix = CompactIndex::build_live_until(&tree, || true).expect("an uncancelled index build completes");
+    Ok(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), omitted: Vec::new(), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.

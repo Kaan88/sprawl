@@ -1634,7 +1634,7 @@ impl Next {
             let path = path.clone();
             let identity = self.local_inventory.get(&root).cloned().flatten();
             let stamp = drives::VolumeStamp { root: root.clone(), identity, network: None };
-            self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |_| sprawl_core::scan_std(&path, |_| {}));
+            self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |progress| sprawl_core::walk::inventory(&path, progress));
         }
         #[cfg(not(test))]
         self.page.more.read_drive(root);
@@ -2626,6 +2626,9 @@ impl Next {
         self.page.tree = Some(Arc::new(t));
         self.page.rereads.unpublished_patch = true;
         if self.page.filtered.is_some() || self.page.filtering.is_some() {
+            self.scan_pending = true;
+            self.page.places_changed();
+            self.invalidate_search();
             self.apply_filter(true);
         } else {
             self.tree_changed();
@@ -3214,6 +3217,9 @@ impl Next {
                     self.page.reading.remove(at);
                 }
                 match result {
+                    Ok(place) if self.page.rereads.read_precedes_rename(&place) => {
+                        self.page.failed.push((label, "This folder changed while it was being read. Scan it again to see the current results.".into()));
+                    }
                     Ok(place) if place.volume.as_ref().is_some_and(|stamp| {
                         stamp.network.is_none()
                             && (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root))
@@ -5570,7 +5576,10 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
-                    KeyAct::Rename => self.rename_command(),
+                    KeyAct::Rename => {
+                        self.rename_command();
+                        if self.page.rename.is_some() || self.page.deleting.modal() { cx.forget_click(); }
+                    }
                     KeyAct::CopyFiles => self.search_copy_files(drives::scan_stamp, |paths, recheck| {
                         let Some(owner) = winicon::hwnd(cx.window()) else { return Ok(false) };
                         sprawl_shell::clipboard::copy_files_checked(owner, paths, recheck)
@@ -5841,18 +5850,8 @@ impl App for Next {
         self.watch_sync();
         let l = self.page.lay(w, h);
         let popup = self.popup_open();
-        let typing = self.typing_box();
-        let focused = typing && active;
-        // a box of the tab's page has the keyboard (the Cleaners goal box): its caret blinks
-        let body_caret = self.body_caret(cx.anim(), popup, active);
-        let body_box = body_caret.map(|(r, _)| r);
-        let caret_on = if let Some((_, on)) = body_caret {
-            on
-        } else if self.page.focus == Focus::Filter {
-            self.page.filter.field_mut().blink_caret(cx.anim(), "filter", self.blink, focused)
-        } else {
-            self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused)
-        };
+        let focused = self.typing_box() && active;
+        let (body_box, caret_on) = self.frame_caret(cx.anim(), active);
         let view = View { w, h, active, maximized: cx.maximized(), caret_on, bar_active: self.bar.active().0 };
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
@@ -5906,6 +5905,9 @@ impl App for Next {
         if focused {
             // the caret's blink redraws its box only
             cx.animating(ime_rect);
+        }
+        if let Some(r) = self.page.rename.as_ref().and_then(search_rename::Dialog::ime_rect).filter(|_| active) {
+            cx.animating(r);
         }
         if let Some(r) = body_box.filter(|_| active) {
             cx.animating(r);
@@ -6038,6 +6040,22 @@ impl Next {
             Focus::Filter => !popup,
             Focus::Rows => false,
         }
+    }
+
+    fn frame_caret(&mut self, anim: &mut mdshared_ui::anim::Animator, active: bool) -> (Option<Rect>, bool) {
+        if let Some(dialog) = &mut self.page.rename {
+            return (None, dialog.blink_caret(anim, self.blink, active));
+        }
+        if let Some((rect, on)) = self.body_caret(anim, self.popup_open(), active) {
+            return (Some(rect), on);
+        }
+        let focused = self.typing_box() && active;
+        let (field, name) = if self.page.focus == Focus::Filter {
+            (&mut self.page.filter, "filter")
+        } else {
+            (&mut self.page.field, "search")
+        };
+        (None, field.field_mut().blink_caret(anim, name, self.blink, focused))
     }
 
     #[cfg(test)]

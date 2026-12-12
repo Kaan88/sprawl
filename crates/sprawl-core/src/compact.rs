@@ -78,6 +78,9 @@ pub struct CompactIndex {
     flags: Vec<u8>,
     /// Levels below the root, at most 255.
     depth: Vec<u8>,
+    /// Populated only for live Search places that can be asked to rename an item.
+    file_ids: Vec<u64>,
+    volumes: Vec<(PathBuf, u64)>,
     /// Every folder's place in path order, made on the first folder sort.
     ranks: OnceLock<Vec<u32>>,
 }
@@ -95,7 +98,19 @@ impl CompactIndex {
 
     /// Build an index while it is still wanted, including within wide directories.
     pub fn build_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
-        Self::build_into(tree, None, wanted)
+        Self::build_into(tree, None, false, wanted)
+    }
+
+    /// Build an index that can prove which file a live Search result described.
+    pub fn build_live_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+        Self::build_into(tree, None, !tree.volumes.is_empty(), wanted)
+    }
+
+    /// (Branch volume serial, file index) recorded by the same scan as this item.
+    pub fn recorded_identity(&self, item: u32) -> Option<(u64, u64)> {
+        let id = *self.file_ids.get(item as usize)?;
+        if id == 0 { return None; }
+        Some((crate::scanned_volume(&self.volumes, &self.path_of(item))?, id))
     }
 
     /// Build the index and record the tree's node for each item ID.
@@ -106,11 +121,11 @@ impl CompactIndex {
     /// Build an index and its node map while the scan is still wanted.
     pub fn build_with_nodes_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<(CompactIndex, Vec<u32>)> {
         let mut nodes = Vec::new();
-        let ix = Self::build_into(tree, Some(&mut nodes), wanted)?;
+        let ix = Self::build_into(tree, Some(&mut nodes), false, wanted)?;
         Some((ix, nodes))
     }
 
-    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>, record_ids: bool, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
         if !wanted() {
             return None;
         }
@@ -119,6 +134,10 @@ impl CompactIndex {
         }
         let n0 = tree.nodes.len();
         let mut ix = CompactIndex { root: tree.root_path.clone(), ..Default::default() };
+        if record_ids {
+            ix.file_ids.reserve(n0);
+            ix.volumes.clone_from(&tree.volumes);
+        }
         if n0 == 0 {
             ix.starts.push(0);
             return Some(ix);
@@ -186,6 +205,9 @@ impl CompactIndex {
             if let Some(nodes) = nodes.as_deref_mut() {
                 nodes.push(old as u32);
             }
+            if record_ids {
+                ix.file_ids.push(node.id);
+            }
             ix.size.push(node.size);
             ix.modified.push(node.modified.map_or(NO_TIME, unix_secs));
             ix.flags.push(flags);
@@ -210,6 +232,7 @@ impl CompactIndex {
         ix.modified.shrink_to_fit();
         ix.flags.shrink_to_fit();
         ix.depth.shrink_to_fit();
+        ix.file_ids.shrink_to_fit();
         ix.odd.shrink_to_fit();
         ix.abs.shrink_to_fit();
         Some(ix)
@@ -244,6 +267,7 @@ impl CompactIndex {
             + self.modified.capacity() * 8
             + self.flags.capacity()
             + self.depth.capacity()
+            + self.file_ids.capacity() * 8
             + self.ranks.get().map_or(0, |r| r.capacity() * 4)
     }
 

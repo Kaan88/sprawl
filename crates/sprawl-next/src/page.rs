@@ -508,6 +508,16 @@ pub struct Page {
     rev: u64,
 }
 
+fn listed_for_mutation<T: Copy + Eq + std::hash::Hash>(listed: &[T], mut rows: impl Iterator<Item = T> + Clone) -> bool {
+    let mut selected = rows.clone();
+    let Some(first) = selected.next() else { return true };
+    if selected.all(|row| row == first) {
+        return listed.contains(&first);
+    }
+    let listed: HashSet<_> = listed.iter().copied().collect();
+    rows.all(|row| listed.contains(&row))
+}
+
 impl Page {
     /// The page as it opens. `settings` gives the menus' ticks and the table's saved columns;
     /// `icon_face` says whether Windows' icon font can be drawn (the caller may set the field
@@ -1058,8 +1068,7 @@ impl Page {
         if !self.live() || (selection.gen, selection.place_gen, selection.scan_id) != (self.hits.gen, self.place_gen, self.scan_id) {
             return Some("The results changed since that selection was made, so nothing was done.");
         }
-        let listed: HashSet<_> = self.hits.rows.iter().copied().collect();
-        if selection.rows.iter().chain(&self.picks).any(|r| !listed.contains(r)) {
+        if !listed_for_mutation(&self.hits.rows, selection.rows.iter().chain(&self.picks).copied()) {
             return Some(sprawl_shell::manual_delete::pick_words(false).1);
         }
         self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
@@ -2060,6 +2069,20 @@ impl Page {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_single_selected_row_does_not_build_a_membership_table() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Row(u32);
+        impl std::hash::Hash for Row {
+            fn hash<H: std::hash::Hasher>(&self, _: &mut H) {
+                panic!("one requested row needs no hash table");
+            }
+        }
+        let rows = [Row(1), Row(2), Row(3)];
+        assert!(super::listed_for_mutation(&rows, [Row(3), Row(3)].into_iter()));
+        assert!(!super::listed_for_mutation(&rows, [Row(4)].into_iter()));
+        assert!(!super::listed_for_mutation(&[1, 2, 3], [2, 4].into_iter()));
+    }
     use super::*;
 
     fn page() -> Page {

@@ -11,6 +11,8 @@ use crate::{page, row_action::RowPath, rowmenu::SearchRows, Next};
 const CHANGED: &str = "The results changed while the question was open, so nothing was renamed.";
 const GONE: &str = "It isn't there any more. Scan again to refresh the results.";
 const REPLACED: &str = "It was replaced while the question was open. Scan again first.";
+const NOT_RECORDED: &str = "The scan didn't record which item this is. Scan its folder before renaming it.";
+const REPLACED_SINCE_SCAN: &str = "This item changed since it was scanned. Scan its folder again before renaming it.";
 const KIND_CHANGED: &str = "It changed since it was found (a file became a folder or the other way round). Scan again first.";
 const FOLDER_CHANGED: &str = "The folder changed since its drive was read, so what it holds isn't known. Refresh the drive's results (or scan the folder) and try again.";
 const BUSY: &str = "Renaming waits until scanning, Check again and other file operations finish.";
@@ -77,17 +79,19 @@ fn new_name(old: &str, is_dir: bool, typed: &str) -> Result<String, String> {
     Ok(name)
 }
 
-type Identity = (u64, u128);
+/// The volume serial and file index are the same Windows values recorded by a scan.
+type Identity = (u64, u64);
 
 fn identity(file: &File) -> io::Result<Identity> {
-    // Some filesystems only supply the legacy volume serial and file index.
-    local::full_identity(file).or_else(|_| local::identity(file).map(|(volume, id)| (volume.into(), id.into())))
-        .and_then(|id| if id.1 == 0 { Err(io::Error::other("No file identity")) } else { Ok(id) })
+    let volume = local::volume_id(file).filter(|&v| v != 0).ok_or_else(|| io::Error::other("No volume identity"))?;
+    let (_, id) = local::identity(file)?;
+    if id == 0 { return Err(io::Error::other("No file identity")); }
+    Ok((volume, id))
 }
 
 #[derive(Debug, PartialEq)]
 enum Bad {
-    Name(String),
+    Name { why: String, initial: String },
     Stop(String),
 }
 
@@ -131,18 +135,25 @@ impl Source<'_> {
         self.check(&file)
     }
 
-    fn rename(&self, expected: Identity, name: &str, before_move: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), Bad> {
+    fn rename(&self, expected: Identity, name: &str, before_move: impl FnOnce(&Path, &File) -> Result<Option<local::RenameFolders>, String>) -> Result<(), Bad> {
         let parent = self.parent().map_err(Bad::Stop)?;
-        let file = self.open(&parent, local::DELETE, local::SHARE_READ | local::SHARE_WRITE).map_err(Bad::Stop)?;
+        let access = local::DELETE | if self.is_dir { local::READ_DATA } else { 0 };
+        let file = self.open(&parent, access, local::SHARE_READ | local::SHARE_WRITE).map_err(Bad::Stop)?;
         let to = self.path.with_file_name(name);
-        before_move(&to).map_err(Bad::Stop)?;
         if self.check(&file).map_err(Bad::Stop)? != expected {
             return Err(Bad::Stop(REPLACED.into()));
         }
-        let taken = || Bad::Name(format!("“{name}” is already in that folder. Choose another name."));
-        if !same_spelling(self.name().map_err(Bad::Stop)?, name) && to.symlink_metadata().is_ok() {
+        let taken = || Bad::Name { why: format!("“{name}” is already in that folder. Choose another name."), initial: name.into() };
+        let occupied = !same_spelling(self.name().map_err(Bad::Stop)?, name) && to.symlink_metadata().is_ok();
+        let reviewed = before_move(&to, &file).map_err(Bad::Stop)?;
+        if occupied {
             return Err(taken());
         }
+        if reviewed.as_ref().is_some_and(|folders| !folders.unchanged()) {
+            return Err(Bad::Stop("The folder's contents changed during the rename check. Nothing was renamed.".into()));
+        }
+        // Windows may refuse a directory rename with handles open below it.
+        drop(reviewed);
         // Even a collision after the check cannot replace the destination. The source
         // and destination folder are the handles already checked, even for a case change.
         parent.rename_in(&file, name, false).map_err(|e| {
@@ -203,6 +214,39 @@ fn subtree(ix: &CompactIndex, id: u32) -> Range<u32> {
     id..end
 }
 
+/// Use the original spelling in overlapping indexes, including on a case-sensitive
+/// drive. The selected index itself has an even better key: its item ordinal.
+fn exact_item(ix: &CompactIndex, path: &Path) -> Option<u32> {
+    if ix.is_empty() { return None; }
+    let mut item = 0;
+    for part in path.strip_prefix(ix.root_path()).ok()?.iter() {
+        let end = subtree(ix, item).end;
+        let mut next = item + 1;
+        while next < end && part != ix.name(next).as_str() {
+            next = subtree(ix, next).end;
+        }
+        if next == end { return None; }
+        item = next;
+    }
+    Some(item)
+}
+
+fn rename_in_tree(tree: &mut sprawl_core::Tree, node: usize, old: &Path, to: &Path, name: &str) {
+    let parent = tree.nodes[node].parent.expect("a rename has a parent");
+    if let Some(collision) = tree.nodes[parent].children.iter().copied().find(|&i| i != node && tree.nodes[i].name == name) {
+        // The move could only succeed because the destination was free on disk.
+        sprawl_shell::tree_edit::detach(tree, collision);
+    }
+    let moved: Vec<_> = tree.volumes.iter().filter_map(|(path, volume)| {
+        let tail = path.strip_prefix(old).ok()?;
+        let path = if tail.as_os_str().is_empty() { to.to_path_buf() } else { to.join(tail) };
+        Some((path, *volume))
+    }).collect();
+    tree.volumes.retain(|(path, _)| !path.starts_with(old) && !path.starts_with(to));
+    tree.volumes.extend(moved);
+    tree.nodes[node].name = name.into();
+}
+
 fn more_folder_refusal(ix: &CompactIndex, id: u32, never: &Never) -> Option<String> {
     let matcher = never.tail_matcher();
     for item in subtree(ix, id) {
@@ -222,11 +266,41 @@ struct Target {
     row: RowPath,
     is_dir: bool,
     identity: Identity,
+    index: Arc<CompactIndex>,
+    item: u32,
+    refresh_drive: bool,
 }
 
 struct Review {
     scan_node: Option<usize>,
     folder_read: Option<SystemTime>,
+    identity: Identity,
+}
+
+fn review_folder(file: &File, old: &Path, to: &Path) -> Result<Option<local::RenameFolders>, String> {
+    use std::os::windows::fs::MetadataExt;
+    let unavailable = |e| format!("Sprawl couldn't check what the folder holds ({e}), so nothing was renamed.");
+    let metadata = file.metadata().map_err(unavailable)?;
+    if !metadata.is_dir() || metadata.file_attributes() & sprawl_core::attr::REPARSE_POINT != 0 {
+        return Ok(None);
+    }
+    let never = Never::default_list();
+    let tails = never.tail_matcher();
+    let mut refusal = None;
+    let reviewed = local::review_rename_folder(file, |relative| {
+        let name = relative.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if relative.parent().is_some_and(|p| p.as_os_str().is_empty()) || tails.maybe(name) {
+            for path in [old.join(relative), to.join(relative)] {
+                if let Some(rule) = never.path_hit(&path) {
+                    refusal = Some(protected_child(&path.display().to_string(), rule));
+                    return false;
+                }
+            }
+        }
+        true
+    }).map_err(unavailable)?;
+    if let Some(why) = refusal { return Err(why); }
+    Ok(reviewed)
 }
 
 impl Next {
@@ -301,7 +375,9 @@ impl Next {
             }
             // Stage only a node that the whole scan can identify by its exact spelling.
             let node = sprawl_advisor::find_path(whole, path).filter(|&n| whole.path_of(n) == path).ok_or(CHANGED)?;
-            return Ok(Review { scan_node: Some(node), folder_read });
+            let file_id = whole.nodes[node].id;
+            let volume = whole.volume_of(path).filter(|_| file_id != 0).ok_or(NOT_RECORDED)?;
+            return Ok(Review { scan_node: Some(node), folder_read, identity: (volume, file_id) });
         }
         if is_dir {
             folder_read = Some(place.read_at.ok_or(FOLDER_CHANGED)?);
@@ -312,7 +388,8 @@ impl Next {
                 return Err(why);
             }
         }
-        Ok(Review { scan_node, folder_read })
+        let identity = place.ix.recorded_identity(id).ok_or(NOT_RECORDED)?;
+        Ok(Review { scan_node, folder_read, identity })
     }
 
     pub(super) fn rename_command(&mut self) {
@@ -324,6 +401,8 @@ impl Next {
             1 => {}
             _ => return self.refuse("F2 renames one result at a time. Pick just one."),
         }
+        self.let_go_presses();
+        self.page.last_press = None;
         match self.begin_rename() {
             Ok(dialog) => self.page.rename = Some(dialog),
             Err(why) => self.page.deleting.notice("Not renamed", &why),
@@ -337,20 +416,23 @@ impl Next {
         let row = self.search_row_path(result).ok_or(CHANGED)?;
         let (place, id) = self.page.hits.item(result).ok_or(CHANGED)?;
         let is_dir = place.ix.is_dir(id);
+        let index = place.ix.clone();
+        let refresh_drive = place.slot.is_some();
         let review = self.rename_review(&selection, &row, is_dir)?;
         let source = Source { path: row.named_path(), is_dir, folder_read: review.folder_read };
-        let identity = source.observe()?;
+        if source.observe()? != review.identity {
+            return Err(REPLACED_SINCE_SCAN.into());
+        }
         let initial = source.name()?.to_owned();
-        Ok(Dialog::new(Target { selection, row, is_dir, identity }, &initial))
+        Ok(Dialog::new(Target { selection, row, is_dir, identity: review.identity, index, item: id, refresh_drive }, &initial))
     }
 
     fn rename_confirm(&mut self, mut dialog: Dialog, reread: impl FnOnce(&mut Self, u64, Vec<RowPath>, &[PathBuf], bool)) {
         let target = &dialog.target;
         let path = target.row.named_path();
-        match self.rename_checked(target, dialog.field.text()) {
+        match self.rename_checked(target, dialog.typed()) {
             Ok((name, review)) => self.rename_refresh(target, &name, review, reread),
-            Err(Bad::Name(why)) => {
-                let initial = dialog.field.text().to_owned();
+            Err(Bad::Name { why, initial }) => {
                 dialog.edit(&initial, why);
                 self.page.rename = Some(dialog);
             }
@@ -363,17 +445,20 @@ impl Next {
         let path = target.row.named_path();
         let review = self.rename_review(&target.selection, &target.row, target.is_dir).map_err(Bad::Stop)?;
         let source = Source { path, is_dir: target.is_dir, folder_read: review.folder_read };
-        if source.observe().map_err(Bad::Stop)? != target.identity {
+        if review.identity != target.identity || source.observe().map_err(Bad::Stop)? != target.identity {
             return Err(Bad::Stop(REPLACED.into()));
         }
-        let name = new_name(source.name().map_err(Bad::Stop)?, target.is_dir, typed).map_err(Bad::Name)?;
-        source.rename(target.identity, &name, |to| {
+        let name = new_name(source.name().map_err(Bad::Stop)?, target.is_dir, typed)
+            .map_err(|why| Bad::Name { why, initial: typed.into() })?;
+        source.rename(target.identity, &name, |to, file| {
             let kept = self.rename_keeps()?;
             if let Some(why) = path_refusal(path, &kept).or_else(|| path_refusal(to, &kept)) {
                 return Err(why);
             }
+            let reviewed = if target.is_dir { review_folder(file, path, to)? } else { None };
             target.row.verify(drives::scan_stamp)?;
-            self.rename_fresh(&target.selection)
+            self.rename_fresh(&target.selection)?;
+            Ok(reviewed)
         })?;
         Ok((name, review))
     }
@@ -381,38 +466,43 @@ impl Next {
     fn rename_refresh(&mut self, target: &Target, name: &str, review: Review, reread: impl FnOnce(&mut Self, u64, Vec<RowPath>, &[PathBuf], bool)) {
         let old = target.row.named_path();
         let to = old.with_file_name(name);
-        let parent = old.parent().expect("renamed in a folder");
         let old_name = old.file_name().expect("renamed a named item").to_string_lossy();
         let case_only = same_spelling(&old_name, name);
-        if !case_only {
-            self.omit_renamed_results(old);
+        let omit = !case_only || old.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if omit {
+            self.omit_renamed_results(target);
         }
         let scan = target.selection.scan_id;
-        let areas = [parent.to_path_buf()];
+        let areas = [old.to_path_buf(), to.clone()];
         if let Some(node) = review.scan_node {
             let mut tree = self.page.tree.take().expect("reviewed scan");
             let root = tree.component_roots().into_iter().find(|root| old.starts_with(root)).expect("reviewed scan root");
             let again = sprawl_shell::shellmenu::rescan_target(&to, &root);
-            Arc::make_mut(&mut tree).nodes[node].name = name.into();
+            rename_in_tree(Arc::make_mut(&mut tree), node, old, &to, name);
             // Publish through the same path as a reread, including a rebuild of any filter.
             self.publish_rescanned_tree(Arc::unwrap_or_clone(tree));
             reread(self, scan, vec![target.row.at(&again)], &areas, false);
-            self.page.said = Some(format!("Renamed {old_name} to {name}. Reading its folder again…"));
+            self.say_rename_reread(format!("Renamed {old_name} to {name}. Reading its folder again…"));
         } else {
             reread(self, scan, Vec::new(), &areas, false);
-            if !case_only {
+            if omit {
                 self.other_search_places_changed();
             }
-            let line = if case_only { "The list may still show the old spelling until the drive is read again" } else { "It shows under its new name once the drive is read again" };
-            self.page.said = Some(format!("Renamed {old_name} to {name}. {line} (Refresh under the results)."));
+            let line = if !target.refresh_drive {
+                "Scan its folder to see the new name in Search."
+            } else if !omit {
+                "The list may still show the old spelling until the drive is read again (Refresh under the results)."
+            } else {
+                "It shows under its new name once the drive is read again (Refresh under the results)."
+            };
+            self.page.said = Some(format!("Renamed {old_name} to {name}. {line}"));
         }
     }
 
-    fn omit_renamed_results(&mut self, old: &Path) {
-        let old = search_places::norm(old);
-        let range = |ix: &CompactIndex| {
-            let id = search_places::covered(ix, &old)?.start;
-            (id != 0).then(|| subtree(ix, id))
+    fn omit_renamed_results(&mut self, target: &Target) {
+        let range = |ix: &Arc<CompactIndex>| {
+            let id = if Arc::ptr_eq(ix, &target.index) { target.item } else { exact_item(ix, target.row.named_path())? };
+            Some(subtree(ix, id))
         };
         let affected: Vec<_> = self.page.more.slots().iter().enumerate().filter_map(|(slot, p)| {
             let place = p.as_ref().filter(|place| place.as_of.is_none())?;
@@ -470,6 +560,12 @@ pub(crate) struct Dialog {
     armed: Armed<Control>,
     hover: Option<Control>,
     note: String,
+    initial: String,
+    displayed_initial: String,
+    edited: bool,
+    path_area: Rect,
+    path_scroll: crate::help::Scroll,
+    path_bar: mdshared_ui::scroll::BarPointer,
     entry: Rect,
     rename: Rect,
     cancel: Rect,
@@ -485,6 +581,12 @@ impl Dialog {
             armed: Armed::new(),
             hover: None,
             note: String::new(),
+            initial: String::new(),
+            displayed_initial: String::new(),
+            edited: false,
+            path_area: Rect::default(),
+            path_scroll: crate::help::Scroll::default(),
+            path_bar: mdshared_ui::scroll::BarPointer::default(),
             entry: Rect::default(),
             rename: Rect::default(),
             cancel: Rect::default(),
@@ -497,26 +599,43 @@ impl Dialog {
     fn edit(&mut self, name: &str, note: String) {
         self.note = note;
         self.focus = Control::Name;
+        self.edited = false;
+        self.initial = name.into();
         let field = self.field.field_mut();
         field.set_text(name);
+        self.displayed_initial = field.text().into();
         field.select_all();
-        if let Some(ext) = extension(name).filter(|_| !self.target.is_dir) {
-            let stem = name.len() - ext.len() - 1;
+        if let Some(ext) = extension(&self.displayed_initial).filter(|_| !self.target.is_dir) {
+            let stem = self.displayed_initial.len() - ext.len() - 1;
             while field.caret().0 > stem {
                 field.key(EditKey::Left, false, true);
             }
         }
     }
 
+    fn typed(&self) -> &str {
+        if !self.edited && self.field.text() == self.displayed_initial { &self.initial } else { self.field.text() }
+    }
+
     pub(super) fn release_presses(&mut self) {
         self.armed.cancel();
         self.field.cancel_press();
         self.input.cancel();
+        self.path_bar.cancel();
         self.hover = None;
     }
 
     pub(super) fn ime_rect(&self) -> Option<Rect> {
-        (self.focus == Control::Name && !self.input.menu_open()).then(|| self.field.text_rect(self.entry))
+        self.name_focused().then(|| self.field.text_rect(self.entry))
+    }
+
+    fn name_focused(&self) -> bool {
+        self.focus == Control::Name && !self.input.menu_open()
+    }
+
+    pub(super) fn blink_caret(&mut self, anim: &mut mdshared_ui::anim::Animator, blink: Option<std::time::Duration>, active: bool) -> bool {
+        let focused = active && self.name_focused();
+        self.field.field_mut().blink_caret(anim, FIELD_TIMER, blink, focused)
     }
 
     pub(super) fn timer(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -531,8 +650,10 @@ impl Dialog {
             p.paragraph_height_wrapped(Face::Ui, 13.0, inner, &self.note, Wrap::Anywhere) + 10.0
         };
         let fixed = 18.0 + 24.0 + 14.0 + 20.0 + note_h + 10.0 + field::HEIGHT + 14.0 + button::HEIGHT + 18.0;
-        let path_h = p.paragraph_height_wrapped(Face::Ui, 13.0, inner, &path, Wrap::Anywhere)
-            .min((window.h - fixed - 48.0).max(18.0));
+        let path_width = (inner - 16.0).max(1.0);
+        let path_height = p.paragraph_height_wrapped(Face::Ui, 13.0, path_width, &path, Wrap::Anywhere);
+        let path_h = path_height.min((window.h - fixed - 48.0).max(18.0));
+        self.path_scroll.layout(path_height, path_h);
         let height = fixed + path_h;
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - height / 2.0, width, height);
         p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
@@ -548,13 +669,17 @@ impl Dialog {
         }
         p.paragraph_wrapped(Face::Ui, 13.0, x, y, inner, "New name for", pal.text, Wrap::Words);
         y += 20.0;
-        let path_area = Rect::new(x, y, inner, path_h);
-        let clip = p.clip(path_area);
-        p.paragraph_wrapped(Face::Ui, 13.0, x, y, inner, &path, pal.text, Wrap::Anywhere);
+        self.path_area = Rect::new(x, y, inner, path_h);
+        let clip = p.clip(self.path_area);
+        p.paragraph_wrapped(Face::Ui, 13.0, x, y - self.path_scroll.top(), path_width, &path, pal.text, Wrap::Anywhere);
         p.restore(clip);
-        self.entry = Rect::new(x, path_area.bottom() + 10.0, inner, field::HEIGHT);
+        if let Some((track, thumb)) = self.path_thumb() {
+            mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, self.path_bar.active().0);
+        }
+        self.entry = Rect::new(x, self.path_area.bottom() + 10.0, inner, field::HEIGHT);
+        let focused = view.active && self.name_focused();
         field::draw(p, pal, self.entry, &mut self.field, field::Look {
-            focused: self.focus == Control::Name && view.active && !self.input.menu_open(),
+            focused,
             high_contrast: hc, ..field::Look::default()
         }, view.caret_on);
         let y = self.entry.bottom() + 14.0;
@@ -574,6 +699,24 @@ impl Dialog {
         self.input.draw_menu(p, pal, window);
     }
 
+    fn path_thumb(&self) -> Option<(Rect, Rect)> {
+        mdshared_ui::scroll::scrollbar(self.path_area, self.path_scroll.height(), self.path_scroll.visible(), self.path_scroll.top())
+    }
+
+    fn scroll_path(&mut self, event: &Event, pointer: (f32, f32), now: std::time::Instant) -> bool {
+        let Some(thumb) = self.path_thumb() else { return false; };
+        let mut view = mdshared_ui::viewport::Viewport::new(
+            (0.0, self.path_scroll.height().into()), (0.0, self.path_scroll.visible().into()));
+        view.offset.1 = self.path_scroll.top().into();
+        let out = crate::listing::bar_pointer_event(&mut self.path_bar, &mut view, (Some(thumb), None), event, now);
+        if out.taken() {
+            self.path_scroll.set_top(view.offset.1 as f32);
+            return true;
+        }
+        matches!(event, Event::Wheel { .. }) && self.path_area.contains(pointer.0, pointer.1)
+            && self.path_scroll.event(event)
+    }
+
     fn button_at(&self, x: f32, y: f32) -> Option<Control> {
         [(Control::Rename, self.rename), (Control::Cancel, self.cancel)].into_iter()
             .find_map(|(button, rect)| rect.contains(x, y).then_some(button))
@@ -585,26 +728,34 @@ impl Dialog {
             Event::PointerLeave => self.hover = None,
             Event::Press { x, y, button: Button::Left, clicks } => {
                 self.armed.cancel();
-                if let Some(button) = self.button_at(*x, *y).filter(|_| *clicks == 1) {
+                if let Some(button) = self.button_at(*x, *y).filter(|_| *clicks == 1).and_then(|button| self.answer(button)) {
                     self.focus = button;
                     self.armed.press(button);
                 }
             }
             Event::Release { x, y, button: Button::Left } => {
-                return self.armed.release(self.button_at(*x, *y).as_ref());
+                let button = self.armed.release(self.button_at(*x, *y).as_ref());
+                return button.and_then(|button| self.answer(button));
             }
             Event::Key(k) if !k.repeat => match k.name {
                 Some(KeyName::Tab) => self.focus = self.focus.next(k.mods.shift),
-                Some(KeyName::Enter) if self.field.field().preedit().is_none() => {
-                    return Some(if self.focus == Control::Cancel { Control::Cancel } else { Control::Rename });
+                Some(KeyName::Left | KeyName::Right | KeyName::Up | KeyName::Down) if self.focus != Control::Name => {
+                    self.focus = if self.focus == Control::Rename { Control::Cancel } else { Control::Rename };
                 }
-                Some(KeyName::Space) if self.focus != Control::Name => return Some(self.focus),
+                Some(KeyName::Enter) => {
+                    return self.answer(if self.focus == Control::Cancel { Control::Cancel } else { Control::Rename });
+                }
+                Some(KeyName::Space) if self.focus != Control::Name => return self.answer(self.focus),
                 Some(KeyName::Escape) => return Some(Control::Cancel),
                 _ => {}
             },
             _ => {}
         }
         None
+    }
+
+    fn answer(&self, button: Control) -> Option<Control> {
+        (button != Control::Rename || self.field.field().preedit().is_none()).then_some(button)
     }
 }
 
@@ -624,12 +775,15 @@ impl Next {
         if out == FieldOutcome::Focus {
             dialog.focus = Control::Name;
         }
-        if out == FieldOutcome::Unused {
+        if out == FieldOutcome::Edited {
+            dialog.edited = true;
+        }
+        if out == FieldOutcome::Unused && !dialog.scroll_path(event, self.pointer, cx.now()) {
             match dialog.controls(event) {
                 Some(Control::Rename) => {
                     let dialog = self.page.rename.take().unwrap();
                     self.rename_confirm(dialog, |n, scan, targets, areas, uncertain| {
-                        n.reread_after_mutation(cx, scan, targets, areas, uncertain);
+                        n.reread_after_rename(cx, scan, targets, areas, uncertain);
                     });
                 }
                 Some(Control::Cancel) => self.page.rename = None,
@@ -673,7 +827,7 @@ mod tests {
     }
 
     fn scan_at(dir: &Path) -> Arc<sprawl_core::Tree> {
-        Arc::new(sprawl_core::scan_std(dir, |_| {}).unwrap())
+        Arc::new(sprawl_core::walk::inventory(dir, &sprawl_core::Progress::new()).unwrap())
     }
 
     fn start(next: &mut Next) {
@@ -755,7 +909,11 @@ mod tests {
         assert!(next.page.said.as_ref().unwrap().contains("one result at a time"));
         next.page.clear_picks();
         next.page.cursor = next.page.hits.rows.iter().position(|&row| next.page.paths_of(&[row], 1)[0].ends_with("résumé.txt"));
+        next.page.armed.press(page::Hover::Row(0));
+        next.page.last_press = Some((next.page.hits.rows[0], next.page.hits.gen));
+        next.header_down = true;
         start(&mut next);
+        assert!(!next.header_down && !next.page.armed.is_armed() && next.page.last_press.is_none());
         let mut dialog = next.page.rename.take().expect("Rename dialog");
         assert_eq!(dialog.field.text(), "résumé.txt");
         assert_eq!(dialog.field.field().selected_text(), "résumé");
@@ -773,7 +931,9 @@ mod tests {
         let taken = dir.path().join("taken.txt");
         fs::write(&old, b"old").unwrap();
         fs::write(&taken, b"taken").unwrap();
+        fs::write(&new, b"stale sibling").unwrap();
         let tree = scan_at(dir.path());
+        fs::remove_file(&new).unwrap();
         let (mut next, jobs) = in_search(find::of_scan(tree.clone()), Some(tree), "ext:txt");
         next.page.cursor = next.page.hits.rows.iter().position(|&row| next.page.paths_of(&[row], 1) == [old.clone()]);
         let (post, messages) = mpsc::channel();
@@ -783,14 +943,15 @@ mod tests {
         assert!(next.page.rename.as_ref().unwrap().note.contains("device"));
         confirm(&mut next, "TAKEN", no_reread);
         assert!(next.page.rename.as_ref().unwrap().note.contains("already in that folder"));
+        assert_eq!(next.page.rename.as_ref().unwrap().field.text(), "TAKEN.txt");
         assert_eq!(fs::read(&old).unwrap(), b"old");
         assert_eq!(fs::read(&taken).unwrap(), b"taken");
         confirm(&mut next, "new", |next, scan, targets, areas, uncertain| {
             assert_eq!(scan, next.page.scan_id);
             assert_eq!(targets[0].named_path(), new);
-            assert_eq!(areas, [dir.path()]);
+            assert_eq!(areas, [old.clone(), new.clone()]);
             assert!(!uncertain);
-            next.record_mutation(Instant::now(), targets, areas, uncertain);
+            next.record_completed_rename(Instant::now(), scan, targets, areas, uncertain);
         });
         assert!(!old.exists());
         assert_eq!(fs::read(&new).unwrap(), b"old");
@@ -800,6 +961,7 @@ mod tests {
         let Msg::ScanPlace(seq, place) = messages.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("expected Search index") };
         next.take_scan_place(false, seq, place);
         assert!(answer(&mut next, &jobs));
+        assert_eq!(next.page.hits.rows.len(), 2, "the stale destination sibling was removed");
         assert_eq!(next.page.paths_of(&next.page.hits.rows, 2), [taken, new]);
     }
 
@@ -808,40 +970,66 @@ mod tests {
         let dir = temp();
         let old = dir.path().join("old-folder");
         let new = dir.path().join("new-folder");
-        fs::create_dir(&old).unwrap();
-        fs::write(old.join("old-child.txt"), b"child").unwrap();
+        let child = Path::new("nested").join("old-child.txt");
+        fs::create_dir_all(old.join("nested")).unwrap();
+        fs::write(old.join(&child), b"child").unwrap();
         fs::write(dir.path().join("old-unrelated.txt"), b"stay").unwrap();
         let scanned = find::scan(dir.path(), &[]).unwrap();
+        let late_startup = scanned.clone();
         let mut place = scanned.clone();
         place.slot = Some(0);
+        let stamp = drives::scan_stamp(dir.path()).unwrap();
+        let drive = stamp.root.clone();
         let source = sprawl_shell::search_places::Place {
-            volume: drives::scan_stamp(dir.path()), ix: scanned.ix, as_of: None,
+            volume: Some(stamp.clone()), ix: scanned.ix, as_of: None,
             read_at: scanned.read_at.unwrap(), errors: 0,
             drive: drives::drive_root(dir.path()),
         };
         let (mut next, jobs) = in_search(place, None, "old");
+        next.page.more.initialize_scope(|| (std::collections::BTreeSet::from([drive.clone()]), Default::default()));
+        next.page.header.drives = vec![drives::Drive { root: drive.clone(), label: "Fixture".into(), kind: 3 }];
+        next.local_inventory.insert(drive.clone(), stamp.identity.clone());
+        next.drive_fixtures.insert(drive.clone(), dir.path().into());
+        let (late, pending) = mpsc::channel();
+        next.page.more.queue_read_for_test(drive.clone(), Some(drive.clone()), None, pending);
         next.page.more.push_place_for_test(Arc::new(source));
         next.page.cursor = next.page.hits.rows.iter().position(|&row| next.page.paths_of(&[row], 1) == [old.clone()]);
         start(&mut next);
-        confirm(&mut next, "new-folder", |next, _, targets, areas, uncertain| {
+        confirm(&mut next, "new-folder", |next, scan, targets, areas, uncertain| {
             assert!(targets.is_empty());
-            assert_eq!(areas, [dir.path()]);
+            assert_eq!(areas, [old.clone(), new.clone()]);
             assert!(!uncertain);
-            next.record_mutation(Instant::now(), targets, areas, uncertain);
+            next.record_completed_rename(Instant::now(), scan, targets, areas, uncertain);
         });
+        assert!(!next.page.more.is_reading());
+        assert!(late.send(Err("obsolete pre-rename read".into())).is_err());
         assert!(!old.exists());
-        assert_eq!(fs::read(new.join("old-child.txt")).unwrap(), b"child");
+        assert_eq!(fs::read(new.join(&child)).unwrap(), b"child");
+        let view = page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
+        assert!(next.dispatch_search_message(&view, Msg::Place("late startup".into(), Ok(late_startup)), |_| {}).is_none());
+        assert!(next.page.places.iter().all(|place| place.slot.is_some()), "the older startup read cannot reintroduce the old path");
         assert!(answer(&mut next, &jobs));
         assert_eq!(next.page.paths_of(&next.page.hits.rows, 10), [dir.path().join("old-unrelated.txt")]);
         let selection = next.page.search_selection(next.page.hits.rows.clone());
         assert!(next.page.search_mutation_refusal(&selection).unwrap().contains("Refresh"));
         assert!(next.page.said.as_ref().unwrap().contains("Refresh under the results"));
-        let fresh = find::scan(dir.path(), &[]).unwrap();
-        assert!(fresh.omitted.is_empty());
-        next.page.places = vec![Arc::new(fresh)];
-        next.search();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(view.w as u32, view.h as u32);
+        next.page.paint(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &view, None);
+        let refresh = next.page.ui.strip_buttons.iter().position(|(_, root)| *root == drive).expect("painted Refresh");
+        let lay = next.page.lay(view.w, view.h);
+        next.fire_search(Instant::now(), page::Hover::StripButton(refresh), &lay);
+        assert!(next.page.more.is_reading(), "Refresh starts a fresh drive read immediately");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while next.page.more.is_reading() {
+            assert!(Instant::now() < deadline, "drive read timed out");
+            next.poll_search_reads();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(answer(&mut next, &jobs));
-        assert!(next.page.paths_of(&next.page.hits.rows, 10).contains(&new.join("old-child.txt")));
+        assert!(next.page.paths_of(&next.page.hits.rows, 10).contains(&new.join(&child)));
+        assert!(!next.page.paths_of(&next.page.hits.rows, 10).contains(&old));
+        assert_eq!(next.page.search_mutation_refusal(&next.page.search_selection(next.page.hits.rows.clone())), None);
     }
 
     #[test]
@@ -936,10 +1124,19 @@ mod tests {
         fs::write(&old, b"old").unwrap();
         let source = Source { path: &old, is_dir: false, folder_read: None };
         let id = source.observe().unwrap();
-        assert_eq!(source.rename(id, "new.txt", |_| Err(CHANGED.into())), Err(Bad::Stop(CHANGED.into())));
+        let wrong = (id.0, id.1 ^ 1);
+        assert_eq!(source.rename(wrong, "new.txt", |_, _| panic!("a different source must not reach the move")), Err(Bad::Stop(REPLACED.into())));
+        assert_eq!(source.rename(id, "new.txt", |_, _| Err(CHANGED.into())), Err(Bad::Stop(CHANGED.into())));
+        let raced = source.rename(id, "new.txt", |to, _| {
+            fs::write(to, b"competing file").unwrap();
+            Ok(None)
+        });
+        assert!(matches!(raced, Err(Bad::Name { .. })), "{raced:?}");
+        assert_eq!(fs::read(dir.path().join("new.txt")).unwrap(), b"competing file");
+        fs::remove_file(dir.path().join("new.txt")).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"old");
         let case = dir.path().join("Old.TXT");
-        source.rename(id, "Old.TXT", |_| Ok(())).unwrap();
+        source.rename(id, "Old.TXT", |_, _| Ok(None)).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().file_name(), "Old.TXT");
         assert_eq!(fs::read(case).unwrap(), b"old");
     }
@@ -1002,8 +1199,221 @@ mod tests {
         let old = folder.join("old.txt");
         fs::write(&old, b"long path").unwrap();
         let source = Source { path: &old, is_dir: false, folder_read: None };
-        source.rename(source.observe().unwrap(), "new.txt", |_| Ok(())).unwrap();
+        source.rename(source.observe().unwrap(), "new.txt", |_, _| Ok(None)).unwrap();
         assert!(!old.exists());
         assert_eq!(fs::read(folder.join("new.txt")).unwrap(), b"long path");
+    }
+
+    #[test]
+    fn f2_refuses_disk_replacement_before_it_opens_for_either_origin() {
+        for on_scan in [true, false] {
+            let dir = temp();
+            let old = dir.path().join("old.txt");
+            fs::write(&old, b"scanned").unwrap();
+            let tree = scan_at(dir.path());
+            let place = if on_scan { find::of_scan(tree.clone()) } else { find::scan(dir.path(), &[]).unwrap() };
+            let (mut next, _) = in_search(place, on_scan.then_some(tree), "old");
+            fs::rename(&old, dir.path().join("parked")).unwrap();
+            fs::write(&old, b"replacement").unwrap();
+            start(&mut next);
+            notice(&next, REPLACED_SINCE_SCAN);
+            assert!(next.page.rename.is_none());
+            assert_eq!(fs::read(&old).unwrap(), b"replacement");
+        }
+    }
+
+    #[test]
+    fn a_branch_with_a_wrong_or_unknown_volume_and_unrecorded_items_refuse_at_f2() {
+        let dir = temp();
+        let old = dir.path().join("old.txt");
+        fs::write(&old, b"scanned").unwrap();
+        let tree = scan_at(dir.path());
+        let node = sprawl_advisor::find_path(&tree, &old).unwrap();
+        let volume = tree.volume_of(&old).unwrap();
+        for (branch_volume, file_id, refusal) in [
+            (volume ^ 1, tree.nodes[node].id, REPLACED_SINCE_SCAN),
+            (0, tree.nodes[node].id, NOT_RECORDED),
+            (volume, 0, NOT_RECORDED),
+        ] {
+            let mut patched = (*tree).clone();
+            patched.volumes.push((old.clone(), branch_volume));
+            patched.nodes[node].id = file_id;
+            let patched = Arc::new(patched);
+            let (mut next, _) = in_search(find::of_scan(patched.clone()), Some(patched), "old");
+            start(&mut next);
+            notice(&next, refusal);
+        }
+        let mut place = find::scan(dir.path(), &[]).unwrap();
+        place.ix = Arc::new(CompactIndex::build(&tree));
+        let (mut next, _) = in_search(place, None, "old");
+        start(&mut next);
+        notice(&next, NOT_RECORDED);
+        assert_eq!(fs::read(&old).unwrap(), b"scanned");
+    }
+
+    #[test]
+    fn a_protected_child_added_after_f2_or_created_by_the_new_prefix_blocks_the_move() {
+        for new_protection in [false, true] {
+            let dir = temp();
+            let old = dir.path().join("old-folder");
+            let child = old.join(if new_protection { "Profiles" } else { "nested" });
+            fs::create_dir_all(&child).unwrap();
+            let tree = scan_at(dir.path());
+            let (mut next, _) = in_search(find::of_scan(tree.clone()), Some(tree), "old-folder");
+            start(&mut next);
+            let (name, reason) = if new_protection {
+                ("Thunderbird", "Profiles")
+            } else {
+                fs::write(child.join("disk.vhdx"), b"new protected file").unwrap();
+                ("new-folder", "disk.vhdx")
+            };
+            confirm(&mut next, name, no_reread);
+            notice(&next, reason);
+            assert!(child.exists());
+            assert!(!dir.path().join(name).exists());
+        }
+    }
+
+    #[test]
+    fn a_rename_invalidates_displayed_hits_while_the_filter_rebuilds() {
+        let dir = temp();
+        fs::write(dir.path().join("old.txt"), b"old").unwrap();
+        let tree = scan_at(dir.path());
+        let filtered = Arc::new(sprawl_core::filter_tree(&tree, "*.txt"));
+        let (mut next, _) = in_search(find::of_scan(filtered.clone()), Some(tree), "ext:txt");
+        next.page.filter.field_mut().set_text("*.txt");
+        next.page.filtered = Some(("*.txt".into(), filtered));
+        let old = next.page.search_selection(next.page.target_rows());
+        start(&mut next);
+        confirm(&mut next, "new", |_, _, _, _, _| {});
+        assert_eq!(next.page.filtering.as_deref(), Some("*.txt"));
+        assert!(!next.page.live());
+        assert!(next.page.search_mutation_refusal(&old).is_some());
+        assert!(next.page.target_rows().is_empty());
+        assert!(dir.path().join("new.txt").exists());
+    }
+
+    #[test]
+    fn the_ordinal_and_exact_spelling_omit_only_the_renamed_case_variant() {
+        let dir = temp();
+        let mut tree = crate::listing::tests::tree_of(&[("A.txt", 0, 1, false), ("a.txt", 0, 2, false)]);
+        tree.root_path = dir.path().into();
+        let first = Arc::new(CompactIndex::build(&tree));
+        let second = Arc::new(CompactIndex::build(&tree));
+        assert_eq!(first.name(1), "A.txt");
+        assert_eq!(first.name(2), "a.txt");
+        let mut place = find::scan(dir.path(), &[]).unwrap();
+        place.ix = first.clone();
+        let (mut next, _) = in_search(place, None, "ext:txt");
+        let other = Place { ix: second, ..(*next.page.places[0]).clone() };
+        next.page.places.push(Arc::new(other));
+        let target = Target {
+            selection: next.page.search_selection(Vec::new()), row: RowPath::new(dir.path().join("a.txt"), None),
+            is_dir: false, identity: (0, 0), index: first, item: 2, refresh_drive: false,
+        };
+        next.omit_renamed_results(&target);
+        for place in &next.page.places {
+            assert_eq!(place.omitted.len(), 1);
+            assert_eq!(place.omitted[0], 2..3);
+        }
+    }
+
+    #[test]
+    fn pressing_enter_on_an_untouched_sanitized_name_cannot_rename_it() {
+        for name in ["old\u{2028}x.txt", "old\u{7f}x.txt"] {
+            let dir = temp();
+            let old = dir.path().join(name);
+            fs::write(&old, b"old").unwrap();
+            let (mut next, _) = in_search(find::scan(dir.path(), &[]).unwrap(), None, "ext:txt");
+            start(&mut next);
+            let dialog = next.page.rename.take().expect("rename opens");
+            assert_ne!(dialog.field.text(), name, "this character is sanitized in the field");
+            assert_eq!(dialog.typed(), name);
+            next.rename_confirm(dialog, no_reread);
+            assert_eq!(next.page.rename.as_ref().unwrap().note, "That is already its name.");
+            assert!(old.exists());
+        }
+    }
+
+    fn key(name: KeyName) -> Event {
+        Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false })
+    }
+
+    #[test]
+    fn focus_navigation_keeps_the_legacy_arrow_and_enter_behaviour() {
+        let dir = temp();
+        fs::write(dir.path().join("old.txt"), b"old").unwrap();
+        let (mut next, _) = in_search(find::scan(dir.path(), &[]).unwrap(), None, "old");
+        start(&mut next);
+        let dialog = next.page.rename.as_mut().unwrap();
+        assert!(dialog.controls(&key(KeyName::Right)).is_none());
+        assert!(dialog.focus == Control::Name);
+        dialog.controls(&key(KeyName::Tab));
+        assert!(dialog.focus == Control::Rename);
+        dialog.controls(&key(KeyName::Right));
+        assert!(dialog.controls(&key(KeyName::Enter)) == Some(Control::Cancel));
+        dialog.controls(&key(KeyName::Up));
+        assert!(dialog.controls(&key(KeyName::Enter)) == Some(Control::Rename));
+    }
+
+    #[test]
+    fn the_modal_field_owns_the_caret_and_composition_blocks_all_rename_inputs() {
+        let dir = temp();
+        fs::write(dir.path().join("old.txt"), b"old").unwrap();
+        let (mut next, _) = in_search(find::scan(dir.path(), &[]).unwrap(), None, "old");
+        start(&mut next);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        next.page.rename.as_mut().unwrap().field.field_mut().key(EditKey::Right, false, false);
+        assert!(next.frame_caret(&mut anim, true).1, "the main frame blinks the modal field's caret");
+        assert!(!next.frame_caret(&mut anim, false).1);
+        let dialog = next.page.rename.as_mut().unwrap();
+        dialog.field.field_mut().set_preedit(mdshared_ui::textfield::Preedit::new("かな".into(), None));
+        assert!(dialog.controls(&key(KeyName::Enter)).is_none());
+        dialog.controls(&key(KeyName::Tab));
+        assert!(dialog.controls(&key(KeyName::Space)).is_none());
+        dialog.rename = Rect::new(10.0, 10.0, 80.0, 30.0);
+        let down = Event::Press { x: 15.0, y: 15.0, button: Button::Left, clicks: 1 };
+        let up = Event::Release { x: 15.0, y: 15.0, button: Button::Left };
+        assert!(dialog.controls(&down).is_none());
+        assert!(dialog.controls(&up).is_none());
+        dialog.field.field_mut().set_preedit(None);
+        assert!(dialog.controls(&key(KeyName::Space)) == Some(Control::Rename));
+    }
+
+    #[test]
+    fn a_startup_folder_prompts_for_a_scan_and_the_path_can_scroll() {
+        let dir = temp();
+        fs::write(dir.path().join("old.txt"), b"old").unwrap();
+        let (mut next, _) = in_search(find::scan(dir.path(), &[]).unwrap(), None, "old");
+        start(&mut next);
+        confirm(&mut next, "new", |_, _, _, _, _| {});
+        assert!(next.page.said.as_ref().unwrap().contains("Scan its folder"));
+        assert!(!next.page.said.as_ref().unwrap().contains("Refresh"));
+
+        let tree = scan_at(dir.path());
+        let (mut next, _) = in_search(find::of_scan(tree.clone()), Some(tree), "new");
+        start(&mut next);
+        let dialog = next.page.rename.as_mut().unwrap();
+        let path = dir.path().join("long-folder\\".repeat(160)).join("leaf.txt");
+        dialog.target.row = RowPath::new(path, None);
+        let view = page::View { w: 460.0, h: 310.0, active: true, maximized: false, caret_on: true, bar_active: false };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(view.w as u32, view.h as u32);
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        dialog.paint(&mut painter, Rect::new(0.0, 0.0, view.w, view.h), &mdshared_ui::theme::DARK, false, &view);
+        assert!(dialog.path_thumb().is_some());
+        let wheel = Event::Wheel { dx: 0.0, dy: -100.0, precise: false };
+        assert!(dialog.scroll_path(&wheel, (dialog.path_area.cx(), dialog.path_area.cy()), Instant::now()));
+        assert!(dialog.path_scroll.top() > 0.0);
+    }
+
+    #[test]
+    fn inventory_points_to_the_release_shortcut_dialog_and_current_refresh() {
+        let docs = include_str!("../../../docs/plans/port-parity-inventory.md");
+        let row = docs.lines().find(|line| line.contains("**F2 rename in Search**")).unwrap();
+        for reference in ["crates/sprawl/src/tables.rs", "table_key", "crates/sprawl/src/ask.rs", "dialog_key", "Next::reread_after_rename"] {
+            assert!(row.contains(reference), "{reference}");
+        }
+        assert!(!row.contains("tables.rs:1252"));
     }
 }
