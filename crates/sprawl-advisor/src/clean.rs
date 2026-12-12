@@ -4761,8 +4761,8 @@ pub(crate) mod tests {
 
     #[test]
     fn excluded_live_privacy_journal_holds_the_whole_set() {
-        let base = std::env::temp_dir().join(format!("sprawl-set-excluded-{}", std::process::id()));
-        let _cleanup_base = crate::fixtures::Cleanup(base.clone());
+        let mut base = std::env::temp_dir().join(format!("sprawl-set-excluded-{}", std::process::id()));
+        let _cleanup_base = crate::fixtures::Cleanup::isolate(&mut base);
         let places = crate::privacy::Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let profile = places.local.join(r"Google\Chrome\User Data\Default\Network");
         std::fs::create_dir_all(&profile).unwrap();
@@ -6837,8 +6837,8 @@ pub(crate) mod tests {
     #[test]
     fn an_unreadable_entry_is_said_on_its_folder() {
         // read_dir can't be made to fail on one entry in a test; the count and the words can
-        let dir = std::env::temp_dir().join(format!("sprawl-list-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-list-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), b"x").unwrap();
@@ -6854,8 +6854,8 @@ pub(crate) mod tests {
         // fixed time: a slow start on a busy machine can't make this pass or fail by chance.
         // Elevated, the compound command below is refused by design (elevated_tool_ok).
         if !matches!(sprawl_core::elevation(), Ok(false)) { return eprintln!("elevated: the unelevated tool run is not tested here"); }
-        let marker = std::env::temp_dir().join(format!("sprawl-stop-{}", std::process::id()));
-        let _cleanup_marker = crate::fixtures::Cleanup(marker.clone());
+        let mut marker = std::env::temp_dir().join(format!("sprawl-stop-{}", std::process::id()));
+        let _cleanup_marker = crate::fixtures::Cleanup::isolate(&mut marker);
         let _ = std::fs::remove_file(&marker);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (s, m) = (stop.clone(), marker.clone());

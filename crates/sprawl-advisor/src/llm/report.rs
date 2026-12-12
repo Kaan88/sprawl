@@ -344,8 +344,8 @@ mod tests {
     /// The ask to call `remember` is for a model that has it.
     #[test]
     fn only_a_model_with_tools_is_asked_to_remember() {
-        let dir = std::env::temp_dir().join(format!("sprawl-report-remember-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-report-remember-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Big")).unwrap();
         std::fs::write(dir.join("Big").join("a.bin"), vec![0u8; 200 << 20]).unwrap();
@@ -363,8 +363,8 @@ mod tests {
     /// The tools' line says when it was last opened; the report's own never reads a date.
     #[test]
     fn a_line_says_when_it_was_last_opened() {
-        let dir = std::env::temp_dir().join(format!("sprawl-report-access-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-report-access-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.bin"), vec![0u8; 300]).unwrap();
@@ -387,8 +387,8 @@ mod tests {
 
     #[test]
     fn report_lists_big_folders_and_types() {
-        let dir = std::env::temp_dir().join(format!("sprawl-report-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-report-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("big").join("inner")).unwrap();
         std::fs::write(dir.join("big").join("inner").join("a.bin"), vec![0u8; 4000]).unwrap();

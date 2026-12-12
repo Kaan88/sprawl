@@ -67,13 +67,25 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 #[cfg(test)]
-pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+pub(crate) enum TestCleanup { Dir(std::path::PathBuf), Owned(sprawl_core::local::OwnedDir) }
+
+#[cfg(test)]
+impl TestCleanup {
+    pub(crate) fn isolate(path: &mut std::path::PathBuf) -> Self {
+        let name = path.file_name().expect("fixture name").to_os_string();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-test").unwrap();
+        *path = owned.path().join(name);
+        Self::Owned(owned)
+    }
+}
 
 #[cfg(test)]
 impl Drop for TestCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
+        match self {
+            Self::Owned(owned) => { let _ = owned.path(); }
+            Self::Dir(path) => { let _ = std::fs::remove_dir_all(path); }
+        }
     }
 }
 
@@ -8260,9 +8272,7 @@ mod tests {
         assert_eq!(n.finish_quit(SETTINGS_FLUSH).as_deref(), Some("Clear History was still deleting snapshots; some may be left."));
         release_clear.send(()).unwrap();
         // a slow count on the open Settings page is not waited for, and nothing is said
-        let file = std::env::temp_dir().join(format!("sprawl-next-close-count-{}.ini", std::process::id()));
-        let _cleanup = crate::TestCleanup(file.clone());
-        let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::File(file), 0, &n.page, true);
+        let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::Never, 0, &n.page, true);
         let (release_count, count_waits) = channel::<()>();
         sp.draft.history.counts.push(std::thread::spawn(move || { let _ = count_waits.recv(); }));
         n.settings_open = Some(sp);
@@ -12283,8 +12293,8 @@ mod tests {
     /// what it keeps (as a clean-up does: both read the Keep list as it is now).
     #[test]
     fn a_keep_added_in_settings_is_written_at_once_and_the_delete_keeps_it() {
-        let d = std::env::temp_dir().join(format!("sprawl-next-keep-settings-{}", std::process::id()));
-        let _cleanup = crate::TestCleanup(d.clone());
+        let mut d = std::env::temp_dir().join(format!("sprawl-next-keep-settings-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup::isolate(&mut d);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("Photos")).unwrap();
         let saved: std::sync::Arc<std::sync::Mutex<Vec<sprawl_advisor::memory::Memory>>> = Default::default();

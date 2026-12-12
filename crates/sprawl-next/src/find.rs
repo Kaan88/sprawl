@@ -572,8 +572,8 @@ mod tests {
     }
 
     fn fixture(tag: &str) -> (PathBuf, crate::TestCleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
-        let cleanup = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("docs").join("report.txt"), vec![b'x'; 300]).unwrap();

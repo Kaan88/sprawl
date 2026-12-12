@@ -198,13 +198,12 @@ fn a_press_away_from_the_list_or_escape_closes_it_and_a_press_that_slid_off_a_ro
 // ---- Live Change Pulses ---------------------------------------------------------------------
 
 /// A folder of its own in the temp folder with a subfolder, scanned, with a window showing it.
-fn watched(tag: &str) -> (Next, std::path::PathBuf, crate::TestCleanup) {
+fn watched(tag: &str) -> (sprawl_core::local::OwnedDir, Next, std::path::PathBuf) {
     // the long form: a runner's temp folder may be written with 8.3 short names, which the scan's
     // paths are not
-    let base = PathBuf::from(sprawl_shell::watch::long_form(&std::env::temp_dir().display().to_string()));
+    let cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-pulses").unwrap();
+    let base = PathBuf::from(sprawl_shell::watch::long_form(&cleanup.path().display().to_string()));
     let dir = base.join(format!("sprawl-pulses-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let cleanup = crate::TestCleanup(dir.clone());
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("sub").join("old.bin"), b"old").unwrap();
     let tree = Arc::new(sprawl_core::scan(&dir, |_| {}).unwrap());
@@ -219,7 +218,7 @@ fn watched(tag: &str) -> (Next, std::path::PathBuf, crate::TestCleanup) {
     for _ in 0..10 {
         n.page.map.update_by(slot.w, slot.h, 0.05);
     }
-    (n, dir, cleanup)
+    (cleanup, n, dir)
 }
 
 /// Takes the watcher's changes until `until` is true or five seconds have gone.
@@ -250,7 +249,7 @@ fn write_until_counted(n: &mut Next, file: &Path, bytes: &[u8]) {
 
 #[test]
 fn the_watcher_follows_the_scan_on_screen_and_the_switch() {
-    let (mut n, dir, _cleanup) = watched("follows");
+    let (_cleanup, mut n, dir) = watched("follows");
     assert!(n.watching.is_none());
     n.watch_sync();
     let (root, id, _) = n.watching.as_ref().expect("a scan of a folder is watched");
@@ -292,7 +291,7 @@ fn the_watcher_follows_the_scan_on_screen_and_the_switch() {
 
 #[test]
 fn a_change_made_by_another_program_pulses_the_map_and_is_counted_in_the_footer() {
-    let (mut n, dir, _cleanup) = watched("pulses");
+    let (_cleanup, mut n, dir) = watched("pulses");
     n.watch_sync();
     assert_eq!(n.page.map.scene.pulsing(), 0);
     write_until_counted(&mut n, &dir.join("sub").join("new.bin"), b"hello");
@@ -315,7 +314,7 @@ fn what_sprawls_own_clean_up_deletes_is_not_a_change_from_outside() {
             vec![(std::mem::take(&mut self.0), Instant::now())]
         }
     }
-    let (mut n, dir, _cleanup) = watched("own");
+    let (_cleanup, mut n, dir) = watched("own");
     let own = dir.join("sub").join("old.bin");
     n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(Cleaning(vec![own.display().to_string().to_lowercase()]));
     n.watch_sync();
@@ -334,7 +333,7 @@ fn what_sprawls_own_clean_up_deletes_is_not_a_change_from_outside() {
 
 #[test]
 fn nothing_pulses_over_a_scans_live_picture_and_a_flood_is_cut() {
-    let (mut n, dir, _cleanup) = watched("flood");
+    let (_cleanup, mut n, dir) = watched("flood");
     n.watch_sync();
     std::thread::sleep(Duration::from_millis(150));
     n.page.map.live = Some(sprawl_map::tiles::LiveMap::default());
@@ -355,7 +354,7 @@ fn nothing_pulses_over_a_scans_live_picture_and_a_flood_is_cut() {
 
 #[test]
 fn the_window_wakes_once_for_a_batch_and_the_watch_ends_with_the_scan() {
-    let (mut n, dir, _cleanup) = watched("wake");
+    let (_cleanup, mut n, dir) = watched("wake");
     let (tx, rx) = std::sync::mpsc::channel();
     n.post = Some(Poster::Test(tx));
     n.watch_sync();
@@ -395,7 +394,7 @@ fn the_pill_in_a_narrow_window_gives_way_and_none_is_drawn_where_it_cannot_fit()
 
 #[test]
 fn a_backlog_is_taken_again_until_it_is_empty_without_another_change() {
-    let (mut n, dir, _cleanup) = watched("backlog");
+    let (_cleanup, mut n, dir) = watched("backlog");
     n.watch_sync();
     std::thread::sleep(Duration::from_millis(150));
     for i in 0..1200 {
@@ -420,7 +419,7 @@ fn a_backlog_is_taken_again_until_it_is_empty_without_another_change() {
 
 #[test]
 fn a_watcher_that_cannot_start_is_not_tried_again_for_the_same_scan() {
-    let (mut n, dir, _cleanup) = watched("failed");
+    let (_cleanup, mut n, dir) = watched("failed");
     // the folder is gone: the scan on screen has nothing to watch
     std::fs::remove_dir_all(&dir).unwrap();
     n.watch_sync();
@@ -439,7 +438,7 @@ fn a_watcher_that_cannot_start_is_not_tried_again_for_the_same_scan() {
 
 #[test]
 fn a_combined_scan_has_no_folder_to_watch() {
-    let (mut n, dir, _cleanup) = watched("multiple");
+    let (_cleanup, mut n, dir) = watched("multiple");
     let mut multi = (*n.page.tree.clone().unwrap()).clone();
     multi.root_path = PathBuf::from(sprawl_core::MULTIPLE);
     n.page.tree = Some(Arc::new(multi));
@@ -458,7 +457,7 @@ fn what_the_tabs_hand_over_about_own_deletes_is_let_go_when_nothing_is_watched()
             vec![(vec![r"D:\x".into()], Instant::now())]
         }
     }
-    let (mut n, dir, _cleanup) = watched("ownoff");
+    let (_cleanup, mut n, dir) = watched("ownoff");
     let taken = std::rc::Rc::new(std::cell::Cell::new(0));
     n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(Cleaning(taken.clone()));
     n.page.settings.remember("oPulses", "0");
@@ -472,7 +471,7 @@ fn what_the_tabs_hand_over_about_own_deletes_is_let_go_when_nothing_is_watched()
 
 #[test]
 fn an_overflow_while_own_deletes_are_pending_is_not_counted() {
-    let (mut n, dir, _cleanup) = watched("overflow");
+    let (_cleanup, mut n, dir) = watched("overflow");
     n.watch_sync();
     // own deletes pending (a clean-up of many files): what overflowed the queue could be them
     n.own_deletes.add([dir.join("sub").display().to_string()], Instant::now());
@@ -514,7 +513,7 @@ fn an_own_delete_in_short_form_is_still_not_a_change_from_outside() {
             vec![(std::mem::take(&mut self.0), Instant::now())]
         }
     }
-    let (mut n, dir, _cleanup) = watched("ownshort");
+    let (_cleanup, mut n, dir) = watched("ownshort");
     let Some(short) = sprawl_shell::watch::short_form(&dir.display().to_string()) else {
         eprintln!("SKIPPED: this volume has no 8.3 names (the fake-expander test in sprawl-shell covers the matching)");
         let _ = std::fs::remove_dir_all(&dir);

@@ -1756,8 +1756,8 @@ mod compress_tests {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
         extern "system" { fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32; }
-        let dir = std::env::temp_dir().join(format!("sprawl-size-completeness-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-size-completeness-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let path = dir.join("sub/data.bin");
         std::fs::write(&path, vec![1u8; 100_000]).unwrap();

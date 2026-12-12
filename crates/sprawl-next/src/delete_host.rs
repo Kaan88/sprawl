@@ -288,9 +288,9 @@ mod tests {
     /// The window over a scan of a folder of its own under the temp folder, its scan the place
     /// Search searches, every `.bin` found.
     fn window(tag: &str) -> (Next, PathBuf, crate::TestCleanup) {
-        let base = std::env::temp_dir().join(format!("sprawl-next-delhost-{tag}-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("sprawl-next-delhost-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
-        let cleanup = crate::TestCleanup(base.clone());
         std::fs::create_dir_all(base.join("d")).unwrap();
         let base = sprawl_core::canonical_root(&base);
         for (name, n) in [("a.bin", 10), ("b.bin", 20), ("d\\c.bin", 30)] {

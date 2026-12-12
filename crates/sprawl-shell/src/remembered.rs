@@ -306,8 +306,8 @@ mod tests {
     /// 8.3 short name (a CI runner's is `C:\Users\RUNNER~1\AppData\Local\Temp`), which a Keep
     /// (resolved the long way) never matches.
     fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
-        let d = std::env::temp_dir().join(format!("sprawl-remembered-{tag}-{}", std::process::id()));
-        let cleanup = crate::TestCleanup(d.clone());
+        let mut d = std::env::temp_dir().join(format!("sprawl-remembered-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut d);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("cache").join("inner")).unwrap();
         (sprawl_core::canonical_root(&d), cleanup)

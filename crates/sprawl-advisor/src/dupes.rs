@@ -642,8 +642,8 @@ mod tests {
     /// are found by name and size, nothing read.
     #[test]
     fn likely_copies_from_the_scan() {
-        let dir = std::env::temp_dir().join(format!("sprawl-likely-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-likely-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         for top in ["game", r"backup\game"] {
             std::fs::create_dir_all(dir.join(top).join("data")).unwrap();

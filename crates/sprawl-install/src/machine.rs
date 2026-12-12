@@ -111,8 +111,8 @@ mod tests {
 
     #[test]
     fn the_all_users_copy_is_a_real_exe_right_inside_program_files() {
-        let t = std::env::temp_dir().join(format!("sprawl-allusers-{}", std::process::id()));
-        let _cleanup = crate::tests::TestCleanup(t.clone());
+        let mut t = std::env::temp_dir().join(format!("sprawl-allusers-{}", std::process::id()));
+        let _cleanup = crate::tests::TestCleanup::isolate(&mut t);
         let _ = std::fs::remove_dir_all(&t);
         let pf = t.join("Program Files");
         std::fs::create_dir_all(pf.join("Sprawl")).unwrap();

@@ -177,8 +177,8 @@ mod tests {
     /// in Settings (never read), and a path that isn't a plain `X:\` one.
     #[test]
     fn one_answers_creation_times() {
-        let dir = std::env::temp_dir().join(format!("sprawl-born-{}", std::process::id()));
-        let _cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-born-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(dir.join("skipped")).unwrap();
         std::fs::write(dir.join("kept.txt"), b"x").unwrap();
         std::fs::write(dir.join("skipped").join("secret.txt"), b"x").unwrap();
@@ -219,8 +219,8 @@ mod tests {
     /// `NotFound` says that (times-13).
     #[test]
     fn a_refused_open_is_not_said_to_be_gone() {
-        let dir = std::env::temp_dir().join(format!("sprawl-born-refused-{}", std::process::id()));
-        let _cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-born-refused-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // a name Sprawl's plain-name check refuses (a trailing dot): not "the item is gone"
@@ -250,8 +250,8 @@ mod tests {
     /// ordinary NTFS name) is read (times-17, times-19).
     #[test]
     fn each_reason_has_its_own_line() {
-        let dir = std::env::temp_dir().join(format!("sprawl-born-lines-{}", std::process::id()));
-        let _cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-born-lines-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let long = format!("{}.txt", "\u{4e2d}".repeat(100));

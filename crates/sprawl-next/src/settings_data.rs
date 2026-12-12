@@ -1207,9 +1207,9 @@ pub(crate) mod tests {
 
     /// A settings file of its own in a folder of its own: never the user's.
     pub(crate) fn scratch(name: &str) -> (PathBuf, PathBuf, crate::TestCleanup) {
-        let root = std::env::temp_dir().join(format!("sprawl-next-{name}-{}", std::process::id()));
+        let mut root = std::env::temp_dir().join(format!("sprawl-next-{name}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut root);
         let _ = std::fs::remove_dir_all(&root);
-        let cleanup = crate::TestCleanup(root.clone());
         std::fs::create_dir_all(root.join("Sprawl")).unwrap();
         (root.clone(), root.join("Sprawl").join("settings.ini"), cleanup)
     }

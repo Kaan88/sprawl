@@ -96,8 +96,8 @@ mod disk_tests {
     use super::*;
     #[test]
     fn incomplete_walk_never_means_no_open_files() {
-        let root = std::env::temp_dir().join(format!("sprawl-inuse-complete-{}", std::process::id()));
-        let _cleanup_root = crate::fixtures::Cleanup(root.clone());
+        let mut root = std::env::temp_dir().join(format!("sprawl-inuse-complete-{}", std::process::id()));
+        let _cleanup_root = crate::fixtures::Cleanup::isolate(&mut root);
         std::fs::create_dir_all(&root).unwrap();
         for name in ["one", "two"] { std::fs::write(root.join(name), b"fixture").unwrap(); }
         assert!(!files_on_disk(&root, 1).complete);
@@ -214,8 +214,8 @@ mod tests {
 
     #[test]
     fn open_file_is_reported() {
-        let p = std::env::temp_dir().join(format!("sprawl-inuse-{}.txt", std::process::id()));
-        let _cleanup_p = crate::fixtures::Cleanup(p.clone());
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-inuse").unwrap();
+        let p = owned.path().join("inuse.txt");
         std::fs::write(&p, b"x").unwrap();
         assert!(in_use(&[p.clone()]).unwrap().is_empty(), "nobody has it open");
         let _keep = std::fs::File::open(&p).unwrap();

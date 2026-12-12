@@ -739,9 +739,9 @@ mod tests {
     use std::fs;
 
     fn temp_dir(tag: &str) -> (std::path::PathBuf, crate::TestCleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-walk-{tag}-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-walk-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut dir);
         let _ = fs::remove_dir_all(&dir);
-        let cleanup = crate::TestCleanup(dir.clone());
         fs::create_dir_all(&dir).unwrap();
         // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
         // the long way: the test's own paths must say it the same way
@@ -859,8 +859,8 @@ mod tests {
 
     #[test]
     fn a_folder_reached_through_a_junction_is_not_listed() {
-        let base = std::env::temp_dir().join(format!("sprawl-walk-swap-{}", std::process::id()));
-        let _cleanup = crate::TestCleanup(base.clone());
+        let mut base = std::env::temp_dir().join(format!("sprawl-walk-swap-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real").join("inner")).unwrap();
         std::fs::write(base.join("real").join("inner").join("secret.txt"), b"x").unwrap();

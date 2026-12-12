@@ -1849,17 +1849,20 @@ mod tests {
         let (dir, base, tree, _cleanup) = fixture("concurrent");
         let taken = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 60);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let mut jobs = Vec::new();
-        for size in 1..=8 {
-            let mut tree = tree.clone();
-            let file = tree.nodes[ROOT].children[0];
-            tree.nodes[file].size = size;
-            tree.compute_totals();
-            let pending = prepare(&tree, taken, false);
-            let (barrier, base) = (barrier.clone(), base.clone());
-            jobs.push(std::thread::spawn(move || { barrier.wait(); pending.save(&base, u64::MAX).unwrap(); }));
-        }
-        for job in jobs { job.join().unwrap(); }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for size in 1..=8 {
+                let mut tree = tree.clone();
+                let file = tree.nodes[ROOT].children[0];
+                tree.nodes[file].size = size;
+                tree.compute_totals();
+                let pending = prepare(&tree, taken, false);
+                let (barrier, base) = (barrier.clone(), base.clone());
+                jobs.push(scope.spawn(move || { barrier.wait(); pending.save(&base, u64::MAX).unwrap(); }));
+            }
+            let joined: Vec<_> = jobs.into_iter().map(|job| job.join()).collect();
+            for result in joined { result.unwrap(); }
+        });
         let entries = list(&base);
         assert_eq!(entries.len(), 8);
         let mut sizes: Vec<_> = entries.iter().map(|e| { assert_eq!(e.taken, taken); load(e).unwrap().nodes[ROOT].size }).collect();
@@ -2201,9 +2204,9 @@ mod tests {
     }
 
     pub(super) fn scratch(tag: &str) -> (PathBuf, PathBuf, crate::fixtures::Cleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-history-{}-{tag}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-history-{}-{tag}", std::process::id()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = fs::remove_dir_all(&dir);
-        let cleanup = crate::fixtures::Cleanup(dir.clone());
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("history");
         (dir, base, cleanup)

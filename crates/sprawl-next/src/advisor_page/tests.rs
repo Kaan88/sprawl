@@ -771,7 +771,7 @@ fn compressed_folder(name: &str) -> (std::path::PathBuf, Compressed, crate::Test
     std::fs::create_dir_all(&base).unwrap();
     let dir = base.join(format!("sprawl-uncompress-{}-{name}-{stamp}", std::process::id()));
     std::fs::create_dir(&dir).expect("a new folder");
-    let cleanup = crate::TestCleanup(dir.clone());
+    let cleanup = crate::TestCleanup::Dir(dir.clone());
     let c = Compressed { path: dir.display().to_string(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
     (dir, c, cleanup)
 }
@@ -1850,13 +1850,14 @@ fn show_can_clean_now_leaves_out_what_is_not_ticked_and_the_held_rows() {
 }
 
 /// A folder of real files on disk for a scan (a tip's folder, copies of a file), removed on drop.
-struct Scratch(PathBuf);
+struct Scratch(PathBuf, sprawl_core::local::OwnedDir);
 
 impl Scratch {
     fn new(tag: &str) -> Scratch {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!("sprawl-more-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        let mut scratch = Scratch(dir);
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-more").unwrap();
+        let dir = owned.path().join(format!("sprawl-more-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let mut scratch = Scratch(dir, owned);
         std::fs::create_dir_all(&scratch.0).unwrap();
         // the long spelling a scan reports (a CI temp folder is 8.3: RUNNER~1)
         scratch.0 = sprawl_core::canonical_root(&scratch.0);
@@ -1876,6 +1877,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = self.1.path();
     }
 }
 
@@ -2602,9 +2604,9 @@ fn the_advisor_takes_its_counts_back_when_its_ticks_come_back_from_cleaners() {
 /// `C:\Users\RUNNER~1\AppData\Local\Temp`), which a Keep (resolved the long way) never matches
 /// and which reads as another account's folder beside `C:\Users\runneradmin`.
 fn kept_dir(tag: &str, names: &[&str]) -> (PathBuf, crate::TestCleanup) {
-    let d = std::env::temp_dir().join(format!("sprawl-adv-keep-{tag}-{}", std::process::id()));
+    let mut d = std::env::temp_dir().join(format!("sprawl-adv-keep-{tag}-{}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut d);
     let _ = std::fs::remove_dir_all(&d);
-    let cleanup = crate::TestCleanup(d.clone());
     std::fs::create_dir_all(&d).unwrap();
     let d = sprawl_core::canonical_root(&d);
     for n in names {

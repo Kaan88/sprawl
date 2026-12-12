@@ -282,6 +282,5 @@ mod tests {
         let t2 = sprawl_core::scan(&elsewhere, |_| {}).unwrap();
         assert!(find(&t2, &facts, &HashSet::new(), 1000).is_empty());
         let _ = std::fs::remove_dir_all(&elsewhere);
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sprawl-chromium-{}", std::process::id())));
     }
 }

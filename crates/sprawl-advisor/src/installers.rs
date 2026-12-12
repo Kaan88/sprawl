@@ -240,9 +240,9 @@ mod native {
 
         #[test]
         fn reads_real_msi_database_without_installing() {
-            let path = std::env::temp_dir().join(format!("sprawl-msi-{}.msi", std::process::id()));
+            let _cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-msi").unwrap();
+            let path = _cleanup.path().join("fixture.msi");
             assert!(!path.exists(), "fixture path must be unused");
-            let _cleanup_path = crate::fixtures::Cleanup(path.clone());
             let p: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut raw = 0;
             // Create only our throwaway database. No installation/registration calls exist.
@@ -294,8 +294,8 @@ mod tests {
 
     #[test]
     fn uncertain_repair_sources_never_resolve_remote_or_linked_paths() {
-        let dir = std::env::temp_dir().join(format!("sprawl-repair-sources-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-repair-sources-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(dir.join("sources")).unwrap();
         let package = dir.join("download.msi");
         std::fs::write(&package, b"not executed").unwrap();

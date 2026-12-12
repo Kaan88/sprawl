@@ -836,8 +836,8 @@ mod tests {
 
     #[test]
     fn alternating_history_queries_reuse_preparations_and_answer() {
-        let dir = std::env::temp_dir().join(format!("sprawl-mcp-history-{}", crate::store::nonce()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-mcp-history-{}", crate::store::nonce()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let base = dir.join("history");
         let taken = SystemTime::now();
         for folder in ["alpha", "beta"] {
@@ -889,8 +889,8 @@ mod tests {
 
     #[test]
     fn retired_scan_cannot_delete_a_snapshot_after_validation_resumes() {
-        let dir = std::env::temp_dir().join(format!("sprawl-mcp-delete-{}", crate::store::nonce()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-mcp-delete-{}", crate::store::nonce()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let root = dir.join("data");
         let base = dir.join("history");
         std::fs::create_dir_all(&root).unwrap();
@@ -1019,8 +1019,8 @@ mod tests {
 
     #[test]
     fn cancelled_scan_workers_are_capped_until_their_io_unwinds() {
-        let dir = std::env::temp_dir().join(format!("sprawl-mcp-retired-{}", crate::store::nonce()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-mcp-retired-{}", crate::store::nonce()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir(&dir).unwrap();
         let mut state = ScanState { no_history: true, ..Default::default() };
         let mut releases = Vec::new();

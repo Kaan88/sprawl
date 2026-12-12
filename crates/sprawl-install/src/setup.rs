@@ -409,8 +409,8 @@ mod update_tests {
     fn fixture(tag: &str) -> (PathBuf, crate::tests::TestCleanup) {
         // temp_dir() can be an 8.3 short name (as on a runner) while the staged update is
         // opened by its held, long-spelled path: say it the long way here too
-        let dir = std::env::temp_dir().join(format!("sprawl-update-{}-{tag}", std::process::id()));
-        let cleanup = crate::tests::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-update-{}-{tag}", std::process::id()));
+        let cleanup = crate::tests::TestCleanup::isolate(&mut dir);
         std::fs::create_dir_all(dir.join(STAGE)).unwrap();
         (sprawl_core::canonical_root(&dir), cleanup)
     }

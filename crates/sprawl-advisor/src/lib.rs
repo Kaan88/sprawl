@@ -503,20 +503,28 @@ fn checked_privacy(out: &mut Advice, tree: &Tree, never: &safety::Never, places:
 #[cfg(test)]
 pub(crate) mod fixtures {
     /// Removes a test-owned folder even if its test unwinds.
-    pub(crate) struct Cleanup(pub(crate) std::path::PathBuf);
+    pub(crate) struct Cleanup(sprawl_core::local::OwnedDir);
+
+    impl Cleanup {
+        pub(crate) fn isolate(path: &mut std::path::PathBuf) -> Self {
+            let name = path.file_name().expect("fixture name").to_os_string();
+            let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-test").unwrap();
+            *path = owned.path().join(name);
+            Self(owned)
+        }
+    }
 
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = self.0.path();
         }
     }
 
     /// A fresh folder named `<tag>-<pid>` under temp_dir(), by its long path.
     pub(crate) fn dir(tag: &str) -> (std::path::PathBuf, Cleanup) {
-        let base = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let mut base = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let cleanup = Cleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
-        let cleanup = Cleanup(base.clone());
         std::fs::create_dir_all(&base).unwrap();
         (sprawl_core::canonical_root(&base), cleanup)
     }
@@ -557,8 +565,8 @@ mod tests {
 
     #[test]
     fn local_writes_replace_the_name_never_what_it_links_to() {
-        let base = std::env::temp_dir().join(format!("sprawl-write-local-{}", store::nonce()));
-        let _cleanup_base = crate::fixtures::Cleanup(base.clone());
+        let mut base = std::env::temp_dir().join(format!("sprawl-write-local-{}", store::nonce()));
+        let _cleanup_base = crate::fixtures::Cleanup::isolate(&mut base);
         std::fs::create_dir_all(&base).unwrap();
         let other = base.join("other.txt");
         std::fs::write(&other, b"keep me").unwrap();

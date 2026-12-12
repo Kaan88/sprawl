@@ -1348,8 +1348,8 @@ mod tests {
     /// A fresh folder for a test under the temp folder, by its long path (a scan says every
     /// folder the long way).
     fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
-        let base = std::env::temp_dir().join(format!("sprawl-md-{tag}-{}", std::process::id()));
-        let cleanup = crate::TestCleanup(base.clone());
+        let mut base = std::env::temp_dir().join(format!("sprawl-md-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut base);
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         (sprawl_core::canonical_root(&base), cleanup)

@@ -329,8 +329,8 @@ mod tests {
 
     #[test]
     fn not_zips_and_broken_ones() {
-        let dir = std::env::temp_dir().join(format!("sprawl-kinds-bad-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-kinds-bad-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("a.zip"), b"PK not really").unwrap();
         assert_eq!(zip_files(&dir.join("a.zip")), None);

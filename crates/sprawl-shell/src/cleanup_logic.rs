@@ -127,11 +127,19 @@ const REMEMBERED: usize = 4;
 struct Counting {
     rx: Receiver<CountMsg>,
     stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    join_on_drop: bool,
 }
 
 impl Drop for Counting {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        if self.join_on_drop {
+            if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        }
     }
 }
 
@@ -1843,7 +1851,7 @@ impl Cleanup {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             job.run(&tx, &flag);
             // over: the front end is woken to take the figures in (the end is seen once the
             // sender is gone)
@@ -1853,7 +1861,12 @@ impl Cleanup {
             }
         });
         // one still going is told to stop as it is replaced
-        self.measuring = Some(Counting { rx, stop });
+        #[cfg(not(test))]
+        drop(worker);
+        self.measuring = Some(Counting { rx, stop,
+            #[cfg(test)] worker: Some(worker),
+            #[cfg(test)] join_on_drop: false,
+        });
     }
 
     /// The word that stops the count going (tests: a replaced count is told to stop).
@@ -3248,8 +3261,8 @@ mod admin_tests {
     /// plain one of the same second; a record stamped in the future can still go.
     #[test]
     fn logs_are_pruned_by_real_time() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-prune-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-cleanup-prune-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let at = |name: &str, secs: u64| {
@@ -3275,8 +3288,8 @@ mod admin_tests {
         for mine in ["2026-12-01 09.05.07 (my notes).txt", "2026-12-01 09.05.07 (1) copy.txt", "2026-12-01 09.05.07 ().txt", "2026-12-01 09.05.07 (1.txt", "2026-12-01 09.05.07 (1) (2).txt", "2026-12-01 09.05.07 - Copy.txt"] {
             assert!(!is_log_name(mine), "{mine}");
         }
-        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-mine-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-cleanup-mine-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("2026-12-01 09.05.07 (my notes).txt"), b"mine").unwrap();
@@ -3293,8 +3306,8 @@ mod admin_tests {
     /// corrected). The record just written is the oldest by time, and still there to open.
     #[test]
     fn the_record_just_written_is_never_pruned() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-ahead-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-cleanup-ahead-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
@@ -3311,8 +3324,8 @@ mod admin_tests {
     /// Review P3-3: "Stop and close" doesn't close on a record that couldn't be saved.
     #[test]
     fn stop_and_close_stays_open_when_the_record_failed() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-norecord-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-cleanup-norecord-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // the record's folder is a file: the save fails as it would on a full or read-only disk
@@ -3329,8 +3342,8 @@ mod admin_tests {
     /// two runs in the same second never write into one file.
     #[test]
     fn each_clean_up_has_its_own_log() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-logs-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-cleanup-logs-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let when = Some([2026, 12, 1, 9, 5, 7]);
         assert_eq!(log_name(when, 0), "2026-12-01 09.05.07.txt");
@@ -3367,8 +3380,8 @@ mod admin_tests {
 
     #[test]
     fn a_link_at_the_log_folder_or_at_a_record_is_never_followed() {
-        let dir = std::env::temp_dir().join(format!("sprawl-log-link-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-log-link-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let (elsewhere, logs) = (dir.join("elsewhere"), dir.join("Cleanup logs"));
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -3860,8 +3873,8 @@ mod run_tests {
     /// temp_dir() can be an 8.3 short name (as on a runner, `C:\Users\RUNNER~1\...`) while a
     /// rescan says every folder the long way, so the test's own paths say it the long way too.
     fn fixture(name: &str) -> (PathBuf, crate::TestCleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-run-{name}-{}", std::process::id()));
-        let cleanup = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-run-{name}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (sprawl_core::canonical_root(&dir), cleanup)
@@ -5280,9 +5293,11 @@ mod run_tests {
         let mut c = Cleanup::default();
         c.toggle(key(&p));
         c.measure_to(vec![f.clone()], clean::Spare::default(), false);
+        c.measuring.as_mut().unwrap().join_on_drop = true;
         let first = c.counting_stop().unwrap();
         assert!(!first.load(Ordering::SeqCst));
         c.measure_to(vec![f.clone()], clean::Spare::default(), false);
+        c.measuring.as_mut().unwrap().join_on_drop = true;
         assert!(first.load(Ordering::SeqCst), "the replaced count is told to stop");
         // a worker told to stop counts nothing more: a folder (whose walk asks too) nor a file
         // (which no walk asks for)

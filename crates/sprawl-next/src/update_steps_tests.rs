@@ -25,11 +25,10 @@ fn not_elevated() -> bool {
 }
 
 /// A per-user copy of Sprawl in a temp folder of its own (long form: CI's TEMP is 8.3).
-fn copy_in_temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
-    let dir = std::env::temp_dir().join(format!("sprawl-next-apply-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let cleanup = crate::TestCleanup(dir.clone());
-    std::fs::create_dir_all(&dir).unwrap();
+fn copy_in_temp(tag: &str) -> (PathBuf, sprawl_core::local::OwnedDir) {
+    let cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), &format!("sprawl-next-apply-{tag}")).unwrap();
+    let dir = cleanup.path().join("app");
+    std::fs::create_dir(&dir).unwrap();
     let dir = sprawl_core::canonical_root(&dir);
     for name in FILES {
         std::fs::write(dir.join(name), format!("old {name}")).unwrap();
@@ -348,7 +347,7 @@ fn a_hand_off_for_another_version_or_refused_at_start_is_only_said() {
 }
 
 /// A copy installed for all users: Setup's download, then what `run` does with it.
-fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync + 'static) -> (Next, Receiver<Msg>, Effect, Arc<Seen>, PathBuf, crate::TestCleanup) {
+fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync + 'static) -> (sprawl_core::local::OwnedDir, Next, Receiver<Msg>, Effect, Arc<Seen>, PathBuf) {
     let (dir, cleanup) = copy_in_temp(tag);
     let seen = Arc::new(Seen::default());
     let mut m = machine(&dir, b"setup", 4, true, &seen);
@@ -362,7 +361,7 @@ fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::o
     assert_eq!(press_update(&mut n), Effect::None);
     assert!(seen.asked.lock().unwrap().is_empty(), "Setup closes the other windows itself: no question");
     let effect = next_step(&mut n, &messages);
-    (n, messages, effect, seen, dir, cleanup)
+    (cleanup, n, messages, effect, seen, dir)
 }
 
 /// `cmd /c exit <code>`: a stand-in for Setup that ends with `code`.
@@ -376,7 +375,7 @@ fn an_all_users_copy_runs_its_checked_setup_hidden_and_closes_when_it_ends_well(
     if !not_elevated() {
         return;
     }
-    let (mut n, messages, effect, seen, dir, _cleanup) = setup_run("setup-ok", |_, _, _| Some(Some(ends_with(0))));
+    let (_cleanup, mut n, messages, effect, seen, dir) = setup_run("setup-ok", |_, _, _| Some(Some(ends_with(0))));
     assert_eq!(effect, Effect::Hide, "hidden while Setup runs");
     let setups = seen.setups.lock().unwrap().clone();
     assert_eq!(setups.len(), 1);
@@ -394,7 +393,7 @@ fn a_setup_that_fails_brings_the_window_back_and_says_so() {
     if !not_elevated() {
         return;
     }
-    let (mut n, messages, effect, _seen, dir, _cleanup) = setup_run("setup-fails", |_, _, _| Some(Some(ends_with(3))));
+    let (_cleanup, mut n, messages, effect, _seen, dir) = setup_run("setup-fails", |_, _, _| Some(Some(ends_with(3))));
     assert_eq!(effect, Effect::Hide);
     assert_eq!(next_step(&mut n, &messages), Effect::Show);
     assert_eq!(says(&n), apply::setup_failed_words(3));
@@ -407,12 +406,12 @@ fn a_declined_administrator_prompt_changes_nothing_and_no_process_handle_keeps_s
     if !not_elevated() {
         return;
     }
-    let (n, _messages, effect, _seen, dir, _cleanup) = setup_run("setup-declined", |_, _, _| None);
+    let (_cleanup, n, _messages, effect, _seen, dir) = setup_run("setup-declined", |_, _, _| None);
     assert_eq!(effect, Effect::None);
     assert_eq!(says(&n), apply::SETUP_DECLINED);
     assert!(!n.updater.applying);
     std::fs::remove_dir_all(dir).unwrap();
-    let (n, _messages, effect, _seen, dir, _cleanup) = setup_run("setup-nohandle", |_, _, _| Some(None));
+    let (_cleanup, n, _messages, effect, _seen, dir) = setup_run("setup-nohandle", |_, _, _| Some(None));
     assert_eq!(effect, Effect::Quit, "closes, as 1.0.16 does");
     let held = n.updater.setup_held.as_ref().expect("held as checked for as long as this copy lives");
     assert!(std::fs::OpenOptions::new().write(true).open(held.path()).is_err());

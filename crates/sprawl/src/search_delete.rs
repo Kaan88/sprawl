@@ -581,12 +581,13 @@ mod tests {
     use sprawl_core::{Node, Tree};
 
     /// A throwaway folder under the temp folder, removed (only it) when dropped.
-    struct Temp(PathBuf);
+    struct Temp(PathBuf, sprawl_core::local::OwnedDir);
     impl Temp {
         fn new(name: &str) -> Temp {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let p = std::env::temp_dir().join(format!("sprawl-searchdel-{name}-{}-{nanos}", std::process::id()));
-            let temp = Temp(p);
+            let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-reference").unwrap();
+            let p = owned.path().join(format!("sprawl-searchdel-{name}-{}-{nanos}", std::process::id()));
+            let temp = Temp(p, owned);
             std::fs::create_dir_all(&temp.0).unwrap();
             temp
         }
@@ -594,6 +595,7 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+            let _ = self.1.path();
         }
     }
 

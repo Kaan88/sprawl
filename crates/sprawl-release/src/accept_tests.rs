@@ -52,9 +52,9 @@ fn root() -> PathBuf {
 }
 
 fn scratch(tag: &str) -> (PathBuf, crate::TestCleanup) {
-    let dir = std::env::temp_dir().join(format!("sprawl-release-accept-{}-{tag}", std::process::id()));
+    let mut dir = std::env::temp_dir().join(format!("sprawl-release-accept-{}-{tag}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut dir);
     let _ = std::fs::remove_dir_all(&dir);
-    let cleanup = crate::TestCleanup(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     // temp_dir() can be an 8.3 short name (as on a runner), while staged files are opened by
     // their long path: say it the long way

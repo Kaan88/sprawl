@@ -1034,8 +1034,8 @@ mod tests {
 
     #[test]
     fn grows_against_an_old_snapshot() {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let snaps = dir.join("snaps");
         let data = dir.join("data");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1083,8 +1083,8 @@ mod tests {
     /// not the sum of what is still here, so 600 MB gone and 300 MB grown is -300 MB, not +300.
     #[test]
     fn a_removed_sibling_counts_in_the_change() {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-gone-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-gone-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         sparse(&data.join("old").join("huge.bin"), 600 << 20);
@@ -1119,8 +1119,8 @@ mod tests {
     /// unchanged, the moved folder (new where it is now) is not a grower, so no alert names it.
     #[test]
     fn a_moved_folder_is_not_growth() {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-moved-{}", std::process::id()));
-        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-moved-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         sparse(&data.join("a").join("stuff").join("x.bin"), 600 << 20);
@@ -1145,8 +1145,8 @@ mod tests {
     /// tree now either the scan itself or, as the growth alert takes it, the folders-only
     /// snapshot the daily light scan saves, read back from History (`cur_light`).
     fn grown_with(tag: &str, base_full: bool, cur_light: bool, setup: &dyn Fn(&Path), change: &dyn Fn(&Path)) -> (Growth, Tree, std::path::PathBuf, crate::fixtures::Cleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-{tag}-{}", std::process::id()));
-        let cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-{tag}-{}", std::process::id()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         setup(&data);
@@ -1284,8 +1284,8 @@ mod tests {
     /// it: as the scan (`cur_light` false) or saved folders-only and read back, as the growth
     /// alert reads the daily light scan. The time growth() took is returned too.
     fn grown_mem(tag: &str, old: &[(String, u64)], cur: &[(String, u64)], base_full: bool, cur_light: bool) -> (Growth, Tree, std::time::Duration) {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-mem-{tag}-{}", std::process::id()));
-        let _cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-mem-{tag}-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let (snaps, root) = (dir.join("snaps"), dir.join("root"));
         std::fs::create_dir_all(&root).unwrap();

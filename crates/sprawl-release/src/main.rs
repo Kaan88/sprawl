@@ -28,13 +28,22 @@ use sprawl_install::{sha256_hex, FileEntry, Manifest, FILES, MANIFEST, PUBLIC_KE
 
 mod check;
 #[cfg(test)]
-pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+pub(crate) struct TestCleanup(sprawl_core::local::OwnedDir);
+
+#[cfg(test)]
+impl TestCleanup {
+    pub(crate) fn isolate(path: &mut std::path::PathBuf) -> Self {
+        let name = path.file_name().expect("fixture name").to_os_string();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-test").unwrap();
+        *path = owned.path().join(name);
+        Self(owned)
+    }
+}
 
 #[cfg(test)]
 impl Drop for TestCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = self.0.path();
     }
 }
 
@@ -628,8 +637,8 @@ mod tests {
         // every PowerShell there is: the list has one file, which Windows PowerShell 5.1 read as
         // nothing before the script was fixed
         for shell in shells {
-            let dir = std::env::temp_dir().join(format!("sprawl-hub-test-{}-{shell}", std::process::id()));
-            let _cleanup = crate::TestCleanup(dir.clone());
+            let mut dir = std::env::temp_dir().join(format!("sprawl-hub-test-{}-{shell}", std::process::id()));
+            let _cleanup = crate::TestCleanup::isolate(&mut dir);
             std::fs::create_dir_all(&dir).unwrap();
             let setup = dir.join("Sprawl-Setup-9.9.9.exe");
             std::fs::write(&setup, vec![7u8; 5000]).unwrap();

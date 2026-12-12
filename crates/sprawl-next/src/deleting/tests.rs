@@ -7,9 +7,9 @@ use std::path::Path;
 /// A fresh folder for a test, by its long path (a scan says every folder the long way; a CI
 /// runner's temp folder is an 8.3 short name).
 fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
-    let base = std::env::temp_dir().join(format!("sprawl-next-del-{tag}-{}", std::process::id()));
+    let mut base = std::env::temp_dir().join(format!("sprawl-next-del-{tag}-{}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut base);
     let _ = std::fs::remove_dir_all(&base);
-    let cleanup = crate::TestCleanup(base.clone());
     std::fs::create_dir_all(&base).unwrap();
     (sprawl_core::canonical_root(&base), cleanup)
 }

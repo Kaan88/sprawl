@@ -426,12 +426,13 @@ impl State {
 mod tests {
     use super::*;
 
-    struct Temp(PathBuf);
+    struct Temp(PathBuf, sprawl_core::local::OwnedDir);
     impl Temp {
         fn new(name: &str) -> Temp {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let p = std::env::temp_dir().join(format!("sprawl-rename-{name}-{}-{nanos}", std::process::id()));
-            let mut temp = Temp(p);
+            let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-reference").unwrap();
+            let p = owned.path().join(format!("sprawl-rename-{name}-{}-{nanos}", std::process::id()));
+            let mut temp = Temp(p, owned);
             std::fs::create_dir_all(&temp.0).unwrap();
             // temp_dir() can be an 8.3 short name (as on a runner), while the hold before a
             // rename says every folder the long way: rename by the long spelling
@@ -442,6 +443,7 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+            let _ = self.1.path();
         }
     }
 

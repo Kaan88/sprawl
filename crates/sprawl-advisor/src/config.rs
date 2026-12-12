@@ -755,8 +755,8 @@ mod migrate_tests {
 
     /// Profile folders (Roaming, Local, and a third) of a temp folder of their own.
     fn profile(tag: &str) -> (PathBuf, [PathBuf; 3], crate::fixtures::Cleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-migrate-{}-{tag}", std::process::id()));
-        let cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-migrate-{}-{tag}", std::process::id()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let bases = [dir.join("Roaming"), dir.join("Local"), dir.join("Third")];
         for b in &bases {

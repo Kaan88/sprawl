@@ -1009,7 +1009,7 @@ fn scratch(tag: &str) -> (PathBuf, crate::TestCleanup) {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests");
     let p = crate::clean_flow::tests::fresh_dir(&base, &format!("{tag}-{}-{stamp}", std::process::id()));
-    let cleanup = crate::TestCleanup(p.clone());
+    let cleanup = crate::TestCleanup::Dir(p.clone());
     (sprawl_core::canonical_root(&p), cleanup)
 }
 
@@ -1951,7 +1951,7 @@ fn fresh_fixture(name: &str) -> (PathBuf, crate::TestCleanup) {
     let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let fx = base.join(format!("sprawl-{name}-{}-{stamp}", std::process::id()));
     std::fs::create_dir(&fx).expect("a new folder");
-    let cleanup = crate::TestCleanup(fx.clone());
+    let cleanup = crate::TestCleanup::Dir(fx.clone());
     (fx, cleanup)
 }
 
@@ -2440,9 +2440,9 @@ fn the_cleaners_ask_the_ai_tab_shows_a_pane_with_no_details_and_picking_a_part_b
 // ---- the Keep list: saved at once -------------------------------------------------------------
 
 fn keep_folder(tag: &str) -> (PathBuf, crate::TestCleanup) {
-    let d = std::env::temp_dir().join(format!("sprawl-cl-keep-{tag}-{}", std::process::id()));
+    let mut d = std::env::temp_dir().join(format!("sprawl-cl-keep-{tag}-{}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut d);
     let _ = std::fs::remove_dir_all(&d);
-    let cleanup = crate::TestCleanup(d.clone());
     std::fs::create_dir_all(d.join("Photos")).unwrap();
     (d, cleanup)
 }

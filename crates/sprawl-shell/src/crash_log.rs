@@ -42,8 +42,8 @@ mod tests {
 
     /// A temp folder of its own, by its long name.
     fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-crash-log-{}-{tag}", std::process::id()));
-        let cleanup = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-crash-log-{}-{tag}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (sprawl_core::canonical_root(&dir), cleanup)

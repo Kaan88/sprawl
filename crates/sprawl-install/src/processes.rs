@@ -161,8 +161,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let account = sprawl_core::identity::account_sid().unwrap();
         let image = current_image().unwrap();
-        let ready = std::env::temp_dir().join(format!("sprawl-update-peer-{}.ready", std::process::id()));
-        let _cleanup = crate::tests::TestCleanup(ready.clone());
+        let mut ready = std::env::temp_dir().join(format!("sprawl-update-peer-{}.ready", std::process::id()));
+        let _cleanup = crate::tests::TestCleanup::isolate(&mut ready);
         let _ = std::fs::remove_file(&ready);
         let mut child = std::process::Command::new(&exe).args(["--exact", "processes::tests::disposable_update_peer", "--nocapture"])
             .env("SPRAWL_DISPOSABLE_UPDATE_PEER", &ready).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
@@ -197,8 +197,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let account = sprawl_core::identity::account_sid().unwrap();
         let image = current_image().unwrap();
-        let ready = std::env::temp_dir().join(format!("sprawl-wait-peer-{}.ready", std::process::id()));
-        let _cleanup = crate::tests::TestCleanup(ready.clone());
+        let mut ready = std::env::temp_dir().join(format!("sprawl-wait-peer-{}.ready", std::process::id()));
+        let _cleanup = crate::tests::TestCleanup::isolate(&mut ready);
         let _ = std::fs::remove_file(&ready);
         let mut child = std::process::Command::new(&exe).args(["--exact", "processes::tests::disposable_update_peer", "--nocapture"])
             .env("SPRAWL_DISPOSABLE_UPDATE_PEER", &ready).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();

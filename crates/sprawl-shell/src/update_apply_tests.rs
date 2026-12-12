@@ -10,8 +10,8 @@ use std::cell::{Cell, RefCell};
 
 /// A folder of its own in the temp folder, in its long form (CI's TEMP is an 8.3 name).
 fn fixture(tag: &str) -> (PathBuf, crate::TestCleanup) {
-    let dir = std::env::temp_dir().join(format!("sprawl-apply-{}-{tag}", std::process::id()));
-    let cleanup = crate::TestCleanup(dir.clone());
+    let mut dir = std::env::temp_dir().join(format!("sprawl-apply-{}-{tag}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut dir);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     (sprawl_core::canonical_root(&dir), cleanup)
@@ -357,8 +357,8 @@ fn swap_tried(dir: &Path, p: &Path) -> (bool, bool, bool) {
 /// Review P2-1: the checked Setup can't be changed while it is held, and can once let go.
 #[test]
 fn the_checked_setup_cannot_be_swapped_while_held() {
-    let dir = std::env::temp_dir().join(format!("sprawl-held-setup-{}", std::process::id()));
-    let _cleanup_dir = crate::TestCleanup(dir.clone());
+    let _cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-held-setup").unwrap();
+    let dir = _cleanup.path().join("setup");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("Sprawl-Setup.exe");
@@ -405,8 +405,8 @@ fn path_with_me(me: &Path) -> std::ffi::OsString {
 /// fails brings the window back; one that ends well, or outlives the limit, doesn't.
 #[test]
 fn a_failed_setup_brings_the_window_back() {
-    let dir = std::env::temp_dir().join(format!("sprawl-setup-fails-{}", std::process::id()));
-    let _cleanup_dir = crate::TestCleanup(dir.clone());
+    let _cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-setup-fails").unwrap();
+    let dir = _cleanup.path().join("setup");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let me = std::env::current_exe().unwrap();
@@ -452,8 +452,8 @@ fn a_failed_setup_brings_the_window_back() {
 #[test]
 fn the_setup_is_held_until_its_process_has_ended() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let dir = std::env::temp_dir().join(format!("sprawl-setup-wait-{}", std::process::id()));
-    let _cleanup_dir = crate::TestCleanup(dir.clone());
+    let _cleanup = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-setup-wait").unwrap();
+    let dir = _cleanup.path().join("setup");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(dir.with_extension("moved"));
     std::fs::create_dir_all(&dir).unwrap();

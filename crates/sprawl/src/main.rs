@@ -849,11 +849,21 @@ fn main() {
 }
 
 #[cfg(test)]
-pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+pub(crate) struct TestCleanup(sprawl_core::local::OwnedDir);
+
+#[cfg(test)]
+impl TestCleanup {
+    pub(crate) fn isolate(path: &mut std::path::PathBuf) -> Self {
+        let name = path.file_name().expect("fixture name").to_os_string();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-test").unwrap();
+        *path = owned.path().join(name);
+        Self(owned)
+    }
+}
 
 #[cfg(test)]
 impl Drop for TestCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = self.0.path();
     }
 }

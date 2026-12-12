@@ -1088,8 +1088,8 @@ mod history_file_tests {
     /// window's clear and the other's pin both stay; a file that cannot be read is left alone.
     #[test]
     fn a_change_is_made_to_the_file_as_it_is_now_and_an_error_comes_back() {
-        let dir = std::env::temp_dir().join(format!("sprawl-shell-history-{}", std::process::id()));
-        let _cleanup_dir = crate::TestCleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-shell-history-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("searches.txt");

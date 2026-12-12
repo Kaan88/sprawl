@@ -1341,8 +1341,8 @@ mod tests {
     }
 
     fn bridge_fixture() -> (PathBuf, Tree, crate::fixtures::Cleanup) {
-        let dir = std::env::temp_dir().join(format!("sprawl-bridge-{}", crate::store::nonce()));
-        let cleanup = crate::fixtures::Cleanup(dir.clone());
+        let mut dir = std::env::temp_dir().join(format!("sprawl-bridge-{}", crate::store::nonce()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lib.rs"), b"// test fixture").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
