@@ -1034,7 +1034,8 @@ mod tests {
 
     #[test]
     fn grows_against_an_old_snapshot() {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let snaps = dir.join("snaps");
         let data = dir.join("data");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1082,7 +1083,8 @@ mod tests {
     /// not the sum of what is still here, so 600 MB gone and 300 MB grown is -300 MB, not +300.
     #[test]
     fn a_removed_sibling_counts_in_the_change() {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-gone-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-gone-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         sparse(&data.join("old").join("huge.bin"), 600 << 20);
@@ -1117,7 +1119,8 @@ mod tests {
     /// unchanged, the moved folder (new where it is now) is not a grower, so no alert names it.
     #[test]
     fn a_moved_folder_is_not_growth() {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-moved-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-moved-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         sparse(&data.join("a").join("stuff").join("x.bin"), 600 << 20);
@@ -1134,15 +1137,16 @@ mod tests {
     }
 
     /// The growth of `data` after `change`, from a baseline taken before it.
-    fn grown_after(tag: &str, setup: &dyn Fn(&Path), change: &dyn Fn(&Path)) -> (Growth, Tree, std::path::PathBuf) {
+    fn grown_after(tag: &str, setup: &dyn Fn(&Path), change: &dyn Fn(&Path)) -> (Growth, Tree, std::path::PathBuf, crate::fixtures::Cleanup) {
         grown_with(tag, true, false, setup, change)
     }
 
     /// [`grown_after`] with the baseline saved whole or folders-only (`base_full`), and the
     /// tree now either the scan itself or, as the growth alert takes it, the folders-only
     /// snapshot the daily light scan saves, read back from History (`cur_light`).
-    fn grown_with(tag: &str, base_full: bool, cur_light: bool, setup: &dyn Fn(&Path), change: &dyn Fn(&Path)) -> (Growth, Tree, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-{tag}-{}", std::process::id()));
+    fn grown_with(tag: &str, base_full: bool, cur_light: bool, setup: &dyn Fn(&Path), change: &dyn Fn(&Path)) -> (Growth, Tree, std::path::PathBuf, crate::fixtures::Cleanup) {
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-{tag}-{}", std::process::id()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         setup(&data);
@@ -1151,13 +1155,13 @@ mod tests {
         change(&data);
         let scanned = sprawl_core::scan(&data, |_| {}).unwrap();
         if !cur_light {
-            return (growth(&scanned, &snaps, &Facts::from_apps(Vec::new()), Some(10 << 30), SystemTime::now()).unwrap(), scanned, dir);
+            return (growth(&scanned, &snaps, &Facts::from_apps(Vec::new()), Some(10 << 30), SystemTime::now()).unwrap(), scanned, dir, cleanup);
         }
         history::prepare(&scanned, SystemTime::now(), false).save(&snaps, 1 << 30).unwrap();
         let e = history::list(&snaps).into_iter().max_by_key(|e| e.taken).unwrap();
         let cur = history::load(&e).unwrap();
         assert!(history::folders_only(&cur));
-        (growth(&cur, &snaps, &Facts::from_apps(Vec::new()), None, e.taken).unwrap(), cur, dir)
+        (growth(&cur, &snaps, &Facts::from_apps(Vec::new()), None, e.taken).unwrap(), cur, dir, cleanup)
     }
 
     fn names(g: &Growth, cur: &Tree) -> Vec<(String, i64)> {
@@ -1169,7 +1173,7 @@ mod tests {
     #[test]
     fn a_rename_against_a_folders_only_baseline_is_not_growth() {
         for cur_light in [false, true] {
-            let (g, cur, dir) = grown_with(
+            let (g, cur, dir, _cleanup) = grown_with(
                 &format!("light-rename-{cur_light}"),
                 false,
                 cur_light,
@@ -1188,7 +1192,7 @@ mod tests {
     /// Review round 2: renamed with a 1 MB edit is +1 MB, under the floor; not "+701".
     #[test]
     fn a_rename_with_an_edit_is_only_the_edit() {
-        let (g, cur, dir) = grown_with(
+        let (g, cur, dir, _cleanup) = grown_with(
             "light-rename-edit",
             false,
             false,
@@ -1207,7 +1211,7 @@ mod tests {
     #[test]
     fn loose_files_moved_in_with_folders_only_scans_are_not_growth() {
         for (base_full, cur_light) in [(false, false), (false, true), (true, true)] {
-            let (g, cur, dir) = grown_with(
+            let (g, cur, dir, _cleanup) = grown_with(
                 &format!("light-loose-{base_full}-{cur_light}"),
                 base_full,
                 cur_light,
@@ -1232,7 +1236,7 @@ mod tests {
     /// matching doesn't fall back to "the whole didn't grow").
     #[test]
     fn new_growth_shows_with_folders_only_scans() {
-        let (g, cur, dir) = grown_with(
+        let (g, cur, dir, _cleanup) = grown_with(
             "light-delete-new",
             false,
             true,
@@ -1280,7 +1284,8 @@ mod tests {
     /// it: as the scan (`cur_light` false) or saved folders-only and read back, as the growth
     /// alert reads the daily light scan. The time growth() took is returned too.
     fn grown_mem(tag: &str, old: &[(String, u64)], cur: &[(String, u64)], base_full: bool, cur_light: bool) -> (Growth, Tree, std::time::Duration) {
-        let dir = std::env::temp_dir().join(format!("sprawl-growth-mem-{tag}-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-growth-mem-{tag}-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let (snaps, root) = (dir.join("snaps"), dir.join("root"));
         std::fs::create_dir_all(&root).unwrap();
@@ -1377,7 +1382,7 @@ mod tests {
     /// baseline and a whole scan now (the Growth card's usual mode): a move, not "Show +600".
     #[test]
     fn files_moved_into_a_new_folder_with_a_folders_only_baseline() {
-        let (g, cur, dir) = grown_with(
+        let (g, cur, dir, _cleanup) = grown_with(
             "into-new",
             false,
             false,
@@ -1757,7 +1762,7 @@ mod tests {
     #[test]
     fn a_folder_taken_out_of_a_deleted_pack_is_not_growth() {
         for (base_full, cur_light) in MODES {
-            let (g, cur, dir) = grown_with(
+            let (g, cur, dir, _cleanup) = grown_with(
                 &format!("pack-{base_full}-{cur_light}"),
                 base_full,
                 cur_light,
@@ -1781,7 +1786,7 @@ mod tests {
     #[test]
     fn loose_files_moved_out_of_a_deleted_folder_are_not_growth() {
         for (base_full, cur_light) in MODES {
-            let (g, cur, dir) = grown_with(
+            let (g, cur, dir, _cleanup) = grown_with(
                 &format!("loose-del-{base_full}-{cur_light}"),
                 base_full,
                 cur_light,
@@ -1808,7 +1813,7 @@ mod tests {
     /// is under the floor, but the game is growth.
     #[test]
     fn growth_shows_under_a_root_that_shrank() {
-        let (g, cur, dir) = grown_after(
+        let (g, cur, dir, _cleanup) = grown_after(
             "pagefile",
             &|d| {
                 sparse(&d.join("pagefile.sys"), 1000 << 20);
@@ -1828,7 +1833,7 @@ mod tests {
     #[test]
     fn growth_shows_beside_a_deleted_download() {
         for cur_light in [false, true] {
-            let (g, cur, dir) = grown_with(
+            let (g, cur, dir, _cleanup) = grown_with(
                 &format!("zip-{cur_light}"),
                 false,
                 cur_light,
@@ -1852,7 +1857,7 @@ mod tests {
     /// the copy is (a gone folder is offered once, not again as its files).
     #[test]
     fn a_moved_folder_and_its_copy() {
-        let (g, cur, dir) = grown_after(
+        let (g, cur, dir, _cleanup) = grown_after(
             "move-and-copy",
             &|d| {
                 for i in 0..3 {
@@ -1877,7 +1882,7 @@ mod tests {
     /// growth of the game, though the whole shrank.
     #[test]
     fn new_growth_shows_while_something_else_was_deleted() {
-        let (g, cur, dir) = grown_after(
+        let (g, cur, dir, _cleanup) = grown_after(
             "delete-new",
             &|d| {
                 sparse(&d.join("temp").join("t.tmp"), 1000 << 20);
@@ -1899,7 +1904,7 @@ mod tests {
     /// Review probe "loose-move": loose files moved into an existing folder didn't grow it.
     #[test]
     fn loose_files_moved_in_are_not_growth() {
-        let (g, cur, dir) = grown_after(
+        let (g, cur, dir, _cleanup) = grown_after(
             "loose-move",
             &|d| {
                 for i in 0..3 {
@@ -1921,7 +1926,7 @@ mod tests {
     /// Review probe "two-moved-in": two folders moved into an existing one didn't grow it.
     #[test]
     fn two_folders_moved_in_are_not_growth() {
-        let (g, cur, dir) = grown_after(
+        let (g, cur, dir, _cleanup) = grown_after(
             "two-moved",
             &|d| {
                 sparse(&d.join("a").join("x").join("x.bin"), 300 << 20);

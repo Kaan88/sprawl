@@ -577,19 +577,20 @@ mod tests {
         }
     }
 
-    fn fixture(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
+    fn fixture(tag: &str) -> (PathBuf, crate::TestCleanup) {
+        let mut dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("docs").join("report.txt"), vec![b'x'; 300]).unwrap();
         std::fs::write(dir.join("docs").join("notes.md"), vec![b'x'; 100]).unwrap();
         std::fs::write(dir.join("big.bin"), vec![b'x'; 5000]).unwrap();
-        dir
+        (dir, cleanup)
     }
 
     #[test]
     fn a_folder_read_now_is_searched_with_sprawls_own_query_language_and_sorted_by_size() {
-        let dir = fixture("one");
+        let (dir, _cleanup) = fixture("one");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         assert_eq!(place.items(), 4);
         let cancel = AtomicBool::new(false);
@@ -604,7 +605,7 @@ mod tests {
 
     #[test]
     fn an_empty_box_finds_nothing_and_a_word_not_understood_is_reported_not_searched() {
-        let dir = fixture("two");
+        let (dir, _cleanup) = fixture("two");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         let cancel = AtomicBool::new(false);
         let none = search(std::slice::from_ref(&place), "  ", ReadDates::default(), (By::Size, true), 1, &cancel).unwrap();
@@ -616,7 +617,8 @@ mod tests {
 
     #[test]
     fn two_places_are_merged_in_the_sort_order_and_a_cancelled_search_answers_nothing() {
-        let (a, b) = (fixture("three-a"), fixture("three-b"));
+        let (a, _cleanup_a) = fixture("three-a");
+        let (b, _cleanup_b) = fixture("three-b");
         std::fs::write(b.join("huge.bin"), vec![b'x'; 9000]).unwrap();
         let places = [Arc::new(scan(&a, &[]).unwrap()), Arc::new(scan(&b, &[]).unwrap())];
         let cancel = AtomicBool::new(false);
@@ -667,7 +669,7 @@ mod tests {
 
     #[test]
     fn a_newer_search_stops_one_at_each_of_its_steps_and_the_scans_rows_are_not_merged_again() {
-        let dir = fixture("steps");
+        let (dir, _cleanup) = fixture("steps");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         let all = Steps::new(None);
         assert!(search(std::slice::from_ref(&place), "file:", ReadDates::default(), (By::Size, true), 1, &all).is_some());
@@ -761,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_place_read_at_start_inside_the_scans_folder_is_left_out_whole() {
-        let dir = fixture("inside");
+        let (dir, _cleanup) = fixture("inside");
         let live = Arc::new(of_scan(Arc::new(sprawl_core::walk::inventory(&dir, &sprawl_core::Progress::new()).unwrap())));
         let sub = Arc::new(scan(&dir.join("docs"), &[]).unwrap());
         let hits = search(&[live.clone(), sub.clone()], "file:", ReadDates::default(), (By::Size, true), 1, &AtomicBool::new(false)).unwrap();

@@ -1055,21 +1055,17 @@ mod tests {
 
     /// A folder under the temp folder, removed when the test ends (after everything opened in
     /// it has been dropped, which is how the test's own locals are ordered).
-    struct Temp(PathBuf);
+    struct Temp(PathBuf, crate::fixtures::Cleanup);
     impl std::ops::Deref for Temp {
         type Target = Path;
         fn deref(&self) -> &Path {
+            let _ = &self.1;
             &self.0
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
     fn dir(name: &str) -> Temp {
-        Temp(crate::fixtures::dir(&format!("sprawl-dbedit-{name}")))
+        { let (path, cleanup) = crate::fixtures::dir(&format!("sprawl-dbedit-{name}")); Temp(path, cleanup) }
     }
 
     fn open(path: &Path) -> Connection {
@@ -1564,7 +1560,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
     /// preview lists it, and the safety check takes it as the part's own file only.
     #[test]
     fn the_review_offers_rows_not_bytes() {
-        let (base, places) = crate::privacy::tests::fixture("editfind");
+        let (base, places, _cleanup) = crate::privacy::tests::fixture("editfind");
         let fp = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
         let db = fp.join("places.sqlite");
         std::fs::remove_file(&db).unwrap();
@@ -1671,7 +1667,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
     /// writing anything, shows no rows that would go, in the finding or in Preview.
     #[test]
     fn a_dangling_reference_shows_no_rows() {
-        let (base, places) = crate::privacy::tests::fixture("dangling");
+        let (base, places, _cleanup) = crate::privacy::tests::fixture("dangling");
         let fp = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
         let db = fp.join("places.sqlite");
         std::fs::remove_file(&db).unwrap();
@@ -2028,7 +2024,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
     #[test]
     fn side_files_holding_data_hold_the_edit() {
         for case in ["journal", "wal", "shm-folder"] {
-            let (base, places) = crate::privacy::tests::fixture(&format!("leftover-{case}"));
+            let (base, places, _cleanup) = crate::privacy::tests::fixture(&format!("leftover-{case}"));
             let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
             let db = profile.join("places.sqlite");
             std::fs::remove_file(&db).unwrap();
@@ -2074,7 +2070,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
     /// one shown.
     #[test]
     fn what_a_clean_close_leaves_runs_and_is_named() {
-        let (base, places) = crate::privacy::tests::fixture("clean-close");
+        let (base, places, _cleanup) = crate::privacy::tests::fixture("clean-close");
         // Firefox: the log checkpointed and emptied, its index left (copied while open, as
         // Firefox leaves them)
         let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
@@ -2125,7 +2121,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
     /// anything is copied or opened, the database and its log byte for byte as they were.
     #[test]
     fn a_log_left_beside_the_database_holds_the_part() {
-        let (base, places) = crate::privacy::tests::fixture("unclean");
+        let (base, places, _cleanup) = crate::privacy::tests::fixture("unclean");
         let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
         let db = profile.join("places.sqlite");
         std::fs::remove_file(&db).unwrap();

@@ -754,14 +754,15 @@ mod migrate_tests {
     use std::path::{Path, PathBuf};
 
     /// Profile folders (Roaming, Local, and a third) of a temp folder of their own.
-    fn profile(tag: &str) -> (PathBuf, [PathBuf; 3]) {
-        let dir = std::env::temp_dir().join(format!("sprawl-migrate-{}-{tag}", std::process::id()));
+    fn profile(tag: &str) -> (PathBuf, [PathBuf; 3], crate::fixtures::Cleanup) {
+        let mut dir = std::env::temp_dir().join(format!("sprawl-migrate-{}-{tag}", std::process::id()));
+        let cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         let bases = [dir.join("Roaming"), dir.join("Local"), dir.join("Third")];
         for b in &bases {
             std::fs::create_dir_all(b).unwrap();
         }
-        (dir, bases)
+        (dir, bases, cleanup)
     }
 
     fn put(path: &Path, text: &str) {
@@ -775,7 +776,7 @@ mod migrate_tests {
 
     #[test]
     fn disktree_s_folders_become_sprawl_s_with_everything_in_them() {
-        let (dir, [roaming, local, _]) = profile("move");
+        let (dir, [roaming, local, _], _cleanup) = profile("move");
         put(&roaming.join("DiskTree").join("settings.json"), "roaming settings");
         put(&local.join("DiskTree").join("history").join("C").join("1.snap"), "a scan");
         migrate_old_folders_in(&[roaming.clone(), local.clone()]);
@@ -790,7 +791,7 @@ mod migrate_tests {
 
     #[test]
     fn a_sprawl_folder_already_there_is_never_merged_or_overwritten() {
-        let (dir, [roaming, local, third]) = profile("kept");
+        let (dir, [roaming, local, third], _cleanup) = profile("kept");
         // a Sprawl folder with files in it
         put(&roaming.join("DiskTree").join("settings.json"), "old settings");
         put(&roaming.join("Sprawl").join("settings.json"), "new settings");
@@ -811,7 +812,7 @@ mod migrate_tests {
 
     #[test]
     fn only_a_plain_disktree_folder_moves_never_a_link_or_a_file() {
-        let (dir, [roaming, local, _]) = profile("link");
+        let (dir, [roaming, local, _], _cleanup) = profile("link");
         // a junction at Roaming's DiskTree, to a folder elsewhere: left where it is
         let elsewhere = dir.join("elsewhere");
         put(&elsewhere.join("secret.txt"), "not Sprawl's");

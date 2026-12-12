@@ -91,7 +91,7 @@ mod tests {
     use super::*;
     #[test]
     fn current_complete_manifests_and_other_owners_keep_games_out() {
-        let base = crate::fixtures::dir("sprawl-game-leftovers");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-game-leftovers");
         let root = base.join("steamapps");
         for folder in ["Installed", "Remains", "OtherLauncher", "Steamworks Shared"] {
             std::fs::create_dir_all(root.join("common").join(folder)).unwrap();

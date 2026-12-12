@@ -340,7 +340,7 @@ fn an_applications_tick_takes_exactly_its_parts_and_a_partly_ticked_one_is_untic
     // a window's page counts its read as it arrives: the bar's figure is then exact (Discord's
     // cache, alone in its folder; Firefox's two parts share theirs, so ticked together each is
     // counted again in that plan, by the review or Preview: PR 27's rule)
-    let (fx, mut pg, _) = counted_page("apps");
+    let (fx, mut pg, _, _cleanup) = counted_page("apps");
     pg.act(&Hit::AppTick("app.discord".into()));
     let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
     assert_eq!((picked, privacy, bytes, up_to), (1, 0, 10000, false), "counted: exact");
@@ -432,7 +432,7 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
     assert_eq!((bytes, up_to), (630 * MB + (1 << 30), true));
     {
         // a window's page counts its read as it arrives: the same three, exact
-        let (fx, pg, f) = counted_page_with("safe", |f| f.iter_mut().for_each(|f| f.bytes = 2 << 20));
+        let (fx, pg, f, _cleanup) = counted_page_with("safe", |f| f.iter_mut().for_each(|f| f.bytes = 2 << 20));
         let (safe, bytes, up_to) = pg.safe();
         assert_eq!(safe, HashSet::from([key(&f[0].path), key(&f[1].path), key(&f[3].path)]));
         assert_eq!((bytes, up_to), (6000 + 3000 + 10000, false), "counted: exact");
@@ -873,7 +873,7 @@ fn keep_more_days_during_a_read_reaches_the_replacement_action() {
 }
 
 fn retention_refresh(during_read: bool) {
-    let root = scratch(if during_read { "during-read" } else { "retention" });
+    let (root, _cleanup) = scratch(if during_read { "during-read" } else { "retention" });
     let fixture_root = root.join("drive");
     let local = fixture_root.join(r"Users\Ada\AppData\Local");
     let shape = local.join(r"Sample\Cache");
@@ -1005,16 +1005,17 @@ fn runs_that_may_not_read_the_profile_read_and_write_nothing() {
 
 /// A folder of this test's own under the worktree's target folder, made new: one already there
 /// is never used, nor taken away.
-fn scratch(tag: &str) -> PathBuf {
+fn scratch(tag: &str) -> (PathBuf, crate::TestCleanup) {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests");
     let p = crate::clean_flow::tests::fresh_dir(&base, &format!("{tag}-{}-{stamp}", std::process::id()));
-    sprawl_core::canonical_root(&p)
+    let cleanup = crate::TestCleanup::Dir(p.clone());
+    (sprawl_core::canonical_root(&p), cleanup)
 }
 
 #[test]
 fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
-    let root = scratch("fixture");
+    let (root, _cleanup) = scratch("fixture");
     let fx = root.join("drive");
     let inside = fx.join(r"Users\Ada\AppData\Local\Temp");
     let outside = root.join("outside");
@@ -1333,7 +1334,7 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     {
         // counted as the read arrives (a window's page): it doesn't, and Firefox's part that
         // keeps its last week, counted too, is exact as well
-        let (fx, mut pg, f) = counted_page_with("estimated", |f| f[1].set_action(Action::Clear { days: 7 }, false));
+        let (fx, mut pg, f, _cleanup) = counted_page_with("estimated", |f| f[1].set_action(Action::Clear { days: 7 }, false));
         assert_eq!(pg.cleanup.review_size(&f[3], false), (10000, false));
         assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
         assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.firefox")]));
@@ -1351,8 +1352,8 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
 /// The parts of [`findings`] this account can tick, each a real folder in a fresh fixture with
 /// one file of its size, read as a scan (so the clean-up's own count finds them as the scan
 /// did); the scan, and the findings over it.
-fn counted_fixture(tag: &str) -> (PathBuf, Arc<Tree>, Vec<Finding>) {
-    let fx = fresh_fixture(tag);
+fn counted_fixture(tag: &str) -> (PathBuf, Arc<Tree>, Vec<Finding>, crate::TestCleanup) {
+    let (fx, cleanup) = fresh_fixture(tag);
     let parts = [("web.firefox-cache", FF_CACHE, 6000, Risk::Green), ("app.firefox/startup", FF_START, 3000, Risk::Green), ("app.chrome/cache", CHROME, 20000, Risk::Amber), ("app.discord/cache", DISCORD, 10000, Risk::Green), ("app.slack/cache", SLACK, 3000, Risk::Orange)];
     for (_, rel, n, _) in parts {
         // made a month ago, the folders too: nothing is new since a read that begins now
@@ -1361,7 +1362,7 @@ fn counted_fixture(tag: &str) -> (PathBuf, Arc<Tree>, Vec<Finding>) {
     }
     let tree = Arc::new(sprawl_core::scan(&fx, |_| {}).unwrap());
     let found = parts.iter().map(|&(rule, rel, n, risk)| finding_at(rule, fx.join(rel), n as u64, risk)).collect();
-    (fx, tree, found)
+    (fx, tree, found, cleanup)
 }
 
 /// A page whose read is `findings` over `tree` (rooted at the fixture `fx`, its account).
@@ -1375,8 +1376,8 @@ fn page_over(fx: &Path, tree: &Arc<Tree>, findings: Vec<Finding>, gen: u64) -> O
 /// A window's page (it may write; not a picture's) with a test's world (no Keep list of the
 /// machine's), its Recycle Bin setting off, over the counted fixture's parts (`change`d first):
 /// what the read counted as it arrived, every count ended.
-fn counted_page_with(tag: &str, change: impl FnOnce(&mut Vec<Finding>)) -> (PathBuf, CleanersPage, Vec<Finding>) {
-    let (fx, scanned, mut f) = counted_fixture(tag);
+fn counted_page_with(tag: &str, change: impl FnOnce(&mut Vec<Finding>)) -> (PathBuf, CleanersPage, Vec<Finding>, crate::TestCleanup) {
+    let (fx, scanned, mut f, cleanup) = counted_fixture(tag);
     change(&mut f);
     let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
     pg.inline = true;
@@ -1384,10 +1385,10 @@ fn counted_page_with(tag: &str, change: impl FnOnce(&mut Vec<Finding>)) -> (Path
     pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
     pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
     counts_end(&mut pg);
-    (fx, pg, f)
+    (fx, pg, f, cleanup)
 }
 
-fn counted_page(tag: &str) -> (PathBuf, CleanersPage, Vec<Finding>) {
+fn counted_page(tag: &str) -> (PathBuf, CleanersPage, Vec<Finding>, crate::TestCleanup) {
     counted_page_with(tag, |_| {})
 }
 
@@ -1411,7 +1412,7 @@ fn counts_end(pg: &mut CleanersPage) {
 /// count. A picture's run counts nothing.
 #[test]
 fn a_read_is_counted_as_it_arrives_and_its_counts_come_back_with_its_ticks() {
-    let (fx, mut pg, f) = counted_page("arrives");
+    let (fx, mut pg, f, _cleanup) = counted_page("arrives");
     assert!(!pg.total().2, "every part counted: exact");
     let figures = |pg: &CleanersPage| (pg.total(), f.iter().map(|f| pg.cleanup.review_size(f, false)).collect::<Vec<_>>());
     let before = figures(&pg);
@@ -1425,7 +1426,7 @@ fn a_read_is_counted_as_it_arrives_and_its_counts_come_back_with_its_ticks() {
     assert_eq!(figures(&pg), before, "the same figures in the same frame");
     assert!(!pg.cleanup.is_measuring(), "nothing counted again");
     // a picture's page counts nothing as its read arrives
-    let (fx2, scanned, f2) = counted_fixture("arrives-picture");
+    let (fx2, scanned, f2, _cleanup) = counted_fixture("arrives-picture");
     let mut pic = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
     pic.picture = true;
     pic.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
@@ -1441,7 +1442,7 @@ fn a_read_is_counted_as_it_arrives_and_its_counts_come_back_with_its_ticks() {
 /// on the window's thread by the switch.
 #[test]
 fn a_switch_back_that_must_count_reads_nothing_on_the_windows_thread() {
-    let (fx, mut pg, f) = counted_page_with("switch-reads", |_| {});
+    let (fx, mut pg, f, _cleanup) = counted_page_with("switch-reads", |_| {});
     // Slack's cache (orange) goes to the Recycle Bin: its room is read for its count
     pg.recycle_on = true;
     let fake = std::rc::Rc::new(crate::clean_flow::tests::Fake::default());
@@ -1471,7 +1472,7 @@ fn a_switch_back_that_must_count_reads_nothing_on_the_windows_thread() {
 /// it counts nothing either). A window's page counts at the review.
 #[test]
 fn a_picture_or_sealed_run_counts_nothing_at_a_review_or_for_an_owed_count() {
-    let (fx, scanned, f) = counted_fixture("gated");
+    let (fx, scanned, f, _cleanup) = counted_fixture("gated");
     for (what, picture, persist) in [("a picture's", true, true), ("a sealed run's", false, false), ("a window's", false, true)] {
         let mut pg = CleanersPage::with_policy(Policy { persist, profile: false }).wired(None, None, None);
         pg.inline = true;
@@ -1523,7 +1524,7 @@ fn the_bar_counts_a_ticked_part_inside_an_unticked_one_as_the_run_takes_it() {
 #[test]
 fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
     // every part ticked and counted by Preview in the selection: every figure exact (PR 27)
-    let (fx, scanned, f) = counted_fixture("legend");
+    let (fx, scanned, f, _cleanup) = counted_fixture("legend");
     let mut pg = writing_page();
     pg.picture = true;
     pg.recycle_on = false;
@@ -1568,7 +1569,7 @@ fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
 /// meanwhile is counted too.
 #[test]
 fn a_count_owed_while_one_goes_is_made_by_this_tabs_poll() {
-    let (fx, scanned, f) = counted_fixture("recount");
+    let (fx, scanned, f, _cleanup) = counted_fixture("recount");
     let mut pg = writing_page();
     pg.picture = true;
     pg.recycle_on = false;
@@ -1608,7 +1609,7 @@ fn a_count_owed_while_one_goes_is_made_by_this_tabs_poll() {
 /// stale.
 #[test]
 fn preview_counts_are_the_reviews_figures_until_a_keep_changes_them() {
-    let (fx, scanned, f) = counted_fixture("counts");
+    let (fx, scanned, f, _cleanup) = counted_fixture("counts");
     let mut pg = writing_page();
     pg.picture = true;
     pg.recycle_on = false;
@@ -1944,18 +1945,19 @@ fn a_read_after_put_back_is_made_again_even_with_one_in_flight() {
 
 /// A fixture folder made fresh under the session's fixture base (never under Documents, never one
 /// already there).
-fn fresh_fixture(name: &str) -> PathBuf {
+fn fresh_fixture(name: &str) -> (PathBuf, crate::TestCleanup) {
     let base = crate::clean_flow::tests::fixture_base();
     std::fs::create_dir_all(&base).unwrap();
     let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let fx = base.join(format!("sprawl-{name}-{}-{stamp}", std::process::id()));
     std::fs::create_dir(&fx).expect("a new folder");
-    fx
+    let cleanup = crate::TestCleanup::Dir(fx.clone());
+    (fx, cleanup)
 }
 
 #[test]
 fn preview_counts_on_a_fixture_and_deletes_nothing() {
-    let fx = fresh_fixture("preview");
+    let (fx, _cleanup) = fresh_fixture("preview");
     let cache = fx.join(FF_CACHE);
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::write(cache.join("entry"), vec![0u8; 4096]).unwrap();
@@ -2437,18 +2439,19 @@ fn the_cleaners_ask_the_ai_tab_shows_a_pane_with_no_details_and_picking_a_part_b
 
 // ---- the Keep list: saved at once -------------------------------------------------------------
 
-fn keep_folder(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sprawl-cl-keep-{tag}-{}", std::process::id()));
+fn keep_folder(tag: &str) -> (PathBuf, crate::TestCleanup) {
+    let mut d = std::env::temp_dir().join(format!("sprawl-cl-keep-{tag}-{}", std::process::id()));
+    let cleanup = crate::TestCleanup::isolate(&mut d);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("Photos")).unwrap();
-    d
+    (d, cleanup)
 }
 
 /// Settings' Add saves the Keep on this thread before it answers; a save already going is
 /// waited for first, and the Keep is in what is written last.
 #[test]
 fn a_keep_waits_for_a_save_going_and_is_written_before_add_answers() {
-    let d = keep_folder("wait");
+    let (d, _cleanup) = keep_folder("wait");
     let (release, blocked) = channel::<()>();
     let blocked = Mutex::new(blocked);
     let saved: Saved = Arc::default();
@@ -2486,7 +2489,7 @@ fn a_keep_waits_for_a_save_going_and_is_written_before_add_answers() {
 /// added; a path that isn't a local item says how to give one.
 #[test]
 fn a_keep_that_cant_be_saved_is_not_made() {
-    let d = keep_folder("fail");
+    let (d, _cleanup) = keep_folder("fail");
     let (s, _) = sink(true);
     let mut pg = saving_page(s);
     let (said, kept) = pg.keep_add(&d.join("Photos").display().to_string());
@@ -2524,7 +2527,7 @@ fn queued_behind_a_blocked_save(keeps_fail: bool) -> (CleanersPage, Saved, std::
 /// the change queued behind that save is still written (nothing else would write it now).
 #[test]
 fn a_keep_that_fails_after_the_wait_still_writes_the_change_queued() {
-    let d = keep_folder("queued");
+    let (d, _cleanup) = keep_folder("queued");
     let (mut pg, saved, release) = queued_behind_a_blocked_save(true);
     let _ = release.send(());
     let (_, kept) = pg.keep_add(&d.join("Photos").display().to_string());
@@ -2543,7 +2546,7 @@ fn a_keep_that_fails_after_the_wait_still_writes_the_change_queued() {
 /// queued behind it stays queued, and the save going takes it when it ends.
 #[test]
 fn a_keep_that_waits_too_long_is_not_made_and_the_change_queued_stays_queued() {
-    let d = keep_folder("timeout");
+    let (d, _cleanup) = keep_folder("timeout");
     let (mut pg, saved, release) = queued_behind_a_blocked_save(false);
     pg.keep_wait = Duration::from_millis(50);
     let (said, kept) = pg.keep_add(&d.join("Photos").display().to_string());
@@ -2565,7 +2568,7 @@ fn a_keep_that_waits_too_long_is_not_made_and_the_change_queued_stays_queued() {
 /// it meanwhile), it says so and nothing counts as removed.
 #[test]
 fn remove_takes_the_keep_off_unless_another_window_kept_it() {
-    let d = keep_folder("remove");
+    let (d, _cleanup) = keep_folder("remove");
     let (s, _) = sink(false);
     let mut pg = saving_page(s);
     assert!(pg.keep_add(&d.join("Photos").display().to_string()).1);
