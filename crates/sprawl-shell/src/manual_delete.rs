@@ -103,8 +103,7 @@ pub fn foot_progress(verb: DeleteVerb, so_far: &str) -> String {
 
 /// The running card's title: "Deleting 3 items...".
 pub fn card_title(verb: DeleteVerb, count: usize) -> String {
-    let what = if count == 1 { "1 item".to_string() } else { format!("{count} items") };
-    format!("{} {what}...", verb.doing())
+    format!("{} {}...", verb.doing(), plural(count as u64, "item"))
 }
 
 /// The running card's line under the bar, and the bar's share (0 to 1). `size` writes bytes.
@@ -139,6 +138,16 @@ pub fn end_message(damaged: Vec<String>, notes: Vec<String>, late: &str) -> Opti
         Some(("Deleted, with items that appeared meanwhile", late.to_string()))
     } else {
         None
+    }
+}
+
+/// A Stop is part of the outcome, so it stays visible even when the ordinary notes are capped.
+pub fn overwrite_end_message(damaged: Vec<String>, notes: Vec<String>, stopped: Option<&Path>) -> Option<(&'static str, String)> {
+    let report = end_message(damaged, notes, "");
+    match (report, stopped) {
+        (Some((title, text)), Some(path)) => Some((title, format!("{text}\n\n{}: the run was stopped before this item finished", path.display()))),
+        (None, Some(path)) => Some(("Some items were left alone", format!("{}: the run was stopped before this item finished", path.display()))),
+        (report, None) => report,
     }
 }
 
@@ -321,6 +330,10 @@ pub trait Effects: Send + Sync {
     fn exclusions(&self) -> Vec<PathBuf> {
         sprawl_advisor::exclusions::configured()
     }
+    /// The overwrite worker needs a checked read of the complete exclusion settings.
+    fn overwrite_exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(self.exclusions())
+    }
     /// The Keep list as saved now ([`sprawl_advisor::memory::refresh_keeps`]).
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         sprawl_advisor::memory::refresh_keeps(keep)
@@ -338,7 +351,11 @@ pub trait Effects: Send + Sync {
 /// The app's [`Effects`].
 pub struct Live;
 
-impl Effects for Live {}
+impl Effects for Live {
+    fn overwrite_exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        sprawl_advisor::exclusions::for_overwrite()
+    }
+}
 
 /// `p` as it is now: a fresh scan of it, `Some(None)` when it is gone, None when it couldn't
 /// be read.
@@ -913,6 +930,16 @@ pub fn named_warning_left(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwrite_report_keeps_the_stop_even_when_notes_are_capped() {
+        let notes = (0..20).map(|n| format!("fixture note {n}")).collect();
+        let (title, body) = overwrite_end_message(vec!["damaged fixture".into()], notes, Some(Path::new("last folder"))).unwrap();
+        assert_eq!(title, "Some files were damaged");
+        assert!(body.starts_with("damaged fixture"));
+        assert!(!body.contains("fixture note 19"));
+        assert!(body.ends_with("last folder: the run was stopped before this item finished"));
+    }
 
     /// A hand-picked Delete on a leftover test browser profile outside AppData (here in the
     /// repository's target folder): warned about (up to twenty items, then how many more stay),

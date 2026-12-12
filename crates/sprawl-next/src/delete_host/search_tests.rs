@@ -194,6 +194,36 @@ fn search_delete_and_free_space_wipe_keep_each_others_busy_refusals() {
 }
 
 #[test]
+fn search_delete_and_overwrite_keep_each_others_busy_refusals() {
+    let external = Fixture::new(&[("external.bin", b"keep")], false);
+    let on_scan = Fixture::new(&[("current.bin", b"keep too")], false);
+    let mut n = external.window(vec![external.place(false)], "external", external.effects());
+    let tree = Arc::new(sprawl_core::walk::inventory(&on_scan.files, &sprawl_core::Progress::new()).unwrap());
+    let current = on_scan.files.join("current.bin");
+    let node = sprawl_advisor::find_path(&tree, &current).unwrap();
+    n.page.tree = Some(tree);
+    n.page.toggle_all();
+    n.delete_command(true);
+    assert!(n.page.deleting.card());
+
+    let scene = n.delete_scene();
+    let row = n.view_row_path(current.clone());
+    n.page.deleting.overwrite(&scene, vec![(node, row)]);
+    assert_eq!(notice(&n), md::CHECKING);
+    n.answer_delete_sheet(Btn::No, true, |_, _| panic!("dismissing the refusal closed the window"));
+    until(&mut n, |n| n.page.deleting.modal());
+    assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Other { .. })));
+
+    n.page.deleting.pretend_running();
+    n.page.deleting.run.as_mut().unwrap().verb = md::DeleteVerb::Overwrite;
+    click_yes(&mut n);
+    assert!(n.page.deleting.running_overwrite());
+    assert_eq!(notice(&n), md::BUSY);
+    assert_eq!(std::fs::read(external.files.join("external.bin")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(current).unwrap(), b"keep too");
+}
+
+#[test]
 fn live_drive_folder_and_picked_child_are_one_review_and_confirmed_gone_results_leave_search() {
     let fx = Fixture::new(&[(r"item-folder\item-child.bin", b"test"), ("item-other.bin", b"abc")], false);
     let place = fx.place(false);

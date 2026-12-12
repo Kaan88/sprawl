@@ -6,6 +6,7 @@
 //! query: a chip is lit from the words in it and never from a state of its own.
 //!
 //! Search's deletion routes are in `deleting.rs` and `search_delete.rs`.
+//! Overwrite is restricted to Tree View and File View.
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
@@ -133,9 +134,6 @@ pub enum Anchor {
     Saved,
     Scope,
 }
-
-/// What the greyed rows of a result's menu are waiting for (Overwrite).
-pub const NOT_HERE_ROWS: &str = sprawl_shell::later::SEARCH_ROWS;
 
 /// The controls' state.
 #[derive(Default)]

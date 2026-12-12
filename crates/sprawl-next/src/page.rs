@@ -1850,6 +1850,15 @@ impl Page {
         crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &pal, &ink, self.high_contrast, std::time::Instant::now());
     }
 
+    /// Keep file-operation sheets and the wipe's Stop available over the Settings draft.
+    pub(crate) fn paint_settings_file_operation(&mut self, p: &mut Painter, v: &View, now: std::time::Instant) -> bool {
+        let modal = self.deleting.modal();
+        if modal || self.deleting.wipe.is_some() {
+            let window = Rect::new(0.0, 0.0, v.w, v.h);
+            crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &self.pal, &self.ink, self.high_contrast, now);
+        }
+        modal
+    }
     /// The Search page inside the pane.
     fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay, strip: &[StripLine]) {
         let (pal, ink) = (self.pal, self.ink);

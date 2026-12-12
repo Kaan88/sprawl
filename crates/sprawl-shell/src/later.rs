@@ -16,9 +16,6 @@ pub const AI: &str = returns_in!("AI", "returns");
 /// The community cleaners: fetching them, and how often.
 pub const COMMUNITY: &str = returns_in!("Community downloads", "return");
 
-/// The greyed Overwrite row of a Search result's menu.
-pub const SEARCH_ROWS: &str = returns_in!("Overwrite", "returns");
-
 /// The Theme options whose look is not drawn yet, and what the page says of the rest.
 pub const THEME: &str = returns_in!("This theme option", "returns");
 pub const THEME_REST: &str = returns_in!("The other theme options", "return");
@@ -43,7 +40,6 @@ mod tests {
     fn the_notes_name_the_same_release_in_the_same_words() {
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
-        assert_eq!(SEARCH_ROWS, "Overwrite returns in Sprawl 2.1.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
         assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
         assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");

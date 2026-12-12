@@ -10,8 +10,7 @@
 //!
 //! What a row does is the application's (`main.rs`): this module builds the menu, says what it
 //! acts on, and draws it. "Windows menu..." is Explorer's own menu through
-//! `sprawl_shell::shellmenu`; nothing here runs a verb of its own that changes a file. The three
-//! deletes are shown and wired to nothing until they go through the safety gate.
+//! `sprawl_shell::shellmenu`. Delete and Overwrite go through the window's confirmation flow.
 
 use std::sync::Arc;
 
@@ -26,8 +25,6 @@ use mdshared_ui::theme::Palette;
 /// What a chosen row asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowCmd {
-    /// A greyed row: nothing.
-    Off,
     /// Open: a file with its program, a folder in Explorer (in Search every picked result, up
     /// to ten).
     Open,
@@ -52,6 +49,8 @@ pub enum RowCmd {
     /// Delete (to Recycle Bin), and Delete Permanently (`true`): the manual Delete of what the
     /// menu was opened on (deleting.rs).
     Delete(bool),
+    /// Overwrite and delete the menu's rows of the current scan, after its own warning.
+    Overwrite,
 }
 
 /// Which list the menu was opened on: the rows it has differ, as in the WinUI front end.
@@ -62,6 +61,13 @@ pub enum Surface {
     Tree,
     Files,
     Search,
+    Other,
+}
+
+impl Surface {
+    pub(crate) fn can_overwrite(self) -> bool {
+        matches!(self, Self::Tree | Self::Files)
+    }
 }
 
 /// What the menu acts on.
@@ -109,11 +115,11 @@ impl Target {
     }
 
     pub fn search_footer(&self) -> Option<String> {
-        use sprawl_shell::search_logic::{OTHER_TREEMAP_NOTE, OTHER_TREE_NOTE};
+        use sprawl_shell::search_logic::{OTHER_TREEMAP_NOTE, OTHER_TREE_NOTE, OVERWRITE_ONLY};
         if self.is_other_place() {
             Some(format!("{OTHER_TREE_NOTE} {OTHER_TREEMAP_NOTE}"))
         } else {
-            (self.surface == Surface::Search).then(|| crate::search_ui::NOT_HERE_ROWS.into())
+            (self.surface == Surface::Search).then(|| OVERWRITE_ONLY.into())
         }
     }
 }
@@ -176,14 +182,15 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     out.push(row(RowCmd::CopyPath, "Copy Path", '\u{E8C8}', glyph::COPY, true));
     out.push(Row { sep: true, ..row(RowCmd::MapHere, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, !search || primary_on_scan) });
     // folds the tree: only Tree View has folds (a list of files, or of results, has none)
-    out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, target.surface == Surface::Tree));
+    out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, matches!(target.surface, Surface::Tree | Surface::Other)));
     // copies the rows on screen of Tree View or File View; Search's results are not those
     out.push(row(RowCmd::CopyInfo, "Copy Name and Size", '\u{E16F}', glyph::COPY, !search));
     // Search's own review can refuse mixed picks or an unverifiable source.
-    let deletes = target.on_scan || (search && target.search.as_ref().is_some_and(|s| !s.rows.is_empty()));
+    let on_scan = target.on_scan && !target.is_other_place();
+    let deletes = on_scan || (search && target.search.as_ref().is_some_and(|s| !s.rows.is_empty()));
     out.push(Row { sep: true, hint: "Delete", ..row(RowCmd::Delete(false), "Delete (to Recycle Bin)", '\u{E74D}', glyph::DELETE, deletes) });
     out.push(Row { hint: "Shift+Delete", red: true, ..row(RowCmd::Delete(true), "Delete Permanently", '\u{E74D}', glyph::DELETE, deletes) });
-    out.push(Row { red: true, ..row(RowCmd::Off, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, false) });
+    out.push(Row { red: true, ..row(RowCmd::Overwrite, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, on_scan && target.surface.can_overwrite()) });
     // Explorer's own menu: one row at a time, and as administrator only when allowed
     let any = !target.paths.is_empty() || target.search.as_ref().is_some_and(|s| !s.rows.is_empty());
     let windows = windows_allowed && sprawl_shell::shellmenu::unavailable(target.picked).is_none() && any;
@@ -267,12 +274,13 @@ mod tests {
 
     #[test]
     fn search_offers_delete_for_other_places_and_the_windows_menu_takes_one_row() {
-        for surface in [Surface::Tree, Surface::Files, Surface::Search] {
+        for surface in [Surface::Tree, Surface::Files, Surface::Search, Surface::Other] {
             for on_scan in [false, true] {
                 let all = rows(&Target { on_scan, ..target(surface, 1) }, true);
                 for r in &all {
                     if r.text.contains("Overwrite") {
-                        assert!(!r.enabled && r.cmd == RowCmd::Off, "{} is wired to nothing", r.text);
+                        assert_eq!(r.cmd, RowCmd::Overwrite);
+                        assert_eq!(r.enabled, on_scan && matches!(surface, Surface::Tree | Surface::Files));
                     } else if r.text.contains("elete") {
                         assert!(matches!(r.cmd, RowCmd::Delete(p) if p == r.text.contains("Permanently")), "{}", r.text);
                         assert_eq!(r.enabled, on_scan, "{}: only rows of the scan on screen", r.text);
@@ -281,6 +289,7 @@ mod tests {
             }
             let other = Target { on_scan: false, search: Some(SearchRows { rows: vec![(1, 1)], primary: Some((1, 1)), primary_on_scan: false, gen: 0, place_gen: 0, scan_id: 0 }), ..target(surface, 1) };
             assert!(rows(&other, true).iter().filter(|r| matches!(r.cmd, RowCmd::Delete(_))).all(|r| r.enabled == (surface == Surface::Search)));
+            assert!(!rows(&other, true).iter().find(|r| r.cmd == RowCmd::Overwrite).unwrap().enabled);
             let windows = |n: usize, allowed: bool| rows(&target(surface, n), allowed).last().map(|r| r.enabled).unwrap();
             assert!(windows(1, true));
             assert!(!windows(2, true), "one row at a time");

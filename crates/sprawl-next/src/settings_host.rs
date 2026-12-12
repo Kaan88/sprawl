@@ -503,7 +503,14 @@ impl Next {
     }
 
     pub(crate) fn close_after_operation(&mut self, requested: bool, effect: impl FnOnce(&mut Self, Outcome)) {
-        if !requested || self.hold_setup_close() {
+        if !requested {
+            return;
+        }
+        if self.page.deleting.defer_close_for_overwrite_report() {
+            effect(self, Outcome::Redraw);
+            return;
+        }
+        if self.hold_setup_close() {
             return;
         }
         let out = match self.settings_open.as_mut() {

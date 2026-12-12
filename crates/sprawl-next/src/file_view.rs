@@ -245,8 +245,8 @@ impl FileView {
             self.files.iter().copied().filter(|n| marked.contains(n)).collect()
         };
         let rows = match targets.as_slice() {
-            [] => DeleteRows::Nothing,
             _ if sprawl_shell::search_logic::picks_hidden(&targets, marked) => DeleteRows::Stale,
+            [] => DeleteRows::Nothing,
             [n] => DeleteRows::One(*n),
             _ => DeleteRows::Many(targets),
         };
