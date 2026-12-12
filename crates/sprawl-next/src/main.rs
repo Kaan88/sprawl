@@ -148,6 +148,7 @@ pub(crate) mod views_body;
 #[allow(dead_code)]
 pub(crate) mod settings_data;
 mod settings_host;
+mod settings_ai;
 mod setup;
 #[allow(dead_code)]
 pub(crate) mod settings_page;
@@ -349,6 +350,7 @@ pub(crate) enum Msg {
     HistoryReady,
     /// Settings' History on disk worker is done (a count, or a clear and the count after it).
     HistoryDisk,
+    SettingsAi,
     /// The folder watcher saw changes (sent once until they are taken: [`Next::drain_changes`]).
     Changed,
     /// What the History writer said, and the generation of the scan it saved.
@@ -608,6 +610,7 @@ struct Next {
     settings_community_read_id: u64,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    ai_io: Option<settings_ai::Io>,
     /// Restart as Administrator's questions to the system and its launch: the system's only in the
     /// window `main` makes for a real run; every other `Next` (tests, pictures, timed runs) has
     /// the one that starts nothing.
@@ -1352,6 +1355,7 @@ impl Next {
             settings_alert_read_id: 0,
             settings_community_read_id: 0,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            ai_io: None,
             mcp: None,
             filter_job: None,
             elevate: ElevateIo::NONE,
@@ -3277,6 +3281,11 @@ impl Next {
                     sp.history_poll();
                 }
             }
+            Msg::SettingsAi => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.ai_poll();
+                }
+            }
             other => return Some(other),
         }
         None
@@ -5034,6 +5043,9 @@ impl Next {
     }
 
     fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, startup_scan: Option<Source>) {
+        if self.ai_io.is_some() {
+            sprawl_advisor::ELEVATED_CLAUDE_CODE.store((self.admin_io.get)(settings_ai::CLI_ADMIN_KEY), Ordering::Relaxed);
+        }
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
@@ -7047,6 +7059,9 @@ fn main() {
     // the one window that may restart elevated and write the administrator permissions (a timed
     // run keeps the seams that do nothing)
     if policy.profile {
+        sprawl_advisor::use_offline_check(|| Settings::load().offline());
+        sprawl_advisor::config::record_key_host();
+        app.ai_io = Some(settings_ai::Io::SYSTEM);
         if let Ok(exe) = std::env::current_exe() {
             sprawl_advisor::llm::set_mcp_exe(exe);
         }

@@ -59,6 +59,8 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 
 ## Follow-ups and notes (mostly 2.1)
 
+- Batch 23a hand check before release. Open AI settings in a 1.0.16 test profile with an Anthropic key and OpenAI-compatible keys on two ports. Verify each key is recognised, Test connection works with a test credential, and forgetting one host leaves the other alone. Automated tests inject credentials and transport.
+- Batch 23 follow-ups. Port Advisor and Cleaners AI, including Ask the AI and Find more, using the same provider settings and offline gate. Port the request log and data recovery actions once their save paths are available. Keep rule approvals and uninstaller handoff in their own PRs.
 - Batches 14–16 can call `Next::reread_after_mutation` in `crates/sprawl-next/src/mutation_reread.rs` after a mutation. Pass the original scan ID, scan branches with their original `RowPath` volume identities, every known affected area, and whether the scan coverage leaves an uncertain outcome. Pass an empty branch list for an operation on an other-place Search result. Capture `Page::search_selection` before an asynchronous check or prompt and use `Page::search_mutation_refusal` before preparing and committing the mutation. For scan-only routes use `Rereads::scan_refusal` along with the route's own scan identity check. The window owns both read rounds, filter publication, Search indexing, and scan replacement. A scan or overlapping drive Refresh that started before the final round can miss a delayed shell effect and remains stale. Saved or startup search indexes can be replaced for mutation purposes by scanning the folder. Mixed scan methods and standalone file rereads can make totals approximate. Explorer extensions and a later paste can affect paths outside the bounded branch.
 - PR 57 follow-up. Real reread patches restore surviving Tree View and File View selections, expanded folders and scroll anchors. Repeated branch replacements still accumulate detached nodes in the scan's backing storage. Measure that growth and compact when warranted, preserving node references held by the index, treemap and asynchronous readers.
 - Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
@@ -105,7 +107,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - PR 52 (2.0 blockers), for 2.1:
   - The row menu's "Overwrite and delete..." (`rowmenu.rs:187`) is greyed. Say when it returns, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
-  - Restore preference defaults leaves the settings still due in 2.1 as saved (`uninstaller`, `searchColsHidden`, `aiWebLookup` and the remaining `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
+  - Extend Restore preference defaults as the remaining settings are wired (`uninstaller`, Search's column switches and the elevated handoff permission).
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.

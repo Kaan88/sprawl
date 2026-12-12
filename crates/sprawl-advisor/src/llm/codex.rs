@@ -155,16 +155,17 @@ pub fn efforts(model: &str) -> Vec<String> {
 fn parse_efforts(text: &str, model: &str) -> Option<Vec<String>> {
     let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let m = v["models"].as_array()?.iter().find(|m| m["slug"].as_str() == Some(model) && m["visibility"].as_str() == Some("list"))?;
-    Some(
-        m["supported_reasoning_levels"]
-            .as_array()
-            .map(|ls| ls.iter().filter_map(|l| l["effort"].as_str()).filter(|e| *e != "ultra").map(str::to_string).collect())
-            .unwrap_or_default(),
-    )
+    Some(entry_efforts(m))
+}
+
+fn entry_efforts(m: &Value) -> Vec<String> {
+    m["supported_reasoning_levels"].as_array()
+        .map(|ls| ls.iter().filter_map(|l| l["effort"].as_str()).filter(|e| *e != "ultra").map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// A model name that is one plain argument: letters, digits, `-`, `.`, `_`, not starting with `-`.
-fn valid_model(model: &str) -> bool {
+pub(super) fn valid_model(model: &str) -> bool {
     !model.is_empty() && !model.starts_with('-') && model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
 }
 
@@ -329,38 +330,54 @@ fn verify(exe: &Path, dir: &Path, home: &Path, model: &str, effort: Option<&str>
     Ok(off)
 }
 
-/// The models Codex lists, from its own cache (`%USERPROFILE%\.codex\models_cache*.json`), in
-/// its order. Empty when there is none: Codex then picks its default.
-pub fn models() -> Vec<String> {
-    let Some(home) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".codex")) else { return Vec::new() };
-    let Ok(dir) = std::fs::read_dir(&home) else { return Vec::new() };
-    let mut out: Vec<(i64, String)> = Vec::new();
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        if !(name.starts_with("models_cache") && name.ends_with(".json")) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-        out.extend(parse_models(&text));
-    }
-    out.sort_by_key(|(p, _)| *p);
-    let mut seen = std::collections::HashSet::new();
-    out.into_iter().map(|(_, s)| s).filter(|s| seen.insert(s.clone())).collect()
+/// The model names and their reasoning levels, captured in one pass over the local cache.
+#[derive(Default)]
+pub struct ModelCache {
+    pub models: Vec<String>,
+    efforts: std::collections::HashMap<String, Vec<String>>,
 }
 
-/// The listed models in a Codex model cache: (priority, slug), hidden ones left out.
-fn parse_models(text: &str) -> Vec<(i64, String)> {
-    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
-    v["models"]
-        .as_array()
-        .map(|ms| {
-            ms.iter()
-                .filter(|m| m["visibility"].as_str() == Some("list"))
-                .filter_map(|m| Some((m["priority"].as_i64().unwrap_or(i64::MAX), m["slug"].as_str()?.to_string())))
-                .filter(|(_, s)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'))
-                .collect()
-        })
-        .unwrap_or_default()
+impl ModelCache {
+    pub fn efforts(&self, model: &str) -> Vec<String> {
+        self.efforts.get(model.trim()).cloned().unwrap_or_default()
+    }
+
+    fn from_files(files: impl IntoIterator<Item = String>) -> Self {
+        let mut cache = Self::default();
+        let mut listed = Vec::new();
+        for text in files {
+            let Ok(data) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
+            for m in data["models"].as_array().into_iter().flatten().filter(|m| m["visibility"].as_str() == Some("list")) {
+                let Some(slug) = m["slug"].as_str().filter(|s| valid_model(s)) else { continue; };
+                listed.push((m["priority"].as_i64().unwrap_or(i64::MAX), slug.to_string()));
+                cache.efforts.entry(slug.to_string()).or_insert_with(|| super::effort::ordered(entry_efforts(m)));
+            }
+        }
+        listed.sort_by_key(|(p, _)| *p);
+        let mut seen = std::collections::HashSet::new();
+        cache.models = listed.into_iter().map(|(_, s)| s).filter(|s| seen.insert(s.clone())).collect();
+        cache
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fixture(text: &str) -> Self {
+        Self::from_files([text.into()])
+    }
+}
+
+pub fn model_cache() -> ModelCache {
+    let Some(home) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".codex")) else { return ModelCache::default(); };
+    let Ok(dir) = std::fs::read_dir(&home) else { return ModelCache::default(); };
+    ModelCache::from_files(dir.flatten().filter_map(|e| {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !name.starts_with("models_cache") || !name.ends_with(".json") { return None; }
+        std::fs::read_to_string(e.path()).ok()
+    }))
+}
+
+/// The model ids in Codex's own order. Empty when there is no cache.
+pub fn models() -> Vec<String> {
+    model_cache().models
 }
 
 impl Codex {
@@ -483,6 +500,9 @@ impl Codex {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // in a job with everything it starts: Stop, the time limit and every return end them all
         // (0x0800_0000: CREATE_NO_WINDOW)
+        if crate::offline() {
+            return Err(crate::OFFLINE_MSG.into());
+        }
         let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Codex: {e}"))?;
         let mut stdin = run.child.stdin.take().ok_or("no stdin")?;
         let prompt = self.prompt.clone();
@@ -736,10 +756,8 @@ mod tests {
     #[test]
     fn lists_the_models_codex_lists() {
         let cache = r#"{"models":[{"slug":"b-model","visibility":"list","priority":2},{"slug":"hidden","visibility":"hide","priority":0},{"slug":"a-model","visibility":"list","priority":1},{"slug":"bad name","visibility":"list","priority":3}]}"#;
-        let mut m = super::parse_models(cache);
-        m.sort();
-        assert_eq!(m, vec![(1, "a-model".to_string()), (2, "b-model".to_string())]);
-        assert!(super::parse_models("not json").is_empty());
+        assert_eq!(super::ModelCache::from_files([cache.into()]).models, ["a-model", "b-model"]);
+        assert!(super::ModelCache::from_files(["not json".into()]).models.is_empty());
     }
 
     /// The levels come from the model's entry in Codex's cache, without `ultra`; the level

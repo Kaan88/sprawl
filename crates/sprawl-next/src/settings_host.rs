@@ -103,16 +103,13 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
 }
 
 /// What the page shows of the system, from what the window already has (the fixed drives it
-/// read on its thread after the first frame) and from the machine, read only: the AI provider,
-/// whether a key is saved for it, the five administrator permissions. Explorer's menu is read
+/// read on its thread after the first frame) and from the machine, read only: the five
+/// administrator permissions. Explorer's menu is read
 /// by the caller, through the window's [`MenuIo`](settings_data::MenuIo). A picture uses
 /// [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
     env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
-    env.ai = sprawl_advisor::config::AiConfig::load();
-    // read only: `has_key` would move a key kept under the app's old name
-    env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
     // the registry backups, read once here as 1.0.16 reads them when the page shows them (never
     // in a run that reads none of the user's)
     env.backups = (!crate::clean_flow::process_sealed()).then(sprawl_advisor::regclean::backups);
@@ -414,6 +411,12 @@ impl Next {
             body.hide();
         }
         let mut env = env(&self.page);
+        env.ai_io = env.ai_io.or(self.ai_io);
+        // the Keep list as the Advisor's memory has it (read now, when no read has: 1.0.16's
+        // `memory_ready`); a picture's stand-ins stay
+        if env.kept.is_none() {
+            env.kept = self.keep_list();
+        }
         if let Some(status) = self.community_status() {
             env.community_status = status;
         }
@@ -441,6 +444,9 @@ impl Next {
         if self.saves {
             sp.draft.history.base = sprawl_advisor::history::base_dir();
             sp.draft.history.wake = self.history_disk_wake.clone();
+        }
+        if let Some(proxy) = self.proxy.clone() {
+            sp.ai_wake = Some(std::sync::Arc::new(move || { proxy.send(Msg::SettingsAi); }));
         }
         self.settings_open = Some(sp);
         self.load_settings_keep_list();
@@ -731,6 +737,9 @@ impl Next {
         if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
             sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
         }
+        if self.ai_io.is_some() && keys.contains(&crate::settings_ai::CLI_ADMIN_KEY) {
+            sprawl_advisor::ELEVATED_CLAUDE_CODE.store((self.admin_io.get)(crate::settings_ai::CLI_ADMIN_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
         // Explorer's menu is not in the file: Options ticks what the Save left in the registry
@@ -862,6 +871,9 @@ impl Next {
             }
             Event::Focus(true) => {
                 self.refresh_settings_alert_status();
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.refresh_ai_offline();
+                }
                 return false;
             }
             Event::CloseRequested => {

@@ -174,7 +174,7 @@ const FAILS_KEY: &str = "update_fails";
 impl Next {
     /// Whether Work offline, or a sealed profile, keeps every request in.
     pub(crate) fn update_offline(&self) -> bool {
-        self.page.settings.offline() || sprawl_advisor::offline()
+        (self.ai_io.is_none() && self.page.settings.offline()) || sprawl_advisor::offline()
     }
 
     /// Automatic checks wait for setup and respect the saved Network choices.
