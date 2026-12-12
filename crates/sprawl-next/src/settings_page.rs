@@ -108,6 +108,7 @@ pub enum Outcome {
     /// The Windows colour dialog is wanted, starting at this colour (`0xRRGGBB`): the window
     /// shows it and gives the colour to [`SettingsPage::set_accent_colour`] if one was chosen.
     PickColour(u32),
+    BrowseUninstaller,
     /// Put back was pressed on registry backup `i` of the page's list: the window says what
     /// else runs ([`reg_backups::refusal`]) to [`SettingsPage::ask_put_back`], which asks the
     /// question or says why not.
@@ -1606,6 +1607,15 @@ impl SettingsPage {
         Outcome::Redraw
     }
 
+    /// The executable the file dialog selected goes into the draft.
+    pub fn uninstaller_browsed(&mut self, path: Option<std::path::PathBuf>) {
+        if let Some(path) = path {
+            self.draft.set("uninstaller", path.to_string_lossy().into_owned());
+            self.note = None;
+            self.edits += 1;
+        }
+    }
+
     /// Where Copy theme, Paste theme, Back to Sprawl's own or a preset's picture was drawn.
     pub fn theme_rect(&self, hit: ThemeHit) -> Rect {
         self.theme.as_ref().map(|t| t.rect_of(hit)).unwrap_or_default()
@@ -2024,11 +2034,7 @@ impl SettingsPage {
                 self.note = Some((settings_rows::unwired_reason(why).into(), false));
                 Outcome::Redraw
             }
-            Slot::Pref("uninstaller") => {
-                // TODO(wizard.rs `PfB_uninstaller`): the system's file dialog (`platform::pick_file_async`).
-                self.note = Some((sprawl_shell::later::UNINSTALLER.into(), false));
-                Outcome::Redraw
-            }
+            Slot::Pref("uninstaller") => Outcome::BrowseUninstaller,
             _ => Outcome::Redraw,
         }
     }
@@ -3185,23 +3191,18 @@ mod tests {
         assert_eq!(pick_look(&mut r, "accent", 0), Outcome::Redraw, "the dropdown is open at Custom colour: Enter keeps it");
     }
 
-    /// Settings > Scanning's administrator rows, as 1.0.16 shows them: Always run as administrator
-    /// is a live switch; permissions are editable only while elevated (the store
-    /// they are kept in takes no other writer); the features that return in 2.1 show their
-    /// value, greyed with that reason, elevated or not.
+    /// Settings > Scanning keeps Always run as administrator editable. Changing any of the
+    /// five permissions requires an elevated window.
     #[test]
-    fn the_administrator_rows_are_live_only_where_this_build_acts_on_them() {
+    fn all_five_administrator_permissions_are_editable_only_while_elevated() {
         let why = |r: &mut Rig, key: &str| r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap_or_else(|| panic!("{key} is shown"));
         for elevated in [false, true] {
             let mut r = Rig::new((1360.0, 860.0), 1.0, true);
             r.page.draft.env.elevated = elevated;
             open(&mut r, Sec::Scanning);
             assert_eq!(why(&mut r, "oAlwaysAdmin"), None);
-            for key in crate::settings_data::ADMIN_LIVE {
+            for key in crate::settings_data::ADMIN {
                 assert_eq!(why(&mut r, key), (!elevated).then(|| crate::settings_data::ADMIN_ONLY.to_string()), "{key}");
-            }
-            for key in crate::settings_data::ADMIN_LATER {
-                assert_eq!(why(&mut r, key).as_deref(), Some("Returns in Sprawl 2.1."), "{key}");
             }
         }
         // the store refused a change: the page says so in 1.0.16's words
@@ -3214,6 +3215,29 @@ mod tests {
         assert_eq!(r.click(save), Outcome::Saved(vec!["adminShellMenu"]));
         assert_eq!(r.page.note(), Some(("Not all settings could be applied: the windows menu (as administrator) is unchanged (this run does not change it).", true)));
         assert_eq!(r.page.value("adminShellMenu"), "0", "the switch shows what the store holds");
+    }
+
+    #[test]
+    fn uninstaller_browse_stages_the_path_and_save_validates_it() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Cleaning);
+        let row = r.page.row_rect("uninstaller").unwrap();
+        assert_eq!(r.click(Rect::new(row.right() - 66.0, row.y, 40.0, row.h)), Outcome::BrowseUninstaller);
+        r.page.uninstaller_browsed(None);
+        assert!(!r.page.draft.dirty());
+
+        let path = r.root.as_ref().unwrap().join("My uninstaller.EXE");
+        r.page.uninstaller_browsed(Some(path.clone()));
+        assert_eq!(r.page.save(), Outcome::Redraw, "a missing executable cannot be saved");
+        assert_eq!(Settings::load_from(&r.file()).get("uninstaller"), None);
+
+        std::fs::write(&path, b"fixture only").unwrap();
+        r.page.draft.set("uninstaller", format!("  \"{}\"  ", path.display()));
+        assert_eq!(r.page.save(), Outcome::Saved(vec!["uninstaller"]));
+        assert_eq!(Settings::load_from(&r.file()).get("uninstaller"), path.to_str());
+
+        r.page.restore_defaults();
+        assert_eq!(r.page.value("uninstaller"), "");
     }
 
     /// "Add Scan with Sprawl to Explorer" is a live switch: Save adds the entry (through the

@@ -97,6 +97,7 @@ mod advisor_draw;
 mod advisor_more_draw;
 mod advisor_remembered_draw;
 mod advisor_page;
+mod advisor_uninstall;
 mod alert;
 mod alert_notice;
 mod alert_task;

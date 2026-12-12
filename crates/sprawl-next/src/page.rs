@@ -696,6 +696,10 @@ impl Page {
                     body.apply_settings(settings);
                 }
             }
+        } else if has("uninstaller") {
+            if let Some(body) = self.slots.get_mut(ADVISOR_TAB).and_then(|s| s.body()) {
+                body.apply_settings(settings);
+            }
         }
         // the Cleaners page's own: privacy cleaners shown (its folders are read again), the
         // usual ticks put back, the Recycle Bin for the user's own files
