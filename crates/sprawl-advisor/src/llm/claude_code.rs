@@ -167,6 +167,11 @@ impl ClaudeCode {
             return Err(super::STOPPED.into());
         }
         let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Claude Code: {e}"))?;
+        self.run_turn(&mut run, tick)
+    }
+
+    fn run_turn(&mut self, run: &mut super::contain::Contained, tick: &mut dyn FnMut()) -> Result<Turn, String> {
+        let streaming = self.sink.is_some();
         let mut stdin = run.child.stdin.take().ok_or("no stdin")?;
         let prompt = self.prompt.clone();
         // never waited for: a helper holding stdin without reading it can't keep this waiting
@@ -241,6 +246,7 @@ impl ClaudeCode {
                     return Err(super::STOPPED.into());
                 }
                 Ok(None) if start.elapsed() < Duration::from_secs(900) => {
+                    run.stop_if_offline()?;
                     std::thread::sleep(Duration::from_millis(500));
                     tick();
                 }
@@ -253,8 +259,14 @@ impl ClaudeCode {
         // the rest of the output; a grandchild still holding the pipe mustn't keep this waiting
         let deadline = Instant::now() + Duration::from_secs(30);
         if !finished {
-            while let Ok(Some(l)) = orx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                take(l, &mut out, &mut written, &mut self.sink);
+            loop {
+                run.stop_if_offline()?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match orx.recv_timeout(remaining.min(super::contain::OFFLINE_POLL_INTERVAL)) {
+                    Ok(Some(l)) => take(l, &mut out, &mut written, &mut self.sink),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                    _ => break,
+                }
             }
         }
         // whatever it started ends now
@@ -292,6 +304,12 @@ impl Chat for ClaudeCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn going_offline_ends_a_running_turn() {
+        let mut chat = super::ClaudeCode::new(std::path::Path::new("unused"), "", "", "");
+        super::super::contain::assert_turn_stops_when_offline(|run, tick| chat.run_turn(run, tick));
+    }
+
     /// As administrator Claude Code runs only when the user allowed it; not elevated, always.
     #[test]
     fn elevated_only_when_allowed() {
