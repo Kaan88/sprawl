@@ -9,6 +9,7 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - HAND CHECK before release: delete preview-build (rounds 3-6) registry backups on test machines.
 - `--from-setup` de-elevation: done in code (`main.rs` `installed_copy_steps` calls `lifecycle::drop_admin_after_setup`); still needs the hand check after a real Setup-driven update (the copy Setup starts must reopen as the user). `oUpdates` is wired (batch 22).
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
+- Batch 12 native Explorer hand check. Use disposable files in Tree View, File View and Search. Open the row menu with Menu and Shift+F10, then try direct Shift+right-click. Cancel once, then try Rename, Delete and a Properties change. Check the totals and Search after each read, including with a filter on. Exercise the administrator permission switch and a Cut followed by a late paste.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
 
 ## Release checks (batch 24)
@@ -43,6 +44,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 
 ## Follow-ups and notes (mostly 2.1)
 
+- Batches 14–16 can call `Next::reread_after_mutation` in `crates/sprawl-next/src/mutation_reread.rs` after a mutation. Pass scan branches with their original `RowPath` volume identities, every known affected area, and whether the scan coverage leaves an uncertain outcome. Pass an empty branch list for an operation on an other-place Search result. Use `Rereads::refusal` on the selection's current-scan flag and Search places before preparing or committing another checked mutation. The window owns both read rounds, filters, Search indexing, and scan replacement. Older overlapping drive indexes stay stale until a complete Refresh starts after the change. Saved or startup search indexes can be replaced for mutation purposes by scanning the folder. Explorer extensions and a later paste can affect paths outside the bounded branch.
 - Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
 - Sprawl 25: headless map tests bypass outer App callbacks/native routing; default page reads reduced-motion; CI runs WinUI tests that spawn cmd/children without CREATE_NO_WINDOW.
 - Sprawl 26: dc: test reader reads real exclusions; fixture walks query backing volume; --seconds picker check.

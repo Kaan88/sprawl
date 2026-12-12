@@ -443,6 +443,7 @@ pub struct Page {
     pub armed: Armed<Hover>,
     /// What the last command had to say, shown in the footer until the next one.
     pub said: Option<String>,
+    pub(crate) rereads: crate::mutation_reread::Rereads,
     logo: Option<mdshared_text::image::Image>,
     /// The settings as read at start, with this build's own switches kept up to date: the
     /// menus' ticks are made from them.
@@ -590,6 +591,7 @@ impl Page {
             hover: None,
             armed: Armed::new(),
             said: None,
+            rereads: Default::default(),
             logo,
             settings: settings.clone(),
             header: Header::new(ticks.auto_scan),
@@ -1739,8 +1741,9 @@ impl Page {
         };
         let right = if hides_footer { String::new() } else { right };
         let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
-        let left = match &self.said {
-            Some(said) => said.clone(),
+        let note = self.said.as_deref().or_else(|| self.rereads.note(self.places.iter().filter(|_| self.on_search()).map(Arc::as_ref)));
+        let left = match note {
+            Some(said) => said.to_string(),
             None if body_foot.as_ref().is_some_and(|(l, _)| !l.is_empty()) => body_foot.map(|(l, _)| l).unwrap_or_default(),
             None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),

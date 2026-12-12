@@ -31,6 +31,7 @@ impl Next {
         let sealed = !self.saves || crate::clean_flow::process_sealed();
         // an update being applied is a file operation too (1.0.16's `delete_busy_refusal`)
         let busy = (sealed || self.page.header.job.is_some() || file_op || reads || self.updater.applying).then(|| md::BUSY.to_string());
+        let busy = busy.or_else(|| self.page.rereads.refusal(true, []).map(str::to_owned));
         let busy = busy.or_else(|| self.page.date_reading.then(|| md::READING_TIMES.to_string()));
         Scene {
             shown: self.page.shown_tree().cloned(),
@@ -95,6 +96,11 @@ impl Next {
         let listed: std::collections::HashSet<(u32, u32)> = self.page.hits.rows.iter().copied().collect();
         if self.page.picks.iter().any(|r| !listed.contains(r)) {
             self.page.said = Some(stale.into());
+            return;
+        }
+        let places = rows.iter().filter_map(|&r| self.page.hits.item(r).map(|(place, _)| place));
+        if let Some(why) = self.page.rereads.refusal(places.clone().any(|place| place.scan), places) {
+            self.page.said = Some(why.into());
             return;
         }
         let nodes: Option<Vec<usize>> = rows.iter().map(|&r| self.page.search_node(r)).collect();

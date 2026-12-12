@@ -1392,6 +1392,10 @@ mod tests {
         laid_out(&mut empty);
         let h = send(&mut empty, Event::MenuKey { mods: Mods::default(), repeat: false }, Mods::default(), &a);
         assert!(matches!(h.took, Took::RowMenu { ref paths, .. } if *paths == [a.path_of(4)]), "{:?}", h.took);
+        let h = send(&mut empty, key(KeyName::F(10), shift()), shift(), &a);
+        assert!(matches!(h.took, Took::RowMenu { by_key: true, ref paths, .. } if *paths == [a.path_of(4)]), "{:?}", h.took);
+        let h = send(&mut t, key(KeyName::F(10), shift()), shift(), &a);
+        assert!(matches!(h.took, Took::RowMenu { by_key: true, ref paths, .. } if *paths == [a.path_of(1)]), "{:?}", h.took);
         // leaving the tab drops the picks, not the keyboard's row
         f.view.click(0, false, false);
         f.view.click(1, true, false);
