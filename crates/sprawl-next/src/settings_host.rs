@@ -626,7 +626,7 @@ impl Next {
         })
     }
 
-    fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {
+    pub(crate) fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {
         if keys.is_empty() {
             return None;
         }

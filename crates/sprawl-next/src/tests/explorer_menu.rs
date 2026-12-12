@@ -67,9 +67,10 @@ fn the_options_row_adds_and_removes_it_and_says_so_in_1_0_16_s_words() {
 #[test]
 fn the_options_menu_offers_the_row_as_a_command() {
     let mut n = next();
-    // Options, then its last row that can be chosen (Setup Wizard... below it is greyed)
+    // Options, then Explorer immediately above Setup Wizard.
     assert!(n.page.strip.open_menu(1));
     n.page.strip.key(&KeyName::End, Mods::default());
+    n.page.strip.key(&KeyName::Up, Mods::default());
     let menu_strip::Outcome::Chosen(cmd) = n.page.strip.key(&KeyName::Enter, Mods::default()) else {
         panic!("Options did not offer the row");
     };

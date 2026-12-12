@@ -160,13 +160,9 @@ impl Next {
         self.page.settings.offline() || sprawl_advisor::offline()
     }
 
-    /// The automatic look may go out: the switch is on, not offline, and not a timing run. 2.0
-    /// looks from a fresh profile's first start on purpose (the owner's choice, 2026-12-11):
-    /// the port has no setup wizard (it is 2.1's), and nothing holds the first look for one. The
-    /// shared schedule can hold for a wizard, and 2.1's wizard may bring the hold back here (pass
-    /// its `wizard_done` to `first_look` and `release`, and to `auto_allowed`).
+    /// Automatic checks wait for setup and respect the saved Network choices.
     pub(crate) fn update_auto(&self) -> bool {
-        self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
+        logic::auto_allowed(self.setup_done()) && self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
     }
 
     /// Each frame and each "update" timer: the first look when the first frame is up, the
@@ -194,14 +190,14 @@ impl Next {
                     // automatic look never installs without a press
                     self.updater.resume = None;
                 }
-            } else if self.updater.schedule.first_look(self.update_auto(), true) {
+            } else if self.updater.schedule.first_look(self.update_auto(), self.setup_done()) {
                 self.update_look(false);
             }
         }
         if !self.updater.started {
             return;
         }
-        self.updater.schedule.release(now, true);
+        self.updater.schedule.release(now, self.setup_done());
         if self.updater.schedule.due(now, !self.updater.running && self.updater.avail.is_none()) && self.update_auto() {
             self.update_look(false);
         }

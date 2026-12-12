@@ -572,6 +572,62 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
     finish(r, only, true, sec != Sec::Ai)
 }
 
+pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
+    use crate::settings_data::WIZARD_PROVIDER;
+    let mut rows = Rows::new(d, list_page);
+    let (title, _, subtitle, keys) = prefs::WIZARD[step];
+    rows.header(if step == 0 { "Welcome to Sprawl" } else { title });
+    rows.paragraph(subtitle);
+    if step == 0 {
+        rows.paragraph("These choices are optional. You can change them later in Settings. Once you finish or skip setup, Sprawl checks GitHub for a newer version. You can turn that off in Network. Recent searches are kept on this PC. You can turn that off in Scanning and search.");
+        for (title, _, subtitle, _) in &prefs::WIZARD[1..] {
+            rows.paragraph(&format!("{title} · {subtitle}"));
+        }
+    }
+    for &key in keys {
+        if key == "aiWebLookup" && d.index(WIZARD_PROVIDER) == 0 {
+            continue;
+        }
+        rows.key = Some(key);
+        let pref = prefs::get(key).expect("wizard preference");
+        match key {
+            "ai" => {
+                let labels: Vec<_> = Provider::ALL.iter().map(|p| p.label()).collect();
+                let id = rows.add(Slot::Pref(WIZARD_PROVIDER), |id| Row::choice(id, "Provider", &labels, d.index(WIZARD_PROVIDER)));
+                rows.mark(id, Mark::Dropdown);
+                rows.paragraph("Sprawl saves these choices for when AI returns. An active provider can receive file and folder paths and may read small text files. You approve each cleanup.");
+                if wizard_logic::provider_at(d.index(WIZARD_PROVIDER)) == Provider::Codex {
+                    rows.paragraph(sprawl_advisor::llm::codex::RISK);
+                }
+            }
+            "searchDrivesOn" => {
+                if !d.env.drives.is_empty() {
+                    let count = sprawl_shell::format::plural(d.env.drives.len() as u64, "fixed drive");
+                    rows.key = None;
+                    rows.paragraph(&format!("{count} available for Search"));
+                    rows.key = Some(key);
+                }
+                rows.custom(pref);
+            }
+            _ => rows.pref(pref),
+        }
+        rows.key = None;
+    }
+    if keys.contains(&"communityFetch") {
+        rows.paragraph("Sprawl saves your community cleaner choice. Downloads return in Sprawl 2.1.");
+    }
+    if keys.contains(&"snapshots") {
+        rows.header("Disk space alerts");
+        rows.paragraph("Sprawl saves these choices for when alert scheduling returns.");
+        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+            rows.pref(prefs::get(key).expect("alert preference"));
+        }
+    }
+    let mut built = finish(rows, None, false, false);
+    built.refresh(d, false);
+    built
+}
+
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
 /// options as labelled dropdowns. Light or dark is the draft's `theme`; the others are the
 /// draft's picks, the ones whose look is not drawn yet shown fixed (see `settings_theme`).
@@ -713,7 +769,7 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if not_wired(key) {
+            let reason = if not_wired(key) && !(d.setup && crate::settings_data::setup_only(key)) {
                 Some(not_wired_reason(key))
             } else if crate::settings_data::is_admin(key) && !d.env.elevated {
                 // greyed unless elevated: the store they are kept in takes no other writer

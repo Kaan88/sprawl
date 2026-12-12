@@ -242,10 +242,15 @@ pub struct Invalid {
 /// why they were not.
 pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, WriteError>>;
 
+#[derive(Debug)]
 pub enum WriteError {
     Failed(String),
     Waiting(String),
 }
+
+pub(crate) const WIZARD_DONE: &str = "wizard_done";
+pub(crate) const WIZARD_PROVIDER: &str = "wizardAiProvider";
+const PROVIDER_IDS: [&str; 5] = ["off", "anthropic", "claude-code", "codex", "open-ai"];
 
 /// Time of a submitted history choice, comparable across windows.
 pub(crate) fn history_choice_time() -> u128 {
@@ -322,6 +327,7 @@ pub struct Draft {
     /// The window's settings writer, which Save writes through. The user's own file
     /// ([`Store::Real`]) is written through it only; a test's file is written directly without one.
     pub writer: Option<Writer>,
+    pub(crate) setup: bool,
     values: HashMap<&'static str, String>,
     orig: HashMap<&'static str, String>,
     identity: Arc<SaveDraft>,
@@ -460,6 +466,8 @@ pub fn snapshot(store: &Store, fallback: &Settings) -> Settings {
 /// The keys of the settings file a change of setting `key` writes (`stage_pref`).
 pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
     match key {
+        WIZARD_DONE => &[WIZARD_DONE],
+        WIZARD_PROVIDER => &[WIZARD_PROVIDER],
         "searchColumns" => &["searchColsHidden"],
         "searchDrivesOn" => &["searchDrivesOn", "searchDrivesOff", "oSearchDrives"],
         "units" => &["units"],
@@ -563,6 +571,10 @@ pub fn is_alert(key: &str) -> bool {
     matches!(key, "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan")
 }
 
+pub(crate) fn setup_only(key: &str) -> bool {
+    matches!(key, "aiWebLookup" | "communityFetch") || is_alert(key)
+}
+
 /// Why a setting is fixed, in the words its row gives.
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
@@ -586,10 +598,26 @@ impl Draft {
         let custom = read_custom(&settings);
         let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
-            settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
+            settings, env, store, writer: None, setup: false, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(),
             history,
         }
+    }
+
+    pub(crate) fn for_setup(settings: Settings, env: Env, store: Store) -> Self {
+        let mut draft = Self::new(settings, env, store);
+        draft.setup = true;
+        let provider = draft.settings.get(WIZARD_PROVIDER)
+            .and_then(|id| PROVIDER_IDS.iter().position(|&known| known == id))
+            .unwrap_or_else(|| Provider::ALL.iter().position(|&p| p == draft.env.ai.provider).unwrap_or(0));
+        draft.values.insert(WIZARD_PROVIDER, provider.to_string());
+        for key in ["aiWebLookup", "communityFetch"] {
+            if let Some(value) = draft.settings.bool(key) {
+                draft.values.insert(key, on(value));
+            }
+        }
+        draft.orig = draft.values.clone();
+        draft
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -623,7 +651,11 @@ impl Draft {
     pub fn set(&mut self, key: &'static str, value: impl Into<String>) {
         let value = value.into();
         if key == "searchHistory" && self.get(key) != value {
-            self.edit_history(value == "1");
+            if self.setup && self.orig.get(key) == Some(&value) {
+                self.history_edit = None;
+            } else {
+                self.edit_history(value == "1");
+            }
         }
         self.values.insert(key, value);
     }
@@ -640,7 +672,7 @@ impl Draft {
     /// The settings that differ from when the draft was made, in the settings' order.
     pub fn changed(&self) -> Vec<&'static Pref> {
         PREFS.iter().filter(|p| match p.key {
-            "aiWebLookup" => false,
+            "aiWebLookup" if !self.setup => false,
             "searchHistory" => self.history_edit.is_some(),
             key => self.values.get(key).is_some_and(|value| {
                 self.outstanding.contains_key(key) || self.orig.get(key) != Some(value)
@@ -693,22 +725,49 @@ impl Draft {
     /// its switch then shows what the registry or the store holds. What could not be changed is
     /// in [`unapplied`](Self::unapplied).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
-        self.unapplied.clear();
-        if let Some(bad) = self.invalid() {
-            return Err(bad.message);
+        self.save_changes(None).map_err(|e| match e {
+            WriteError::Failed(why) | WriteError::Waiting(why) => why,
+        })
+    }
+
+    pub(crate) fn save_setup(&mut self, finish: bool) -> Result<Vec<&'static str>, WriteError> {
+        self.save_changes(Some(finish))
+    }
+
+    pub(crate) fn explorer_change(&self) -> Option<bool> {
+        (self.values.get("oExplorer") != self.orig.get("oExplorer")).then(|| self.on("oExplorer"))
+    }
+
+    pub(crate) fn apply_explorer(&mut self, want: bool) {
+        if !(self.env.menu.set)(want) {
+            self.unapplied.push(MENU_NOT_CHANGED.into());
         }
-        let (admin, mut changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter().filter(|p| !not_wired(p.key)).partition(|p| is_admin(p.key));
+        self.env.explorer = (self.env.menu.installed)();
+        let shown = on(self.env.explorer);
+        self.values.insert("oExplorer", shown.clone());
+        self.orig.insert("oExplorer", shown);
+    }
+
+    fn save_changes(&mut self, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
+        self.unapplied.clear();
+        let keep_choices = setup != Some(false);
+        if let Some(bad) = keep_choices.then(|| self.invalid()).flatten() {
+            return Err(WriteError::Failed(bad.message));
+        }
+        let (admin, mut changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter()
+            .filter(|p| keep_choices && (!not_wired(p.key) || (self.setup && setup_only(p.key))))
+            .partition(|p| is_admin(p.key));
         let menu = changed.iter().position(|p| p.key == "oExplorer").map(|i| changed.remove(i)).map(|p| self.on(p.key));
-        let looks = self.look_dirty();
-        if changed.is_empty() && !looks && admin.is_empty() && menu.is_none() {
+        let looks = keep_choices && self.look_dirty();
+        if setup.is_none() && changed.is_empty() && !looks && admin.is_empty() && menu.is_none() {
             return Ok(Vec::new());
         }
         if self.store == Store::Never {
-            return Err(NEVER_SAVES.into());
+            return Err(WriteError::Failed(NEVER_SAVES.into()));
         }
         // what the draft asks of each, before the file's write reads the draft again
         let admin: Vec<(&'static Pref, bool)> = admin.into_iter().map(|p| (p, self.on(p.key))).collect();
-        let mut saved = if changed.is_empty() && !looks { Vec::new() } else { self.save_file(changed, looks)? };
+        let mut saved = if changed.is_empty() && !looks && setup.is_none() { Vec::new() } else { self.save_file(changed, looks, setup)? };
         for (p, want) in admin {
             if let Err(e) = (self.env.admin_io.set)(p.key, want) {
                 self.unapplied.push(format!("{} is unchanged ({e})", p.label.to_lowercase()));
@@ -724,13 +783,7 @@ impl Draft {
             saved.push(p.key);
         }
         if let Some(want) = menu {
-            if !(self.env.menu.set)(want) {
-                self.unapplied.push(MENU_NOT_CHANGED.into());
-            }
-            self.env.explorer = (self.env.menu.installed)();
-            let shown = on(self.env.explorer);
-            self.values.insert("oExplorer", shown.clone());
-            self.orig.insert("oExplorer", shown);
+            self.apply_explorer(want);
             saved.push("oExplorer");
         }
         Ok(saved)
@@ -738,20 +791,35 @@ impl Draft {
 
     /// The file's part of [`save`](Self::save): the settings `changed` (and the Theme page's
     /// picks when `looks`) staged and written through the store.
-    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool) -> Result<Vec<&'static str>, String> {
+    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
         let mut staged = self.settings.clone();
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
         staged.check_writes();
-        if let Some(choice) = self.history_edit {
+        let history = self.history_edit.filter(|_| setup != Some(false));
+        if let Some(choice) = history {
             staged.stage_search_history(choice);
         }
         if looks {
             self.stage_looks(&mut staged);
         }
+        let mut setup_values = Vec::new();
+        if setup.is_some() {
+            staged.set_bool(WIZARD_DONE, true);
+            setup_values.push((WIZARD_DONE, "1".into()));
+            if setup == Some(true) && self.values.get(WIZARD_PROVIDER) != self.orig.get(WIZARD_PROVIDER) {
+                let id = PROVIDER_IDS[self.index(WIZARD_PROVIDER).min(PROVIDER_IDS.len() - 1)];
+                staged.set(WIZARD_PROVIDER, id);
+                setup_values.push((WIZARD_PROVIDER, id.into()));
+            }
+        }
         for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
+            if self.setup && matches!(p.key, "aiWebLookup" | "communityFetch") {
+                staged.set_bool(p.key, v == "1");
+                continue;
+            }
             if p.key == "searchDrivesOn" {
                 let fixed = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
                 staged.stage_search_drives(&self.orig[p.key], v, fixed);
@@ -775,29 +843,30 @@ impl Draft {
             }
         }
         self.sequence = next_save_sequence();
+        let setup_keys: Vec<_> = setup_values.iter().map(|(key, _)| *key).collect();
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
-            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).collect(),
+            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).chain(setup_values).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
-            history: self.history_edit,
+            history,
         };
         let written = match (&self.store, self.writer.as_mut()) {
-            (Store::Never, _) => return Err(NEVER_SAVES.into()),
+            (Store::Never, _) => return Err(WriteError::Failed(NEVER_SAVES.into())),
             // in its turn with the window's other writes (unstamped there, as every save of this
             // front end: the WinUI one's legacy migration still runs)
             (_, Some(write)) => match write(staged, attempt) {
                 Ok(written) => written,
-                Err(WriteError::Failed(why)) => return Err(why),
+                Err(WriteError::Failed(why)) => return Err(WriteError::Failed(why)),
                 Err(WriteError::Waiting(why)) => {
                     self.outstanding.extend(changed.iter().filter(|p| p.key != "searchHistory").map(|p| (p.key, self.sequence)));
-                    return Err(why);
+                    return Err(WriteError::Waiting(why));
                 }
             },
-            (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
+            (Store::Real, None) => return Err(WriteError::Failed("Couldn't save the settings: this window has no settings writer.".into())),
             (Store::File(path), None) => {
                 // a refusal by the save's own checks is a sentence of its own, said as it is
-                staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
+                staged.save_to(path).map_err(|e| WriteError::Failed(sprawl_shell::settings::save_error_words("Couldn't save the settings", &e)))?;
                 staged
             }
         };
@@ -816,7 +885,7 @@ impl Draft {
             self.outstanding.remove(p.key);
         }
         self.history_edit = None;
-        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).collect())
+        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).chain(setup_keys).collect())
     }
 
     /// The picks that changed, and the user's own set if it did, put in the settings to write:
@@ -834,6 +903,10 @@ impl Draft {
 
     pub fn saved_at(&self, key: &str) -> u64 {
         self.saved_at.get(key).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn save_sequence(&self) -> u64 {
+        self.sequence
     }
 
     pub fn save_finished(&mut self, attempt: &SaveAttempt) {

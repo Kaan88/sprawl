@@ -61,8 +61,8 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
-//! wizard, the AI and MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
+//! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), AI and
+//! MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -118,6 +118,7 @@ pub(crate) mod views_body;
 #[allow(dead_code)]
 pub(crate) mod settings_data;
 mod settings_host;
+mod setup;
 #[allow(dead_code)]
 pub(crate) mod settings_page;
 #[allow(dead_code)]
@@ -556,6 +557,9 @@ struct Next {
     /// The Settings page while it is open (built when opened, dropped when left), the title the
     /// window had, and the light or dark pick in force (an index of `THEME_CHOICES`).
     settings_open: Option<Box<settings_page::SettingsPage>>,
+    setup_offered: bool,
+    setup_offer: Option<setup::Offer>,
+    setup_wizard: Option<Box<setup::Wizard>>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
     /// Restart as Administrator's questions to the system and its launch: the system's only in the
@@ -1282,6 +1286,9 @@ impl Next {
             #[cfg(test)]
             drive_fixtures: Default::default(),
             settings_open: None,
+            setup_offered: false,
+            setup_offer: None,
+            setup_wizard: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
             elevate: ElevateIo::NONE,
             admin_io: settings_data::AdminIo::NONE,
@@ -1529,6 +1536,9 @@ impl Next {
         }
         if let Some(sp) = self.settings_open.as_mut() {
             sp.set_drives(settings_host::fixed(&self.page));
+        }
+        if let Some(wizard) = &mut self.setup_wizard {
+            wizard.set_drives(settings_host::fixed(&self.page));
         }
         if scan_replaced { self.tree_changed(); }
         let (on, _) = self.page.settings.search_drive_lists(&self.page.fixed_search_drives());
@@ -2202,6 +2212,12 @@ impl Next {
     /// [`let_go`](Self::let_go) without the redraw: the shown tab's body lets go of its own
     /// presses too (a scroll bar's drag, a title or an edge of its table held).
     fn let_go_presses(&mut self) {
+        if let Some(wizard) = &mut self.setup_wizard {
+            wizard.cancel_press();
+        }
+        if let Some(offer) = &mut self.setup_offer {
+            offer.cancel_press();
+        }
         let p = &mut self.page;
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
@@ -2973,7 +2989,7 @@ impl Next {
                 }
                 self.page.map.taken = taken;
                 self.page.tree = Some(tree);
-                // The setup-wizard batch can offer first-scan setup here, after a scan lands.
+                self.setup_after_scan();
                 self.page.scan_id = gen;
                 self.page.filtered = None;
                 self.page.filtering = None;
@@ -3159,14 +3175,18 @@ impl Next {
             Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
             Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
             Msg::SettingsSaveFailed(attempt, why) => {
-                if let Some(sp) = self.settings_open.as_mut() {
-                    sp.draft.save_finished(&attempt);
+                if !self.late_setup_failed(&attempt, &why) {
+                    if let Some(sp) = self.settings_open.as_mut() {
+                        sp.draft.save_finished(&attempt);
+                    }
+                    self.settings_save_failed(why);
                 }
-                self.settings_save_failed(why);
             }
             Msg::SettingsSavedLate(attempt, written, scope) => {
-                if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written, scope) {
-                    mode(self, saved_mode);
+                if !self.late_setup_saved(view, &attempt, &written, scope) {
+                    if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written, scope) {
+                        mode(self, saved_mode);
+                    }
                 }
             }
             Msg::SearchScopeLanded(attempt, landed) => self.search_scope_landed(attempt, landed),
@@ -3569,6 +3589,7 @@ impl Next {
         }
         match cmd {
             Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
+            Cmd::SetupWizard => { self.open_setup(); }
             Cmd::CheckUpdates => self.update_look(true),
             Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
@@ -5014,6 +5035,9 @@ impl Next {
         if self.settings_event(cx, &event) {
             return;
         }
+        if self.setup_event(cx, &event) {
+            return;
+        }
         if self.page.help_card.is_some() {
             match event {
                 Event::CloseRequested => return self.close_window(cx),
@@ -5648,6 +5672,13 @@ impl App for Next {
             None => (self.under, self.under_asked) = (None, false),
         }
         self.map_paint(cx, p, &view, map);
+        if let Some(wizard) = &mut self.setup_wizard {
+            wizard.paint(p, &self.page, &view);
+        } else if !popup && self.settings_refused().is_none() {
+            if let Some(offer) = &mut self.setup_offer {
+                offer.paint(p, &self.page, &view);
+            }
+        }
         let ime_rect = match self.page.focus {
             Focus::Filter => l.filter,
             _ => l.field,
@@ -5705,7 +5736,11 @@ impl App for Next {
                 self.create_map_layer(cx);
             }
         }
+        let drives_asked = self.drives_asked;
         Next::presented(self, FramePresentation::from(report), discover_search_drives, |next, at| next.finish_first_paint(cx, at));
+        if !drives_asked && self.drives_asked && self.setup_on_first_frame() {
+            cx.request_redraw_all();
+        }
     }
 }
 
@@ -5771,7 +5806,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        self.setup_wizard.is_some() || p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
