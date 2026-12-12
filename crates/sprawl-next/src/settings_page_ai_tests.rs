@@ -79,6 +79,7 @@ const IO: Io = Io {
         Ok(())
     },
     offline: || false,
+    spawn: Io::SYSTEM.spawn,
 };
 
 struct TestPage {
@@ -133,6 +134,14 @@ impl TestPage {
         self.page.ai_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
         self.act(action);
         rx.recv_timeout(Duration::from_secs(3)).expect("fake AI worker finished");
+        self.page.ai_poll();
+    }
+
+    fn refresh_offline(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.page.ai_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+        self.page.refresh_ai_offline();
+        rx.recv_timeout(Duration::from_secs(3)).expect("offline read finished");
         self.page.ai_poll();
     }
 
@@ -289,13 +298,152 @@ fn bringing_an_old_settings_window_forward_reloads_the_offline_switch() {
     r.act(AiAction::Detect);
     assert_eq!(r.page.note(), Some((sprawl_advisor::OFFLINE_MSG, true)));
     std::fs::write(r.file(), "settingsSchema=1\r\noffline=0\r\n").unwrap();
-    r.page.refresh_ai_offline();
+    r.refresh_offline();
     assert!(!r.page.draft.on("offline"));
     r.run(AiAction::Detect);
     assert!(r.page.draft.ai.detected.is_some());
     r.page.changed(Some(&Slot::Pref("offline")), Value::Bool(true));
-    r.page.refresh_ai_offline();
+    r.refresh_offline();
     assert!(r.page.draft.on("offline"), "a staged switch survives a refresh");
+}
+
+#[test]
+fn an_offline_change_after_refresh_is_persisted_in_both_directions() {
+    for chosen in [false, true] {
+        let mut r = TestPage::new(&format!("offline={}\r\n", u8::from(chosen)), Fixture::default(), IO);
+        std::fs::write(r.file(), format!("settingsSchema=1\r\noffline={}\r\n", u8::from(!chosen))).unwrap();
+        r.refresh_offline();
+        assert_eq!(r.page.draft.on("offline"), !chosen);
+        r.page.changed(Some(&Slot::Pref("offline")), Value::Bool(chosen));
+        assert_eq!(r.page.save(), Outcome::Saved(vec!["offline"]));
+        let disk = Settings::load_from(&r.file());
+        assert_eq!(disk.bool("offline"), Some(chosen));
+        assert_eq!(disk.offline(), chosen);
+    }
+}
+
+#[test]
+fn a_credential_only_retry_leaves_concurrent_named_provider_edits_and_deletions_alone() {
+    for removed in [false, true] {
+        let mut base = saved(Provider::OpenAi);
+        base.customs.push(provider("Named provider"));
+        assert!(base.use_custom("Named provider"));
+        let mut r = TestPage::new("", Fixture { disk: Some(base.clone()), refuse_key: true, ..Fixture::default() }, IO);
+        r.input(Field::Key, TEST_KEY);
+
+        let mut another_window = base.clone();
+        if removed {
+            another_window.customs.clear();
+        } else {
+            another_window.customs[0].model = "revised-model".into();
+        }
+        r.publish(&another_window, &base, false);
+        assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+        assert_eq!(r.chosen().customs, another_window.customs);
+        assert_eq!(r.page.draft.ai.typed(), TEST_KEY);
+
+        FIXTURE.with_borrow_mut(|f| f.refuse_key = false);
+        assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+        FIXTURE.with_borrow(|f| assert_eq!(f.disk.as_ref().unwrap().customs, another_window.customs));
+    }
+}
+
+#[test]
+fn save_uses_the_cli_test_validator_and_openai_names_its_model_requirement() {
+    for (provider, invalid) in [(Provider::ClaudeCode, "name_with_underscore"), (Provider::Codex, "--flag")] {
+        let mut r = TestPage::new("", Fixture { disk: Some(saved(provider)), ..Fixture::default() }, IO);
+        r.input(Field::Model, invalid);
+        assert_eq!(r.page.save(), Outcome::Redraw);
+        assert!(r.page.note().is_some_and(|(note, bad)| bad && note.contains("model name")));
+        assert_eq!(FIXTURE.with_borrow(|f| f.saves), 0);
+    }
+    let mut r = TestPage::new("", Fixture { disk: Some(saved(Provider::OpenAi)), ..Fixture::default() }, IO);
+    r.draw();
+    let hint = r.page.find_shown(|b| {
+        let model = b.id_of(Field::Model.key())?;
+        b.form.rows().iter().find_map(|r| match r {
+            Row::Text { id, placeholder, .. } if *id == model => Some(placeholder.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(hint, Some("Enter a model name".into()));
+    r.input(Field::Address, URL);
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]), "a server and key can be set up before choosing the model");
+}
+
+#[test]
+fn narrowing_the_window_keeps_the_focused_provider_box_visible() {
+    let mut r = TestPage::new("", Fixture { disk: Some(saved(Provider::Anthropic)), ..Fixture::default() }, IO);
+    r.draw_at(1360, 1300);
+    assert_eq!(r.page.shown, Shown::All);
+    r.page.pick_group(2);
+    r.page.find_shown(|b| b.id_of(Field::Model.key()).map(|id| assert!(b.form.focus_row(id)))).unwrap();
+    r.draw_at(900, 560);
+    assert_eq!(r.page.shown, Shown::One(0));
+    assert!(r.page.find_shown(|b| Some(b.form.focus_id() == b.id_of(Field::Model.key()))).unwrap());
+}
+
+#[test]
+fn refocusing_settings_refreshes_the_codex_catalog_on_a_worker() {
+    use sprawl_advisor::llm::codex::ModelCache;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let mut r = TestPage::new("", Fixture { disk: Some(saved(Provider::Codex)), ..Fixture::default() }, Io {
+        codex_cache: || {
+            assert!(FIXTURE.with_borrow(|f| f.disk.is_none()));
+            let id = if READS.fetch_add(1, Relaxed) == 0 { "old-model" } else { "updated-model" };
+            ModelCache::fixture(&format!(r#"{{"models":[{{"slug":"{id}","visibility":"list"}}]}}"#))
+        },
+        ..IO
+    });
+    let (tx, rx) = mpsc::channel();
+    r.page.ai_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+    r.draw();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    r.page.ai_poll();
+    assert_eq!(r.page.draft.ai.model_choices(), ["old-model"]);
+    r.page.refresh_ai_offline();
+    r.draw();
+    for _ in 0..2 { rx.recv_timeout(Duration::from_secs(3)).unwrap(); }
+    r.page.ai_poll();
+    assert_eq!(r.page.draft.ai.model_choices(), ["updated-model"]);
+    assert_eq!(READS.load(Relaxed), 2);
+}
+
+#[test]
+fn focus_schedules_the_offline_read_and_applies_it_only_when_the_worker_returns() {
+    type Work = Box<dyn FnOnce() + Send>;
+    thread_local! { static HELD_WORK: RefCell<Option<Work>> = RefCell::new(None); }
+    let mut r = TestPage::new("offline=1\r\n", Fixture::default(), Io {
+        spawn: |work| { assert!(HELD_WORK.replace(Some(work)).is_none()); Ok(()) },
+        ..IO
+    });
+    let (tx, rx) = mpsc::channel();
+    r.page.ai_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+    std::fs::write(r.file(), "settingsSchema=1\r\noffline=0\r\n").unwrap();
+    r.page.refresh_ai_offline();
+    r.page.ai_poll();
+    assert!(r.page.draft.on("offline"));
+    let worker = HELD_WORK.take().expect("focus queued a read");
+    std::thread::spawn(worker).join().unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    r.page.ai_poll();
+    assert!(!r.page.draft.on("offline"));
+}
+
+#[test]
+fn a_worker_start_failure_leaves_provider_checks_available_for_retry() {
+    let mut r = TestPage::new("", Fixture::default(), Io {
+        spawn: |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        probe: || panic!("the worker could not start"),
+        ..IO
+    });
+    r.act(AiAction::Detect);
+    assert_eq!(r.page.note(), Some(("Couldn't start the AI check. Try again.", true)));
+    assert!(!r.page.draft.ai.running());
+    r.page.draft.ai.io = Some(IO);
+    r.run(AiAction::Detect);
+    assert!(r.page.draft.ai.detected.is_some());
 }
 
 #[test]
@@ -563,7 +711,7 @@ fn connection_failure_and_an_unreadable_settings_file_have_clear_feedback() {
     r.run(AiAction::Test);
     assert_eq!(r.page.note(), Some(("the key was refused", true)));
     std::fs::write(r.file(), "a line that is not a setting").unwrap();
-    r.page.refresh_ai_offline();
+    r.refresh_offline();
     r.act(AiAction::Test);
     assert_eq!(r.page.note(), Some((sprawl_advisor::OFFLINE_MSG, true)));
 }

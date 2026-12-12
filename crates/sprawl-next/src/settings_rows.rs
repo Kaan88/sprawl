@@ -374,7 +374,8 @@ impl<'a> Rows<'a> {
             self.ai_text(base, AiField::Key, "API key", editor.typed(), hint);
         }
         if fields.model {
-            self.ai_text(base, AiField::Model, "Model", &ai.model, "Provider default");
+            let hint = if ai.provider == Provider::OpenAi { "Enter a model name" } else { "Provider default" };
+            self.ai_text(base, AiField::Model, "Model", &ai.model, hint);
             let choices = editor.model_choices();
             if !choices.is_empty() {
                 let mut labels = vec!["Choose a model…"];
@@ -732,7 +733,7 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
                 let id = rows.add(Slot::Pref(WIZARD_PROVIDER), |id| Row::choice(id, "Provider", &labels, d.index(WIZARD_PROVIDER)));
                 rows.mark(id, Mark::Dropdown);
                 rows.paragraph("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup. See Logs and integrations for the request log.");
-                rows.paragraph("Sprawl saves these choices for when provider setup and the request log return.");
+                rows.paragraph("Manage API keys and test connections in Settings.");
                 if wizard_logic::provider_at(d.index(WIZARD_PROVIDER)) == Provider::Codex {
                     rows.paragraph(sprawl_advisor::llm::codex::RISK);
                 }

@@ -419,11 +419,12 @@ impl CredentialTarget {
     }
 }
 
-/// An unfinished operation after the key itself was successfully stored.
+/// An unfinished operation after the key itself was successfully stored or removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyRepair {
     AnthropicHost(String),
     OpenAiLegacy(CredentialTarget),
+    RemoveHostMarker { provider: Provider, bound: Option<String> },
 }
 
 #[derive(Default)]
@@ -438,7 +439,7 @@ impl KeyFailures {
         let mut issues = Vec::new();
         if self.put { issues.push("couldn't store the API key"); }
         if !self.forget.is_empty() { issues.push("couldn't remove a saved API key"); }
-        if !self.repairs.is_empty() { issues.push("saved the API key but couldn't finish updating its credential records"); }
+        if !self.repairs.is_empty() { issues.push("couldn't finish updating the API key's credential records"); }
         issues
     }
 }
@@ -481,23 +482,21 @@ fn key_changes(config: &AiConfig, typed: Option<&str>, forget: &[CredentialTarge
     let forget: Vec<_> = forget.iter().filter(|target| put.as_ref() != Some(*target)).collect();
     let mut failures = KeyFailures { put: typed.is_some() && repair.is_none(), ..KeyFailures::default() };
     for pending in repairs.iter().filter(|old| !repair.as_ref().is_some_and(|new| same_repair(old, new))).chain(repair.iter()) {
-        if !repair_key(store, pending) {
-            failures.repairs.push(pending.clone());
-        }
+        failures.repairs.extend(repair_key(store, pending));
     }
     for target in forget {
-        let removed = if target.host.is_some() {
-            remove_bound_legacy(store, target) && store.delete(&target.name)
-        } else {
-            remove_single(store, target.provider)
-        };
-        if !removed {
-            failures.forget.push(target.clone());
-        } else {
-            failures.repairs.retain(|repair| match repair {
-                KeyRepair::AnthropicHost(_) => target.provider != Provider::Anthropic,
-                KeyRepair::OpenAiLegacy(old) => old != target,
-            });
+        match forget_key(store, target) {
+            Err(()) => failures.forget.push(target.clone()),
+            Ok(marker) => {
+                failures.repairs.retain(|repair| match repair {
+                    KeyRepair::AnthropicHost(_) => target.provider != Provider::Anthropic,
+                    KeyRepair::OpenAiLegacy(old) => old != target,
+                    KeyRepair::RemoveHostMarker { .. } => true,
+                });
+                if let Some(marker) = marker.filter(|op| !failures.repairs.contains(op)) {
+                    failures.repairs.push(marker);
+                }
+            }
         }
     }
     failures
@@ -510,30 +509,80 @@ fn same_repair(a: &KeyRepair, b: &KeyRepair) -> bool {
     }
 }
 
-fn remove_single(store: &impl Credentials, p: Provider) -> bool {
+fn remove_single_keys(store: &impl Credentials, p: Provider) -> bool {
     // A key under the old app name would otherwise become active again.
     store.delete(p.old_credential()) && store.delete(p.credential())
-        && store.delete(&format!("{}/host", p.credential()))
 }
 
-fn remove_bound_legacy(store: &impl Credentials, target: &CredentialTarget) -> bool {
+fn remove_bound_legacy_keys(store: &impl Credentials, target: &CredentialTarget) -> Result<Option<KeyRepair>, ()> {
     let p = target.provider;
-    let host_target = format!("{}/host", p.credential());
-    let Ok(bound) = store.read(&host_target) else { return false; };
-    let bound_here = target.host.as_ref().zip(bound).is_some_and(|(host, bound)| bound.eq_ignore_ascii_case(host));
-    !bound_here || remove_single(store, p)
+    let bound = store.read(&format!("{}/host", p.credential())).map_err(|_| ())?;
+    let bound_here = target.host.as_ref().zip(bound.as_ref()).is_some_and(|(host, bound)| bound.eq_ignore_ascii_case(host));
+    if !bound_here { return Ok(None); }
+    if !remove_single_keys(store, p) { return Err(()); }
+    Ok(Some(KeyRepair::RemoveHostMarker { provider: p, bound }))
 }
 
-fn repair_key(store: &impl Credentials, repair: &KeyRepair) -> bool {
+fn forget_key(store: &impl Credentials, target: &CredentialTarget) -> Result<Option<KeyRepair>, ()> {
+    if let Some(host) = &target.host {
+        // Record an explicit Forget before deleting the key. A retained migration source
+        // must never recreate a credential for this address on a subsequent start.
+        if bare_host(host) != *host && !store.write(&forgotten_port(host), "1") {
+            return Err(());
+        }
+        if !store.delete(&target.name) { return Err(()); }
+        // Once the server entry is gone, any retry is limited to its legacy binding.
+        return Ok(repair_key(store, &KeyRepair::OpenAiLegacy(target.clone())));
+    }
+    if !remove_single_keys(store, target.provider) { return Err(()); }
+    Ok(repair_key(store, &KeyRepair::RemoveHostMarker { provider: target.provider, bound: None }))
+}
+
+fn repair_key(store: &impl Credentials, repair: &KeyRepair) -> Option<KeyRepair> {
     match repair {
-        KeyRepair::AnthropicHost(host) => store.write(&format!("{}/host", Provider::Anthropic.credential()), host),
-        KeyRepair::OpenAiLegacy(target) => remove_bound_legacy(store, target),
+        KeyRepair::AnthropicHost(host) => {
+            (!store.write(&format!("{}/host", Provider::Anthropic.credential()), host)).then(|| repair.clone())
+        }
+        KeyRepair::OpenAiLegacy(target) => match remove_bound_legacy_keys(store, target) {
+            Ok(marker) => marker.and_then(|marker| repair_key(store, &marker)),
+            Err(()) => Some(repair.clone()),
+        },
+        KeyRepair::RemoveHostMarker { provider, bound } => {
+            (!remove_unused_marker(store, *provider, bound.as_deref())).then(|| repair.clone())
+        }
+    }
+}
+
+fn remove_unused_marker(store: &impl Credentials, provider: Provider, expected: Option<&str>) -> bool {
+    // Retrying metadata cleanup must leave newly saved keys and their binding alone.
+    for name in [provider.credential(), provider.old_credential()] {
+        match store.read(name) {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    let marker = format!("{}/host", provider.credential());
+    match store.read(&marker) {
+        Ok(None) => true,
+        Ok(Some(value)) if expected.is_some_and(|host| !value.eq_ignore_ascii_case(host)) => true,
+        Ok(Some(_)) => store.delete(&marker),
+        Err(_) => false,
     }
 }
 
 /// Where an OpenAI-compatible server's key is kept: its host is in the name.
 fn host_credential(host: &str) -> String {
     format!("Sprawl/openai-compatible@{}", host.to_lowercase())
+}
+
+/// A migration decision, with no secret bytes, stored separately from the provider's key.
+fn forgotten_port(host: &str) -> String {
+    format!("Sprawl/migration/forgotten-openai@{}", host.to_lowercase())
+}
+
+fn port_forgotten(store: &impl Credentials, host: &str) -> std::io::Result<bool> {
+    Ok(bare_host(host) != host && store.read(&forgotten_port(host))?.is_some())
 }
 
 /// The key saved for the OpenAI-compatible server at `host`.
@@ -548,14 +597,21 @@ pub fn key_for_host(host: &str) -> Option<String> {
 ///
 /// Keys were kept under the host alone before 1.0.6; now under the server (host and a port
 /// that isn't the scheme's own). A key under the bare host is moved to each saved address on
-/// that host with its own port, and removed when no saved address uses the host as it is.
+/// that host with its own port. Retire the source only after it was copied and all eligible
+/// destinations are covered. An address that already owns a key does not prove migration.
 pub fn record_key_host() {
     if crate::read_only() { return; }
     let p = Provider::OpenAi;
-    let Ok(Some(cfg)) = AiConfig::load_existing() else { return; };
+    let Ok(root) = config_root() else { return; };
+    if !matches!(AiConfig::read_existing(&root), Ok(Some(_))) { return; }
+    // Share the editor's lock so a startup migration cannot undo a simultaneous Forget.
+    let Ok(dir) = crate::store::ensure_dir(&root.join("Sprawl").join("advisor")) else { return; };
+    let Ok(_lock) = crate::store::lock(&dir.path) else { return; };
+    let Ok(Some(cfg)) = AiConfig::read_existing(&root) else { return; };
     let servers: Vec<String> = std::iter::once(cfg.base_url.as_str()).chain(cfg.customs.iter().map(|c| c.base_url.as_str())).filter_map(crate::llm::agent::host_of).collect();
     migrate_ports(&servers, &SystemCredentials);
     let Some(now) = crate::llm::agent::host_of(&cfg.base_url) else { return; };
+    if !matches!(port_forgotten(&SystemCredentials, &now), Ok(false)) { return; }
     let marker = format!("{}/host", p.credential());
     match read_key_host(p) {
         Ok(Some(host)) if host != now && bare_host(&now) == host => { cred::write(&marker, &now); }
@@ -573,15 +629,30 @@ fn migrate_ports(servers: &[String], store: &impl Credentials) {
         let Ok(Some(key)) = store.read(&source) else { continue; };
         if key.trim().is_empty() { continue; }
         let mut complete = true;
+        let mut copied = false;
         for server in servers.iter().filter(|s| bare_host(s) == bare) {
+            match port_forgotten(store, server) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            }
             let destination = host_credential(server);
             complete &= match store.read(&destination) {
                 Ok(Some(saved)) if !saved.trim().is_empty() => true,
-                Ok(_) => store.write(&destination, &key),
+                Ok(_) => {
+                    let saved = store.write(&destination, &key);
+                    copied |= saved;
+                    saved
+                }
                 Err(_) => false,
             };
         }
-        if complete { store.delete(&source); }
+        if complete && copied && store.read(&source).is_ok_and(|saved| saved.as_deref() == Some(&key)) {
+            store.delete(&source);
+        }
     }
 }
 
@@ -927,6 +998,98 @@ mod tests {
         assert_eq!(store.read(source).unwrap(), None);
         assert_eq!(store.read(&first).unwrap().as_deref(), Some("already-rotated"));
         assert_eq!(store.read(&second).unwrap().as_deref(), Some("legacy"));
+    }
+
+    #[test]
+    fn port_migration_with_no_copies_preserves_the_independent_bare_host_key() {
+        let store = TestCredentials::default();
+        let bare = "example.test";
+        let servers: [String; 2] = ["example.test:8000".into(), "example.test:8001".into()];
+        store.write(&host_credential(bare), "default-port-key");
+        store.write(&host_credential(&servers[0]), "first-port-key");
+        store.write(&host_credential(&servers[1]), "second-port-key");
+        store.written.borrow_mut().clear();
+        migrate_ports(&servers, &store);
+        assert!(store.written.borrow().is_empty());
+        assert!(store.deleted.borrow().is_empty());
+        assert_eq!(store.read(&host_credential(bare)).unwrap().as_deref(), Some("default-port-key"));
+        assert_eq!(store.read(&host_credential(&servers[0])).unwrap().as_deref(), Some("first-port-key"));
+        assert_eq!(store.read(&host_credential(&servers[1])).unwrap().as_deref(), Some("second-port-key"));
+    }
+
+    #[test]
+    fn a_forgotten_port_cannot_be_recreated_from_a_retained_migration_source() {
+        let store = TestCredentials::default();
+        let servers: [String; 2] = ["example.test:8000".into(), "example.test:8001".into()];
+        let source = host_credential("example.test");
+        let first = host_credential(&servers[0]);
+        let second = host_credential(&servers[1]);
+        let cfg = AiConfig { provider: Provider::OpenAi, base_url: "https://example.test:8000/v1".into(), ..AiConfig::default() };
+        let target = CredentialTarget::for_provider(cfg.provider, &cfg.base_url).unwrap();
+        store.write(&source, "legacy");
+        store.write_blocked.replace(Some(second.clone()));
+        migrate_ports(&servers, &store);
+        assert_eq!(store.read(&source).unwrap().as_deref(), Some("legacy"));
+        assert_eq!(store.read(&first).unwrap().as_deref(), Some("legacy"));
+
+        assert!(key_changes(&cfg, None, &[target], &[], &store).messages().is_empty());
+        assert!(port_forgotten(&store, &servers[0]).unwrap());
+        store.write_blocked.replace(None);
+        migrate_ports(&servers, &store);
+        assert_eq!(store.read(&first).unwrap(), None);
+        assert_eq!(store.read(&second).unwrap().as_deref(), Some("legacy"));
+    }
+
+    #[test]
+    fn a_failed_host_marker_delete_does_not_retry_deleting_a_replacement_key() {
+        for provider in [Provider::Anthropic, Provider::OpenAi] {
+            let store = TestCredentials::default();
+            let cfg = AiConfig { provider, base_url: "https://example.test:8000/v1".into(), ..AiConfig::default() };
+            let target = CredentialTarget::for_provider(provider, &cfg.base_url).unwrap();
+            let marker = format!("{}/host", provider.credential());
+            store.write(provider.credential(), "old-key");
+            store.write(&marker, "example.test:8000");
+            if provider == Provider::OpenAi { store.write(&target.name, "old-port-key"); }
+            store.delete_blocked.replace(Some(marker.clone()));
+
+            let failures = key_changes(&cfg, None, &[target], &[], &store);
+            assert!(failures.forget.is_empty());
+            assert_eq!(failures.repairs.len(), 1);
+            assert_eq!(store.read(provider.credential()).unwrap(), None);
+            store.write(provider.credential(), "replacement");
+            store.delete_blocked.replace(None);
+            store.deleted.borrow_mut().clear();
+            assert!(key_changes(&cfg, None, &[], &failures.repairs, &store).messages().is_empty());
+            assert_eq!(store.read(provider.credential()).unwrap().as_deref(), Some("replacement"));
+            assert_eq!(store.read(&marker).unwrap().as_deref(), Some("example.test:8000"));
+            assert!(store.deleted.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_legacy_delete_does_not_retry_a_successful_port_delete() {
+        let store = TestCredentials::default();
+        let provider = Provider::OpenAi;
+        let cfg = AiConfig { provider, base_url: "https://example.test:8000/v1".into(), ..AiConfig::default() };
+        let target = CredentialTarget::for_provider(provider, &cfg.base_url).unwrap();
+        let marker = format!("{}/host", provider.credential());
+        store.write(&target.name, "old-port-key");
+        store.write(provider.credential(), "old-legacy-key");
+        store.write(&marker, "example.test:8000");
+        store.delete_blocked.replace(Some(provider.credential().into()));
+
+        let incomplete = key_changes(&cfg, None, std::slice::from_ref(&target), &[], &store);
+        assert!(incomplete.forget.is_empty());
+        assert_eq!(incomplete.repairs, [KeyRepair::OpenAiLegacy(target.clone())]);
+        assert_eq!(store.read(&target.name).unwrap(), None);
+        store.write(&target.name, "replacement-port-key");
+        store.delete_blocked.replace(None);
+
+        let repaired = key_changes(&cfg, None, &incomplete.forget, &incomplete.repairs, &store);
+        assert!(repaired.messages().is_empty());
+        assert_eq!(store.read(provider.credential()).unwrap(), None);
+        assert_eq!(store.read(&marker).unwrap(), None);
+        assert_eq!(store.read(&target.name).unwrap().as_deref(), Some("replacement-port-key"));
     }
 
     /// The Settings page's presence check reads, as `has_key` and `saved_key_for` decide, and

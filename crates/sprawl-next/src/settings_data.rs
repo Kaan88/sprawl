@@ -280,7 +280,7 @@ pub(crate) fn read_community_choice() -> Option<bool> {
     sprawl_advisor::memory::Memory::load_app().ok().map(|memory| !memory.community_off)
 }
 
-fn saved_provider(settings: &Settings) -> Option<Provider> {
+pub(crate) fn saved_provider(settings: &Settings) -> Option<Provider> {
     let id = settings.get(WIZARD_PROVIDER)?;
     PROVIDER_IDS.iter().position(|&known| known == id).map(|index| Provider::ALL[index])
 }
@@ -697,8 +697,7 @@ impl Draft {
 
     /// Update the persisted network gate without discarding an offline switch that is
     /// staged in this window or a write that is awaiting the settings worker.
-    pub(crate) fn refresh_ai_offline(&mut self) {
-        let fresh = snapshot(&self.store, &self.settings);
+    pub(crate) fn take_ai_offline(&mut self, fresh: &Settings) {
         self.ai_saved_offline = fresh.offline();
         if fresh.unreadable().is_some() { return; }
         let key = "offline";
@@ -707,6 +706,10 @@ impl Draft {
             self.values.insert(key, current.clone());
         }
         self.orig.insert(key, current);
+        match fresh.get(key) {
+            Some(value) => self.settings.remember(key, value),
+            None => self.settings.forget(key),
+        }
     }
 
     pub fn set_drives(&mut self, drives: Vec<(String, String)>) {

@@ -465,6 +465,7 @@ impl SettingsPage {
         }
         self.disarm();
         self.sec = sec.min(Sec::ALL.len() - 1);
+        if self.section_of() == Sec::Ai { self.refresh_ai_offline(); }
         self.group = 0;
         self.first_page();
         self.close_find();
@@ -519,7 +520,9 @@ impl SettingsPage {
     fn ensure(&mut self, sec: usize, only: Option<usize>) {
         let edits = self.edits;
         if Sec::ALL[sec] == Sec::Ai {
-            self.draft.ai.load_codex_cache(self.ai_wake.clone());
+            if let Err(why) = self.draft.ai.load_codex_cache(self.ai_wake.clone()) {
+                self.say(why, true);
+            }
         }
         if Sec::ALL[sec] == Sec::Theme {
             if self.theme.is_none() {
@@ -593,8 +596,19 @@ impl SettingsPage {
 
     pub(crate) fn ai_poll(&mut self) {
         let note = self.draft.ai.poll();
-        let cache_changed = self.draft.ai.poll_codex_cache();
-        if note.is_some() || cache_changed {
+        let cache = self.draft.ai.poll_codex_cache();
+        if matches!(cache, Some(false)) { self.say("Couldn't read the Codex model list.", true); }
+        if let Some(fresh) = self.draft.ai.poll_offline() {
+            if let Some(fresh) = fresh {
+                self.draft.take_ai_offline(&fresh);
+            } else {
+                self.draft.ai_saved_offline = true;
+                self.say("Couldn't read Work offline. Try reopening Settings.", true);
+            }
+            self.edits += 1;
+            self.refresh_shown();
+        }
+        if note.is_some() || cache == Some(true) {
             if let Some(note) = note { self.note = Some(note); }
             self.update_ai_rows();
         }
@@ -623,13 +637,18 @@ impl SettingsPage {
         };
         let (Some(wide), Some(narrow)) = (self.built[self.sec].as_mut(), self.one.get_mut(&(self.sec, 0))) else { return; };
         let (old, new) = if to_wide { (narrow, wide) } else { (wide, narrow) };
-        let focused = old.form.focus_id().and_then(|id| old.slot(id));
-        if matches!(focused, Some(Slot::Ai(crate::settings_ai::Field::Address | crate::settings_ai::Field::Name | crate::settings_ai::Field::Key | crate::settings_ai::Field::Model))) {
+        if Self::focused_ai_text(old) {
             let mut fresh = settings_rows::build(&self.draft, Sec::Ai, old.only, self.list_page);
             fresh.refresh(&self.draft, true);
             let form = std::mem::replace(&mut old.form, fresh.form);
             new.keep_form(&self.draft, form);
         }
+    }
+
+    fn focused_ai_text(rows: &Built) -> bool {
+        use crate::settings_ai::Field;
+        let focused = rows.form.focus_id().and_then(|id| rows.slot(id));
+        matches!(focused, Some(Slot::Ai(Field::Address | Field::Name | Field::Key | Field::Model)))
     }
 
     fn remake_ai(&mut self) {
@@ -752,6 +771,10 @@ impl SettingsPage {
                 Self::fits(&b.form, body)
             };
             if !all_fit {
+                if self.section_of() == Sec::Ai && previous == Shown::All && self.focus == Focus::Page
+                    && self.reveal.is_none() && self.built[sec].as_ref().is_some_and(Self::focused_ai_text) {
+                    self.group = 0;
+                }
                 let g = self.group.min(self.built[sec].as_ref().map_or(0, |b| b.headings.len()).saturating_sub(1));
                 self.ensure(sec, Some(g));
                 self.shown = Shown::One(g);
@@ -2007,7 +2030,6 @@ impl SettingsPage {
 
     fn ai_action(&mut self, action: AiAction) -> Outcome {
         let request = matches!(action, AiAction::Detect | AiAction::Test | AiAction::UseDetected);
-        if request && self.draft.store == Store::Real { self.refresh_ai_offline(); }
         let draft = &mut self.draft;
         let offline = draft.on("offline");
         let refused = if request {
@@ -2033,10 +2055,12 @@ impl SettingsPage {
     }
 
     pub(crate) fn refresh_ai_offline(&mut self) {
-        if self.draft.ai.io.is_some() {
-            self.draft.refresh_ai_offline();
-            self.edits += 1;
+        self.draft.ai.reload_codex_cache();
+        let refresh = self.draft.ai.refresh_offline(self.draft.store.clone(), self.draft.settings.clone(), self.ai_wake.clone());
+        if let Err(why) = refresh {
+            self.draft.ai_saved_offline = true;
             self.refresh_shown();
+            self.say(why, true);
         }
     }
 
@@ -2061,6 +2085,9 @@ impl SettingsPage {
             self.reveal = Some(bad.key);
             self.note = Some((bad.message, true));
             return Outcome::Redraw;
+        }
+        if self.draft.changed().iter().any(|p| p.key == "offline") {
+            self.draft.ai.cancel_offline_refresh();
         }
         match self.draft.save() {
             Ok(keys) if keys.is_empty() => {
@@ -2091,6 +2118,9 @@ impl SettingsPage {
     }
 
     pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings, follow_theme: bool) {
+        if attempt.keys().any(|key| key == "offline") {
+            self.draft.ai.cancel_offline_refresh();
+        }
         let alert_warning = attempt.alert_warning;
         if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;

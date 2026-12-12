@@ -154,7 +154,7 @@ pub fn test_cli(config: &AiConfig, stop: super::Stop) -> Result<(), String> {
     answer.map(|_| ()).map_err(|_| format!("{name} couldn't complete the test. Check its sign-in and model, then try again."))
 }
 
-fn cli_model(config: &AiConfig) -> Result<&str, String> {
+pub fn cli_model(config: &AiConfig) -> Result<&str, String> {
     let model = config.model_for_request();
     let valid = match config.provider {
         Provider::ClaudeCode => super::claude_code::valid_model(model),
