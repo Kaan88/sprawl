@@ -16,9 +16,6 @@ pub const AI: &str = returns_in!("AI", "returns");
 /// The community cleaners: fetching them, and how often.
 pub const COMMUNITY: &str = returns_in!("Community downloads", "return");
 
-/// A Delete of Search's results from other drives or saved scans: refused, nothing deleted.
-pub const OTHER_PLACE_DELETE: &str = concat!(returns_in!("Deleting results from other drives or saved scans", "returns"), " Nothing was deleted.");
-
 /// The Theme options whose look is not drawn yet, and what the page says of the rest.
 pub const THEME: &str = returns_in!("This theme option", "returns");
 pub const THEME_REST: &str = returns_in!("The other theme options", "return");
@@ -43,7 +40,6 @@ mod tests {
     fn the_notes_name_the_same_release_in_the_same_words() {
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
-        assert_eq!(OTHER_PLACE_DELETE, "Deleting results from other drives or saved scans returns in Sprawl 2.1. Nothing was deleted.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
         assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
         assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");

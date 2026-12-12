@@ -4,6 +4,7 @@
 //! name a second time. [`CompactIndex`] keeps only what a search and its results list need:
 //! the names once (lower-case, with one bit a letter to give back the capitals), the parent,
 //! size, modified time, a folder flag and the depth, about 26 bytes an item plus the name.
+//! A single live Search-only index can also keep eight bytes per item for Delete identity checks.
 //!
 //! How the app should use it, for a drive that is only searched (not shown in the tree):
 //!
@@ -78,6 +79,9 @@ pub struct CompactIndex {
     flags: Vec<u8>,
     /// Levels below the root, at most 255.
     depth: Vec<u8>,
+    /// For a single live scan with a known full volume serial. The walk records only
+    /// full IDs that fit in 64 bits, and the NTFS MFT records the file reference.
+    identities: Option<(u64, Vec<u64>)>,
     /// Every folder's place in path order, made on the first folder sort.
     ranks: OnceLock<Vec<u32>>,
 }
@@ -119,6 +123,12 @@ impl CompactIndex {
         }
         let n0 = tree.nodes.len();
         let mut ix = CompactIndex { root: tree.root_path.clone(), ..Default::default() };
+        if nodes.is_none() && matches!(tree.method, crate::ScanMethod::Walk | crate::ScanMethod::Mft)
+            && tree.volumes.len() == 1 && tree.root_path != Path::new(crate::MULTIPLE) {
+            if let Some(volume) = tree.volume_of(&tree.root_path) {
+                ix.identities = Some((volume, Vec::with_capacity(n0)));
+            }
+        }
         if n0 == 0 {
             ix.starts.push(0);
             return Some(ix);
@@ -183,6 +193,9 @@ impl CompactIndex {
                 ix.abs.push((id, node.name.as_str().into()));
             }
             ix.parent.push(parent);
+            if let Some((_, ids)) = &mut ix.identities {
+                ids.push(node.id);
+            }
             if let Some(nodes) = nodes.as_deref_mut() {
                 nodes.push(old as u32);
             }
@@ -213,6 +226,21 @@ impl CompactIndex {
         ix.odd.shrink_to_fit();
         ix.abs.shrink_to_fit();
         Some(ix)
+    }
+
+    /// Identity from the original read. The root itself is never a Search target.
+    pub fn object_identity(&self, id: u32) -> Option<(u64, u128)> {
+        let (volume, ids) = self.identities.as_ref()?;
+        let file = *ids.get(id as usize)?;
+        (id != 0 && file != 0).then_some((*volume, u128::from(file)))
+    }
+
+    /// The exact end of a subtree in preorder, including below the display depth cap.
+    pub fn subtree(&self, id: u32) -> Option<std::ops::Range<u32>> {
+        self.parent.get(id as usize)?;
+        let start = id as usize + 1;
+        let end = self.parent[start..].iter().position(|&p| p < id).map_or(self.len(), |n| start + n);
+        Some(id..end as u32)
     }
 
     /// Items, the root included.

@@ -5,8 +5,7 @@
 //!
 //! 1.0.16's `commands.rs` `delete`: Tree View goes by its picks (`tree_pick`); File View and
 //! Search go by exactly the rows listed and picked, a stale pick refusing; Search's rows from
-//! other drives or saved scans have their own Delete (not in the port yet), so a Delete with any
-//! of them deletes nothing and says so.
+//! other drives or saved scans use a live review before entering the same worker.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,18 +19,22 @@ use crate::deleting::{Btn, Modal, Scene};
 use crate::page;
 use crate::rowmenu::{MapTile, SearchRows, Target};
 use crate::tabs::DeleteRows;
-use crate::{search_ui, Msg, Next};
+use crate::{search_delete, Msg, Next};
 
 impl Next {
     /// The window as a Delete sees it now.
     pub(crate) fn delete_scene(&mut self) -> Scene {
+        self.delete_scene_for_scan(true)
+    }
+
+    fn delete_scene_for_scan(&mut self, on_scan: bool) -> Scene {
         let kept = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body()).and_then(|b| b.kept_paths()).unwrap_or_default();
         let reads = self.page.slots.iter_mut().any(|s| s.body().is_some_and(|b| b.reads_folders()));
         let file_op = self.page.slots.iter().any(|s| s.file_op_running());
         let sealed = !self.saves || crate::clean_flow::process_sealed();
         // an update being applied is a file operation too (1.0.16's `delete_busy_refusal`)
         let busy = (sealed || self.page.header.job.is_some() || file_op || reads || self.updater.applying).then(|| md::BUSY.to_string());
-        let busy = busy.or_else(|| self.page.rereads.scan_refusal().map(str::to_owned));
+        let busy = busy.or_else(|| on_scan.then(|| self.page.rereads.scan_refusal()).flatten().map(str::to_owned));
         let busy = busy.or_else(|| self.page.date_reading.then(|| md::READING_TIMES.to_string()));
         Scene {
             shown: self.page.shown_tree().cloned(),
@@ -52,7 +55,7 @@ impl Next {
                 self.delete_search_rows(&selection, permanent);
             }
             page::TREE_TAB | page::FILES_TAB => self.delete_view(self.page.tab, permanent),
-            _ => self.refuse("Delete works in Tree View, File View and Search (on rows of this scan)"),
+            _ => self.refuse("Delete works in Tree View, File View and Search"),
         }
         self.delete_settle();
     }
@@ -140,10 +143,13 @@ impl Next {
     }
 
     /// A Delete of Search's results `rows` (the picks, or the keyboard's row): only what is
-    /// listed and picked, and only while every one is a row of the scan on screen.
+    /// listed and picked, with one review route for each kind of source.
     pub(crate) fn delete_search_rows(&mut self, selection: &SearchRows, permanent: bool) {
+        if self.page.deleting.modal() {
+            return;
+        }
         let (none, _) = md::pick_words(false);
-        if selection.rows.is_empty() {
+        if selection.rows.is_empty() && self.page.picks.is_empty() {
             self.page.said = Some(none.into());
             return;
         }
@@ -153,7 +159,28 @@ impl Next {
         }
         let nodes: Option<Vec<usize>> = selection.rows.iter().map(|&r| self.page.search_node(r)).collect();
         let Some(nodes) = nodes else {
-            self.page.said = Some(search_ui::NOT_HERE_OTHER_DELETE.into());
+            if selection.rows.iter().any(|&row| self.page.hits.item(row).is_some_and(|(place, _)| place.scan)) {
+                let why = if selection.rows.iter().any(|&row| self.page.search_node(row).is_some()) {
+                    search_delete::MIXED
+                } else {
+                    md::pick_words(false).1
+                };
+                self.page.deleting.notice("Not deleted", why);
+                return;
+            }
+            if selection.rows.len() > search_delete::MAX_PICKS {
+                let cap = sprawl_shell::format::plural(search_delete::MAX_PICKS as u64, "result");
+                self.page.deleting.notice("Not deleted", &format!("Pick up to {cap} for each Delete from other drives or saved scans."));
+                return;
+            }
+            let scene = self.delete_scene_for_scan(false);
+            if let Some(why) = self.page.deleting.busy(&scene) {
+                self.page.deleting.notice("Not deleted", &why);
+                return;
+            }
+            let deleting = &self.page.deleting;
+            let prep = search_delete::Prep::start(&self.page, selection.clone(), permanent, deleting.search_checks.clone(), deleting.worker_wake());
+            self.page.deleting.prep = Some(prep);
             return;
         };
         let Some(tree) = self.page.shown_tree().cloned() else { return };
@@ -205,24 +232,81 @@ impl Next {
 
     /// On the window's wakes: the check's answer and the Delete's progress and end; true when
     /// a Delete asked to stop for a close has stopped and the window is to close.
-    pub(crate) fn delete_background(&mut self) -> (bool, Option<crate::overwriting::Change>) {
+    pub(crate) fn delete_background(&mut self, cx: Option<&mut Cx<'_, Msg>>) -> (bool, Option<crate::overwriting::Change>) {
         // nothing in hand (most wakes): no scene is made (it copies the Keep list)
         if !self.page.deleting.card() {
             self.delete_settle();
             return (false, None);
         }
+        self.poll_other_delete();
         let scene = self.delete_scene();
         let polled = self.page.deleting.poll(&scene);
         self.delete_settle();
         if !polled.rescans.is_empty() && polled.rescans_scan == self.page.scan_id {
             self.apply_rescans(&polled.rescans);
         }
+        if let Some(other) = polled.other.filter(|other| !other.areas.is_empty()) {
+            if let Some(cx) = cx {
+                self.reread_after_mutation(cx, other.scan, Vec::new(), &other.areas, false);
+            } else {
+                self.record_mutation(Instant::now(), Vec::new(), &other.areas, false);
+            }
+            self.forget_gone_search_results(&other.gone);
+        }
         (polled.close, polled.overwrite)
+    }
+
+    fn poll_other_delete(&mut self) {
+        self.cancel_changed_search_delete();
+        if let Some(prep) = self.page.deleting.prep.as_ref() {
+            if let Some(done) = prep.poll() {
+                let prep = self.page.deleting.prep.take().unwrap();
+                self.page.deleting.review_other(prep, done);
+            }
+        }
+        if let Some(run) = self.page.deleting.run.as_ref() {
+            if let Some(other) = &run.other {
+                while let Ok(tx) = other.rx.try_recv() {
+                    let why = self.page.search_commit_refusal(&other.selection, &other.places).map(str::to_owned);
+                    let _ = tx.send(why);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_changed_search_delete(&mut self) {
+        if let Some(why) = self.page.deleting.prep.as_ref().and_then(|prep| self.page.search_mutation_refusal(&prep.selection)) {
+            let text = if why.starts_with("The results changed") { search_delete::CHANGED } else { why };
+            self.page.deleting.cancel_check();
+            self.page.deleting.notice("Not deleted", text);
+        }
+    }
+
+    pub(crate) fn watch_search_delete(&self, cx: &mut Cx<'_, Msg>) {
+        if self.page.deleting.prep.is_some() {
+            cx.timer_at(search_delete::TIMER, cx.now() + std::time::Duration::from_millis(150));
+        }
+    }
+
+    fn confirm_other_delete(&mut self, review: search_delete::Review) {
+        let scene = self.delete_scene_for_scan(false);
+        let why = self.page.deleting.busy(&scene)
+            .or_else(|| self.page.search_mutation_refusal(&review.selection).map(str::to_owned))
+            .or_else(|| search_delete::overlap_refusal(&self.page, &review));
+        if let Some(why) = why {
+            self.page.deleting.notice("Not deleted", &why);
+        } else {
+            self.page.clear_picks();
+            self.page.cursor = None;
+            self.page.deleting.start_other(&scene, review, self.page.places.clone());
+        }
     }
 
     /// Esc while a check runs cancels it (1.0.16's `stop_scan`); leaving the tab does too.
     pub(crate) fn delete_cancel_check(&mut self) -> bool {
-        self.page.deleting.cancel_check()
+        let cancelled = self.page.deleting.cancel_check();
+        self.delete_settle();
+        cancelled
     }
 
     /// The Delete's events: while its sheet is up it takes every event (but the window's own:
@@ -286,6 +370,14 @@ impl Next {
             if let Some(Modal::Recovery { ack, .. }) = self.page.deleting.modals.pop_front() {
                 if acknowledged && btn == Btn::No { self.acknowledge_wipe_recovery(ack); }
             }
+            return;
+        }
+        if matches!(self.page.deleting.modals.front(), Some(Modal::Other { .. })) {
+            let Some(Modal::Other { review, .. }) = self.page.deleting.modals.pop_front() else { unreachable!() };
+            if btn == Btn::Yes {
+                self.confirm_other_delete(*review);
+            }
+            self.delete_settle();
             return;
         }
         let overwrite = matches!(self.page.deleting.modals.front(), Some(Modal::Overwrite { .. }));
@@ -423,17 +515,17 @@ mod tests {
     }
 
     /// Polls the window's Delete until `done` (at most ten seconds).
-    fn until(n: &mut Next, mut done: impl FnMut(&Next) -> bool) {
+    pub(super) fn until(n: &mut Next, mut done: impl FnMut(&Next) -> bool) {
         let end = Instant::now() + std::time::Duration::from_secs(10);
         while !done(n) {
-            let _ = n.delete_background();
+            let _ = n.delete_background(None);
             assert!(Instant::now() < end, "the Delete never got there");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
     /// A click on the drawn sheet's Yes, through the window's sheet events.
-    fn click_yes(n: &mut Next) {
+    pub(super) fn click_yes(n: &mut Next) {
         let dc = std::time::Duration::from_millis(500);
         let now = Instant::now();
         let (x, y) = {
@@ -595,14 +687,14 @@ mod tests {
         let reads = std::rc::Rc::new(std::cell::Cell::new(0));
         n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(KeepReads(reads.clone()));
         for _ in 0..3 {
-            assert!(!n.delete_background().0);
+            assert!(!n.delete_background(None).0);
         }
         assert_eq!(reads.get(), 0, "idle: no scene");
         n.page.cursor = Some(0);
         n.delete_command(true);
         assert!(n.page.deleting.checking());
         let before = reads.get();
-        let _ = n.delete_background();
+        let _ = n.delete_background(None);
         assert!(reads.get() > before, "a check in hand: the scene is made");
         n.page.deleting.cancel_check();
         let _ = std::fs::remove_dir_all(&base);
@@ -689,19 +781,16 @@ mod tests {
         }
     }
 
-    /// Results from another drive or a saved scan (here: a place that isn't the scan on screen)
-    /// are another route's: nothing is deleted, and the window says so, even mixed with the
-    /// scan's own.
+    /// A superseded on-screen scan index must never be treated as an other-place source.
     #[test]
-    fn results_from_other_places_are_not_deleted_here() {
-        let (mut n, base, _cleanup) = window("other");
+    fn a_superseded_scan_is_not_an_other_place() {
+        let (mut n, _, _cleanup) = window("other");
         // the scan on screen replaced: its results are of another scan now
         n.page.tree = Some(Arc::new((**n.page.tree.as_ref().unwrap()).clone()));
         n.page.cursor = Some(0);
         n.delete_command(true);
-        assert_eq!(n.page.said.as_deref(), Some(search_ui::NOT_HERE_OTHER_DELETE));
-        assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { text, .. }) if text == md::pick_words(false).1));
+        assert!(!n.page.deleting.checking());
     }
 
     /// A map tile's menu acts only while its scan is the one on screen.
@@ -940,11 +1029,11 @@ mod tests {
             } else {
                 n.page.deleting.stop();
             }
-            assert!(!n.take_background().0);
+            assert!(!n.take_background(None).0);
             release.send(()).unwrap();
             loop {
                 woke.recv_timeout(Duration::from_secs(10)).unwrap();
-                assert!(!n.take_background().0, "a pending report keeps the window open");
+                assert!(!n.take_background(None).0, "a pending report keeps the window open");
                 if n.page.deleting.modal() { break; }
             }
             match n.page.deleting.modals.front() {
@@ -988,7 +1077,7 @@ mod tests {
         n.page.deleting.overwrite_io = Arc::new(ReviewOnly(base.clone()));
         ask_folder(&mut n, &base);
         woke.recv_timeout(Duration::from_secs(10)).unwrap();
-        let (close, change) = n.take_background();
+        let (close, change) = n.take_background(None);
         assert!(!close && change.unwrap().uncertain);
         assert!(!n.page.deleting.running_overwrite());
         assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { title, .. }) if title == "Overwrite stopped unexpectedly"));
@@ -1062,3 +1151,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "delete_host/search_tests.rs"]
+mod other_places;

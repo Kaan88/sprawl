@@ -107,6 +107,7 @@ mod community_downloads;
 mod clock;
 mod delete_draw;
 mod delete_host;
+mod search_delete;
 mod deleting;
 pub(crate) mod file_view;
 pub(crate) mod find;
@@ -1539,6 +1540,7 @@ impl Next {
             p.as_ref().map(|p| {
                 let mut place = Place::of_slot(k, p);
                 place.read_since = self.page.more.read_started(k);
+                place.gone = self.page.more.gone_ranges().iter().filter_map(|(slot, range)| (*slot == k).then_some(range.clone())).collect();
                 Arc::new(place)
             })
         }));
@@ -1561,6 +1563,25 @@ impl Next {
     fn other_search_places_changed(&mut self) {
         self.sync_search_places();
         if self.page.ui.reads.dates.is_empty() {
+            self.page.places_changed();
+            self.search();
+        }
+    }
+
+    fn forget_gone_search_results(&mut self, gone: &[find::Gone]) {
+        let mut changed = false;
+        for place in self.page.places.iter_mut().filter(|p| !p.scan) {
+            let ix = place.ix.clone();
+            for range in gone.iter().filter(|g| Arc::ptr_eq(&g.ix, &ix)).flat_map(|g| &g.ranges) {
+                if place.gone.contains(range) { continue; }
+                if let Some(slot) = place.slot {
+                    let _ = self.page.more.record_gone(slot, range.clone());
+                }
+                Arc::make_mut(place).gone.push(range.clone());
+                changed = true;
+            }
+        }
+        if changed {
             self.page.places_changed();
             self.search();
         }
@@ -1827,7 +1848,7 @@ impl Next {
     }
 
     fn file_operation_running(&self) -> bool {
-        self.page.deleting.running_overwrite() || self.page.deleting.wipe.is_some() || self.export_running()
+        self.page.deleting.is_running() || self.export_running()
     }
 
     fn export_running(&self) -> bool {
@@ -1841,6 +1862,7 @@ impl Next {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.page.invalidate();
+        self.cancel_changed_search_delete();
     }
 
     /// The one thread that searches, made when first asked: a search sent while it runs one waits,
@@ -2562,9 +2584,18 @@ impl Next {
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
-        (self.page.deleting.running_overwrite()
-            || self.page.deleting.wipe.is_some()
-            || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
+        (self.delete_file_op || self.page.deleting.is_running() || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
+    }
+
+    /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
+    /// scan brought up to date with what a clean-up removed, and the window closed when a
+    /// clean-up asked to stop for a close has stopped.
+    fn background(&mut self, cx: &mut Cx<'_, Msg>) {
+        let (close, overwrite) = self.take_background(Some(cx));
+        if let Some(change) = overwrite {
+            self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
+        }
+        self.settle_background(close, |next, out| next.settings_outcome(cx, out));
     }
 
     /// Refresh Settings after worker changes and review any request to finish closing.
@@ -2580,10 +2611,10 @@ impl Next {
 
     /// Poll file workers and apply cleanup observations. Return a request to finish closing
     /// and any overwrite changes that need freshness rereads first.
-    fn take_background(&mut self) -> (bool, Option<overwriting::Change>) {
+    fn take_background(&mut self, cx: Option<&mut Cx<'_, Msg>>) -> (bool, Option<overwriting::Change>) {
         let mut rescans = Vec::new();
         // the manual Delete's check and run first (its rescans go in as it ends)
-        let (mut close, overwrite) = self.delete_background();
+        let (mut close, overwrite) = self.delete_background(cx);
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -4139,6 +4170,10 @@ impl Next {
             return self.delete_tile(tile, permanent);
         }
         if let Some(s) = &target.search {
+            if s.primary.is_some_and(|row| !s.rows.contains(&row)) {
+                self.page.deleting.notice("Not deleted", "The keyboard is on a result outside the picks. Move to a picked result, or press Delete to act on the picks.");
+                return;
+            }
             self.delete_search_rows(s, permanent);
             return self.delete_settle();
         }
@@ -4251,7 +4286,7 @@ impl Next {
         if !self.page.live() {
             return None;
         }
-        if !self.page.picks.contains(&row) {
+        if !by_key && !self.page.picks.contains(&row) {
             self.page.clear_picks();
         }
         self.page.cursor = Some(i);
@@ -5681,6 +5716,7 @@ impl App for Next {
                 cx.timer_at("map-layer", cx.now());
             }
             app.window_event(cx, event);
+            app.watch_search_delete(cx);
         });
         self.publish_mcp();
     }
@@ -5738,13 +5774,7 @@ impl App for Next {
                     self.page.welcome = welcome;
                 }
                 Msg::Welcome(..) => return,
-                Msg::Prepared => {
-                    let (close, overwrite) = self.take_background();
-                    if let Some(change) = overwrite {
-                        self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
-                    }
-                    self.settle_background(close, |next, out| next.settings_outcome(cx, out));
-                }
+                Msg::Prepared => self.background(cx),
                 Msg::McpFilters => {
                     if self.take_mcp_filter() {
                         self.apply_filter(false);
@@ -5812,6 +5842,12 @@ impl App for Next {
         }
         match name {
             "close" => return self.close_window(cx),
+            search_delete::TIMER => {
+                self.background(cx);
+                self.watch_search_delete(cx);
+                cx.request_redraw_all();
+                return;
+            }
             mutation_reread::TIMER => {
                 self.poll_mutation_rereads(cx);
                 cx.request_redraw_all();
@@ -9899,7 +9935,7 @@ mod tests {
                 assert_eq!(out, settings_page::Outcome::Redraw);
                 asked = true;
             };
-            let (close, overwrite) = n.take_background();
+            let (close, overwrite) = n.take_background(None);
             assert!(overwrite.is_none());
             if note.is_some() {
                 n.settle_background(close, |_, _| panic!("closed before the wipe result was read"));
@@ -12289,7 +12325,7 @@ mod tests {
         let mut n = next();
         n.page.tab = page::SEARCH_TAB;
         n.page.slots[page::FILES_TAB] = tabs::Slot::built(CalledOff(Some("Uncompress didn't finish: the drive is full.".into())));
-        assert!(!n.take_background().0);
+        assert!(!n.take_background(None).0);
         assert_eq!(n.page.said.as_deref(), Some("Uncompress didn't finish: the drive is full."));
     }
 
@@ -13015,7 +13051,7 @@ mod tests {
             cl.flow.run_scan = Some(5);
             cl.flow.rescans = vec![(gone.clone(), None)];
             drop(cl);
-            assert!(!n.take_background().0);
+            assert!(!n.take_background(None).0);
             n.page.tree.as_ref().unwrap().nodes[0].size
         };
         assert_eq!(ran(&mut n, 5), 20, "into the scan it ran on");

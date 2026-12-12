@@ -79,6 +79,10 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         Modal::Notice { title, text, .. } => (title.clone(), text.clone(), None, false),
         Modal::Recovery { title, text, .. } => (title.to_string(), text.clone(), None, false),
         Modal::Confirm { ask, text, danger, .. } => (ask.q.title.to_string(), text.clone(), Some(ask.q.yes), *danger),
+        Modal::Other { review, .. } => {
+            let (title, yes) = sprawl_shell::manual_delete::title_yes(review.permanent);
+            (title.into(), review.text.clone(), Some(yes), review.permanent)
+        }
         Modal::Overwrite { text, .. } => (crate::overwriting::TITLE.to_string(), text.clone(), Some(crate::overwriting::YES), true),
         Modal::ConfirmWipe { approval, .. } => (approval.title(), approval.question.clone(), Some(crate::wiping::BUTTON), true),
         Modal::WipeResult { title, text, close, .. } => (title.to_string(), text.clone(), close.then_some(crate::wiping::CLOSE_BUTTON), false),
