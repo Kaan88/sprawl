@@ -77,6 +77,7 @@ mod advisor_remembered_draw;
 mod advisor_page;
 mod alert;
 mod alert_notice;
+mod alert_task;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
@@ -572,6 +573,7 @@ struct Next {
     /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
     /// other `Next` (tests, pictures) has the one that touches nothing.
     explorer_menu: settings_data::MenuIo,
+    alert_task: alert_task::Task,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -930,7 +932,7 @@ impl SettingsWriter {
 
     /// Writes the staged keys and handles any history clear before returning the Save result.
     /// A failed Save whose caller stopped waiting is posted and kept for the close note.
-    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, settings_data::WriteError> {
+    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>, alert_task: alert_task::Task) -> Result<Settings, settings_data::WriteError> {
         use settings_data::WriteError;
         let (answer, done) = std::sync::mpsc::sync_channel(0);
         let revision = self.scope_revision.clone();
@@ -954,6 +956,9 @@ impl SettingsWriter {
                 if let Some(post) = &post {
                     post.send(Msg::HistoryLanded(Ok(landed)));
                 }
+            }
+            if let Ok(s) = &written {
+                alert_task.saved(s, attempt.keys());
             }
             if let Err(std::sync::mpsc::SendError(late)) = answer.send(written) {
                 match late {
@@ -1289,6 +1294,7 @@ impl Next {
             admin_io: settings_data::AdminIo::NONE,
             advisor_restart: None,
             explorer_menu: settings_data::MenuIo::NONE,
+            alert_task: alert_task::Task::default(),
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -2328,7 +2334,8 @@ impl Next {
         let writer = self.settings_writer().clone();
         let post = self.post.clone();
         let path = self.history_store.disk_path().map(Path::to_path_buf);
-        Some(Box::new(move |staged, attempt| writer.write_now((staged, attempt), save.clone(), most, post.clone(), path.clone())))
+        let alert_task = self.alert_task.clone();
+        Some(Box::new(move |staged, attempt| writer.write_now((staged, attempt), save.clone(), most, post.clone(), path.clone(), alert_task.clone())))
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
@@ -6724,6 +6731,7 @@ fn main() {
         std::process::exit(0);
     }
     let mut removal = None;
+    let mut alert_task = alert_task::Task::default();
     if policy.profile {
         let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         if installed_copy_steps(&mut machine(), &given, a.resume.is_some(), a.from_setup, || Settings::load().bool("oAlwaysAdmin") == Some(true)) {
@@ -6732,7 +6740,13 @@ fn main() {
         // from Program Files: the per-user copy goes, as the user, on a thread of its own (its
         // uninstaller is waited for up to a minute, which 1.0.16 did before its window); joined
         // when the window has closed, so "Scan with Sprawl" is always put back
-        removal = Some(std::thread::spawn(|| sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false)));
+        alert_task = alert_task::Task::system();
+        let renew = alert_task.clone();
+        removal = Some(std::thread::spawn(move || {
+            sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false);
+            // The old copy's uninstaller can remove the task. Renew it for this copy afterward.
+            renew.renew(&Settings::load());
+        }));
     }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
@@ -6748,6 +6762,7 @@ fn main() {
     }
     marks.step("page made");
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    app.alert_task = alert_task;
     // the one window that may restart elevated and write the administrator permissions (a timed
     // run keeps the seams that do nothing)
     if policy.profile {
@@ -7288,6 +7303,7 @@ mod tests {
     /// until `gate` opens (a slow disk).
     fn settings_over_within(n: &mut Next, file: &Path, most: Duration, gate: Option<std::sync::mpsc::Receiver<()>>) -> Box<settings_page::SettingsPage> {
         let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::File(file.to_path_buf()), 0, &n.page, true);
+        sp.draft.env.alert_task = n.alert_task.clone();
         let p = file.to_path_buf();
         let gate = Arc::new(std::sync::Mutex::new(gate));
         sp.draft.writer = n.draft_writer_with(
@@ -7301,6 +7317,89 @@ mod tests {
         );
         assert!(sp.draft.writer.is_some());
         sp
+    }
+
+    #[test]
+    fn alert_settings_save_updates_the_task_after_persistence_and_reports_failure() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-alert-settings").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = calls.clone();
+        let saved_file = file.clone();
+        n.alert_task = alert_task::Task::fixture(move |requested| {
+            let saved = Settings::load_from(&saved_file);
+            let enabled = saved.bool("alertLow") == Some(true) || saved.bool("alertGrowth") == Some(true);
+            assert_eq!(requested, enabled, "the saved switches are already on disk");
+            captured.lock().unwrap().push(requested);
+            requested
+        });
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("alertLow", "1");
+        sp.draft.cancel();
+        assert!(calls.lock().unwrap().is_empty());
+
+        sp.draft.set("alertLow", "1");
+        sp.draft.set("alertGrowth", "1");
+        sp.draft.set("alertFreeGb", "2");
+        sp.draft.set("alertGrowGb", "3");
+        sp.draft.set("snapshots", "1");
+        sp.draft.set("alertDailyScan", "1");
+        assert!(matches!(sp.save(), settings_page::Outcome::Saved(_)));
+        assert_eq!(*calls.lock().unwrap(), [true]);
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.num("alertFreeGb"), Some(2.0));
+        assert_eq!(saved.num("alertGrowGb"), Some(3.0));
+        assert_eq!(saved.bool("alertDailyScan"), Some(true));
+
+        sp.draft.set("alertGrowGb", "1");
+        assert!(matches!(sp.save(), settings_page::Outcome::Saved(_)));
+        assert_eq!(*calls.lock().unwrap(), [true], "threshold-only changes use the existing task");
+
+        sp.draft.set("alertLow", "0");
+        assert!(matches!(sp.save(), settings_page::Outcome::Saved(_)));
+        sp.draft.set("alertGrowth", "0");
+        assert!(matches!(sp.save(), settings_page::Outcome::Saved(_)));
+        assert_eq!(*calls.lock().unwrap(), [true, true, false]);
+        assert_eq!(Settings::load_from(&file).bool("alertGrowth"), Some(false));
+        assert!(sp.note().is_some_and(|(note, bad)| bad && note.contains("Windows couldn't remove the alert task")));
+
+        sp.draft.writer = n.draft_writer_with(|_| Err(std::io::Error::other("fixture write failed")), SETTINGS_FLUSH);
+        sp.draft.set("alertGrowth", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert_eq!(*calls.lock().unwrap(), [true, true, false]);
+        assert_eq!(Settings::load_from(&file).bool("alertGrowth"), Some(false));
+    }
+
+    #[test]
+    fn alert_settings_apply_the_task_after_a_late_save() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-alert-late-save").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let (post, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        let (scheduled, calls) = std::sync::mpsc::channel();
+        n.alert_task = alert_task::Task::fixture(move |on| {
+            scheduled.send(on).unwrap();
+            false
+        });
+        let (open, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("alertGrowth", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(calls.try_recv().is_err());
+        open.send(()).unwrap();
+        assert!(calls.recv_timeout(SETTINGS_FLUSH).unwrap());
+        let Msg::SettingsSavedLate(attempt, written, _) = inbox.recv_timeout(SETTINGS_FLUSH).unwrap() else {
+            panic!("expected the late settings save");
+        };
+        sp.late_saved(attempt, &written, false);
+        assert_eq!(Settings::load_from(&file).bool("alertGrowth"), Some(true));
+        assert!(sp.note().is_some_and(|(note, bad)| bad && note.contains("Windows couldn't schedule the alert task")));
     }
 
     /// Options > Sizes in GB is still waiting in the window's writer when Settings' Save of KB is

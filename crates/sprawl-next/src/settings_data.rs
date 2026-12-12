@@ -78,6 +78,8 @@ pub struct Env {
     /// What adds, removes and reads that entry: [`MenuIo::NONE`] (touches nothing) but in the
     /// window `main` makes.
     pub menu: MenuIo,
+    /// The task registration result shared with startup and the Settings writer.
+    pub(crate) alert_task: crate::alert_task::Task,
     /// Community cleaners are fetched.
     pub community: Option<bool>,
     /// The AI provider as saved.
@@ -132,6 +134,7 @@ impl Env {
             admin_io: AdminIo::NONE,
             explorer: false,
             menu: MenuIo::NONE,
+            alert_task: crate::alert_task::Task::default(),
             community: Some(false),
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
             has_key: false,
@@ -547,7 +550,6 @@ pub fn is_admin(key: &str) -> bool {
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
-        || is_alert(key)
         || key == "searchColumns"
 }
 
@@ -558,15 +560,9 @@ pub fn left_out(key: &str) -> bool {
     key == "searchColumns"
 }
 
-/// The alert settings: held and shown, but nothing acts on them until Sprawl 2.1.
-pub fn is_alert(key: &str) -> bool {
-    matches!(key, "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan")
-}
-
 /// Why a setting is fixed, in the words its row gives.
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
-        k if is_alert(k) => sprawl_shell::later::ALERTS_KEPT,
         k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
@@ -942,7 +938,7 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: the alerts, community
+    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: community
     /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
     /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
     /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor

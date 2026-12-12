@@ -87,7 +87,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - PR 52 (2.0 blockers), for 2.1:
   - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`), Options > Setup Wizard... (`menus.rs:244`), and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
-  - Restore preference defaults leaves the settings that return in 2.1 as saved (alerts, `communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup`, the three `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Its bar says so. Reset them too once they are wired again.
+  - Restore preference defaults leaves the settings that return in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup`, the three `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Its bar says so. Reset them too once they are wired again.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
@@ -105,3 +105,4 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
   - A release receipt tying the commit to the manifest's digest (today `commit.txt` holds the commit alone).
   - `check_program`: parse the PE resource directory and import table properly, instead of searching the bytes for the version strings and `MddBootstrapInitialize`.
   - Tests: give the clean-up log its own folder in tests (a seam over `cleanup_logic`'s log directory), so no test can write or prune the real `%LOCALAPPDATA%\Sprawl\Cleanup logs`.
+- Batch 20 release verification. In a disposable Windows account, upgrade a 1.0.16 install that already has alerts enabled and verify that its existing task still launches `sprawl.exe --check`. Verify click, dismissal and timeout of the Windows notification, then turn off both alerts and confirm the task is removed. Automated tests inject task registration and notification display.

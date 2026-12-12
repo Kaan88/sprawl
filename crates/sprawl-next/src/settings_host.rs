@@ -339,6 +339,7 @@ impl Next {
         // (the registry's only in the window `main` makes)
         env.menu = self.explorer_menu;
         env.explorer = (self.explorer_menu.installed)();
+        env.alert_task = self.alert_task.clone();
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();
