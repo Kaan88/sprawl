@@ -2,7 +2,7 @@ use std::{cmp::Ordering, collections::{BTreeMap, HashMap, HashSet}, ffi::{OsStr,
 
 use sprawl_shell::{clipboard::copy_search_paths, drives::{drive_root, VolumeStamp}, shellmenu::Shown};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RowPath {
     path: PathBuf,
     volume: Option<VolumeStamp>,

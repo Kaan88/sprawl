@@ -163,10 +163,10 @@ fn stop_and_close_waits_for_cipher_and_requires_review_of_leftover_scratch() {
     assert_eq!(n.page.deleting.card_words().unwrap().0, "Stopping cipher...");
     assert!(n.delete_hold_close(&mut |_, _, _| true));
     assert!(n.delete_hold_close(&mut |_, _, _| panic!("asked again while stopping")));
-    assert!(!n.delete_background(), "must wait for the worker");
+    assert!(!n.delete_background().0, "must wait for the worker");
     release.send(()).unwrap();
     woke.recv_timeout(WAIT).unwrap();
-    assert!(!n.delete_background(), "must show the result first");
+    assert!(!n.delete_background().0, "must show the result first");
     assert!(!n.page.deleting.card() && !shared.borrow().flow.file_op);
     assert!(matches!(n.page.deleting.modals.front(), Some(Modal::WipeResult { title: "Free space wiping stopped", close: true, .. })));
     assert!(scratch.join("fixture").is_file());
@@ -197,7 +197,7 @@ fn clean_completion_and_uncertain_worker_outcomes_are_reported() {
             assert!(n.delete_hold_close(&mut |_, _, _| true));
             assert!(stop.load(Ordering::Relaxed));
         }
-        assert_eq!(n.delete_background(), close_after && title.is_none());
+        assert_eq!(n.delete_background().0, close_after && title.is_none());
         assert!(!n.page.deleting.card());
         if let Some(expected) = title {
             let Some(Modal::WipeResult { title, close, .. }) = n.page.deleting.modals.front() else { panic!("missing result") };
@@ -330,7 +330,7 @@ fn a_pending_cipher_job_keeps_write_commands_blocked_until_its_pin_is_released()
     let pin = Arc::new(CleanupWake { wake: Arc::new(|| {}), mount_cleanup: Default::default() });
     n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Arc::downgrade(&pin), pending: None, mount_cleanup: Default::default() });
     tx.send(Wiped { outcome: Outcome { tool_unconfirmed: true, ..Default::default() }, ok: false, left_before_start: false, scratch_left: None }).unwrap();
-    assert!(!n.delete_background());
+    assert!(!n.delete_background().0);
     assert!(n.page.deleting.card() && n.update_busy());
     assert!(n.page.deleting.card_words().unwrap().0.contains("Waiting for Windows"));
     assert!(n.delete_hold_close(&mut |_, _, button| {
@@ -338,7 +338,7 @@ fn a_pending_cipher_job_keeps_write_commands_blocked_until_its_pin_is_released()
         false
     }));
     drop(pin);
-    assert!(!n.delete_background(), "the result must be read before closing");
+    assert!(!n.delete_background().0, "the result must be read before closing");
     assert!(!n.update_busy());
     assert!(matches!(n.page.deleting.modals.front(), Some(Modal::WipeResult { close: true, .. })));
 }
@@ -351,13 +351,13 @@ fn a_late_detach_error_is_shown_before_a_requested_close() {
     let pin = Arc::new(CleanupWake { wake: Arc::new(|| {}), mount_cleanup: mount_cleanup.clone() });
     n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Arc::downgrade(&pin), pending: None, mount_cleanup: mount_cleanup.clone() });
     tx.send(Wiped { outcome: Outcome::default(), ok: true, left_before_start: false, scratch_left: None }).unwrap();
-    assert!(!n.delete_background());
+    assert!(!n.delete_background().0);
     assert!(n.page.deleting.modals.is_empty());
 
     let note = "Windows couldn't detach Sprawl's fixture volume.";
     mount_cleanup.fixture_note(note.into());
     drop(pin);
-    assert!(!n.delete_background(), "the late detach error must hold the close");
+    assert!(!n.delete_background().0, "the late detach error must hold the close");
     assert!(matches!(n.page.deleting.modals.front(), Some(Modal::WipeResult { text, close: true, .. }) if text.contains(note)));
     assert!(answer(&mut n, Btn::Yes));
     assert!(mount_cleanup.take_note().is_none());

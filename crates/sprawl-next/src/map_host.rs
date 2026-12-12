@@ -610,7 +610,12 @@ impl Next {
     pub(crate) fn map_row_target(&self, n: usize) -> Option<Target> {
         let tree = self.page.map.tree()?;
         tree.nodes.get(n)?;
-        let surface = if self.page.on_search() { Surface::Search } else { Surface::Tree };
+        let surface = match self.page.tab {
+            page::TREE_TAB => Surface::Tree,
+            page::FILES_TAB => Surface::Files,
+            page::SEARCH_TAB => Surface::Search,
+            _ => Surface::Other,
+        };
         let mut target = self.view_target(surface, vec![tree.path_of(n)], 1, true);
         target.tile = Some(crate::rowmenu::MapTile { tree: tree.clone(), node: n });
         Some(target)
@@ -1193,6 +1198,16 @@ mod tests {
         assert_ne!(lookup, 2, "the path lookup cannot distinguish case variants");
         let target = n.map_row_target(2).unwrap();
         assert_eq!(n.resolve_row(crate::RowCmd::MapHere, target), crate::RowRun::MapHere(2));
+    }
+
+    #[test]
+    fn about_map_tile_does_not_offer_overwrite() {
+        let (mut n, _) = search_map_window(Mode::Galaxy);
+        n.page.tab = page::ABOUT_TAB;
+        let target = n.map_row_target(1).unwrap();
+        assert!(!target.surface.can_overwrite());
+        n.overwrite_row_menu(target);
+        assert!(!n.page.deleting.modal());
     }
 
     struct MapClicks {
