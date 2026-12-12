@@ -791,6 +791,10 @@ impl Page {
     /// and a row menu open on rows closes: a view's rows are of the old tree, and Search's results
     /// of the places the old tree was one of.
     pub fn tree_changed(&mut self) {
+        self.publish_tree(false);
+    }
+
+    pub(crate) fn publish_tree(&mut self, patched: bool) {
         self.row_menu = None;
         self.search_lens = None;
         let shown = self.shown_tree().cloned();
@@ -798,7 +802,11 @@ impl Page {
         self.map.filter = self.filtered.as_ref().map(|(filter, _)| filter.clone()).unwrap_or_default();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
-                body.tree_changed(shown.as_ref());
+                if patched {
+                    body.tree_patched(shown.as_ref());
+                } else {
+                    body.tree_changed(shown.as_ref());
+                }
             }
         }
     }

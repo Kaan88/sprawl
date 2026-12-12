@@ -594,16 +594,17 @@ mod tests {
         let hits = find::search(&n.page.places, "ext:bin", Default::default(), n.page.sort(), 1, &AtomicBool::new(false)).unwrap();
         assert!(n.page.set_hits(hits, 1));
         let old = n.page.search_selection(n.page.hits.rows.clone());
-        n.page.places_changed();
-        n.delete_search_rows(&old, true);
-        assert!(!n.page.deleting.checking());
-        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("results changed")));
         let hits = find::search(&n.page.places, "ext:bin", Default::default(), n.page.sort(), 2, &AtomicBool::new(false)).unwrap();
         assert!(n.page.set_hits(find::Hits { place_gen: n.page.place_gen, ..hits }, 2));
         assert_eq!(n.page.hits.rows, old.rows, "row numbers can be reused by the next answer");
-        n.delete_search_rows(&old, true);
-        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("results changed")));
-        assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
+        let current = n.page.search_selection(old.rows.clone());
+        assert_eq!(n.page.search_mutation_refusal(&current), None, "the current answer is actionable");
+        for selection in [old, SearchRows { place_gen: current.place_gen.wrapping_sub(1), ..current.clone() }, SearchRows { scan_id: current.scan_id.wrapping_sub(1), ..current }] {
+            n.page.said = None;
+            n.delete_search_rows(&selection, true);
+            assert!(n.page.said.as_deref().is_some_and(|s| s.contains("results changed")), "{selection:?}");
+            assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
+        }
     }
 
     /// Results from another drive or a saved scan (here: a place that isn't the scan on screen)

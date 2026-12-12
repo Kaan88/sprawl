@@ -2495,7 +2495,7 @@ impl Next {
         }
         if !rescans.is_empty() {
             // A clean-up's observation supersedes any shell rereads still in flight.
-            self.page.rereads.supersede();
+            self.page.rereads.supersede(Instant::now());
             self.apply_rescans(&rescans);
         }
         close
@@ -2523,9 +2523,13 @@ impl Next {
         if !sprawl_shell::tree_edit::apply_rescans(&mut t, rescans) {
             return;
         }
+        self.publish_rescanned_tree(t);
+    }
+
+    fn publish_rescanned_tree(&mut self, t: Tree) {
         self.page.tree = Some(Arc::new(t));
+        self.page.rereads.unpublished_patch = true;
         if self.page.filtered.is_some() || self.page.filtering.is_some() {
-            self.page.rereads.unpublished_patch = true;
             self.apply_filter(true);
         } else {
             self.tree_changed();
@@ -2690,7 +2694,7 @@ impl Next {
             return None;
         }
         let proxy = self.proxy.clone()?;
-        self.page.rereads.supersede();
+        self.page.rereads.supersede(Instant::now());
         self.scan_gen += 1;
         self.scan_skips.clear();
         self.csv_saved = None;
@@ -3096,9 +3100,9 @@ impl Next {
     }
 
     fn tree_changed(&mut self) {
-        self.page.rereads.unpublished_patch = false;
+        let patched = std::mem::take(&mut self.page.rereads.unpublished_patch);
         self.clear_mutation_wait_note();
-        self.page.tree_changed();
+        self.page.publish_tree(patched);
         self.read_scan_place();
     }
 
@@ -3268,7 +3272,9 @@ impl Next {
     fn apply_filter(&mut self, again: bool) {
         let pattern = self.page.filter.text().trim().to_string();
         let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
-        match filter_step(&pattern, shown, self.page.filtering.as_deref(), again) {
+        let busy = self.page.filtering.as_deref();
+        let again = again || (self.page.rereads.unpublished_patch && busy != Some(pattern.as_str()));
+        match filter_step(&pattern, shown, busy, again) {
             FilterStep::Nothing if pattern.is_empty() => {
                 // a filter being made or a new scan held for one the box no longer asks for:
                 // the whole scan is shown, and the status line says so again

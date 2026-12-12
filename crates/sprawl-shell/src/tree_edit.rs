@@ -3,17 +3,14 @@
 //! follow. Copied from the WinUI front end's `commands.rs` (`detach`, `replace_branch` and the
 //! whole-tree part of `apply_rescans`), adapted for the port's scan representation.
 
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 use sprawl_core::{Tree, ROOT};
 
 /// Compare reachable rows and their volume evidence before replacing a branch. The scanners
 /// may enumerate the same children in different orders. A branch root keeps its existing name.
 pub fn branch_matches(tree: &Tree, node: usize, path: &Path, sub: &Tree) -> bool {
-    let root = crate::search_places::norm(path);
-    let volume_roots = tree.volumes.iter().chain(&sub.volumes).map(|(p, _)| p.as_path())
-        .filter(|p| crate::search_places::within(&crate::search_places::norm(p), &root));
-    if std::iter::once(path).chain(volume_roots).any(|p| tree.volume_of(p) != sub.volume_of(p)) {
+    if !matching_volumes(tree, path, sub) {
         return false;
     }
 
@@ -40,6 +37,22 @@ pub fn branch_matches(tree: &Tree, node: usize, path: &Path, sub: &Tree) -> bool
         }
     }
     true
+}
+
+fn matching_volumes(tree: &Tree, path: &Path, sub: &Tree) -> bool {
+    let parts = |path: &Path| path.components().map(|p| p.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let normalized = |tree: &Tree| -> BTreeMap<_, _> {
+        tree.volumes.iter().map(|(path, serial)| (parts(path), *serial)).collect()
+    };
+    let root = parts(path);
+    let old = normalized(tree);
+    let new = normalized(sub);
+    let volume = |roots: &BTreeMap<Vec<String>, u64>, at: &[String]| {
+        (0..=at.len()).rev().find_map(|len| roots.get(&at[..len]).copied())
+            .filter(|&serial| serial != sprawl_core::UNKNOWN_VOLUME)
+    };
+    let descendants = old.keys().chain(new.keys()).filter(|parts| parts.starts_with(&root));
+    std::iter::once(&root).chain(descendants).all(|at| volume(&old, at) == volume(&new, at))
 }
 
 /// Take node `n` out of the tree after it was deleted: its totals come off every parent and the
@@ -115,6 +128,15 @@ pub fn replace_branch(t: &mut Tree, n: usize, sub: &Tree) {
     t.replace_volumes(&at, &sub.volumes);
 }
 
+/// Reattach a path explicitly observed after an earlier patch removed it. The caller supplies
+/// its exact live parent so a miss under a differently cased path cannot add a spurious node.
+pub fn insert_branch(t: &mut Tree, parent: usize, name: &str, sub: &Tree) {
+    let node = t.nodes.len();
+    t.nodes.push(sprawl_core::Node { name: name.into(), parent: Some(parent), ..Default::default() });
+    t.nodes[parent].children.push(node);
+    replace_branch(t, node, sub);
+}
+
 /// After a clean-up: each path as it is now (a fresh scan of it, or None when it is gone) goes
 /// into the whole scan `t` (never a filtered view of it: that is made again from this). True
 /// when anything changed.
@@ -153,6 +175,18 @@ pub fn alive(t: &Tree, mut n: usize) -> bool {
 mod tests {
     use super::*;
     use sprawl_core::Node;
+
+    #[test]
+    fn rereview_equivalence_detects_a_nested_volume_override_with_forward_slashes() {
+        let mut whole = tree();
+        let mut reread = whole.clone();
+        let root = whole.path_of(ROOT);
+        whole.volumes = vec![(root.clone(), 1), (PathBuf::from("C:/Fixture/cache"), 2)];
+        reread.volumes = vec![(root.clone(), 1)];
+        assert!(!branch_matches(&whole, ROOT, &root, &reread));
+        reread.volumes.push((root.join("cache"), 2));
+        assert!(branch_matches(&whole, ROOT, &root, &reread));
+    }
 
     #[test]
     fn review57_replacing_a_file_with_a_folder_and_back_counts_the_folder_only_in_ancestors() {

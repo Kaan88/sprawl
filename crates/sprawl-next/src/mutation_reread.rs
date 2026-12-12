@@ -27,17 +27,36 @@ const APPROXIMATE_STALE: &str = "Scan results may be out of date and totals are 
 pub(crate) struct Rereads {
     queued: Vec<Work>,
     running: Option<(Work, Receiver<Vec<Read>>)>,
+    fences: Vec<(Instant, Area)>,
     stale_scan: bool,
     approximate: bool,
     pub(crate) unpublished_patch: bool,
     changed_areas: BTreeMap<String, Instant>,
+    changed_anywhere: Option<Instant>,
+}
+
+enum Area {
+    Paths(Vec<String>),
+    Anywhere,
+}
+
+impl Area {
+    fn overlaps(&self, root: &str) -> bool {
+        match self {
+            Self::Paths(paths) => paths.iter().any(|path| overlaps(path, root)),
+            Self::Anywhere => true,
+        }
+    }
+
+    fn names(&self, path: &Path) -> bool {
+        matches!(self, Self::Paths(paths) if paths.contains(&search_places::norm(path)))
+    }
 }
 
 struct Work {
     scan: u64,
     targets: Vec<RowPath>,
-    areas: Vec<String>,
-    publish: bool,
+    area: Area,
     due: Instant,
     again: bool,
 }
@@ -56,48 +75,62 @@ enum Read {
 
 impl Rereads {
     fn busy(&self) -> bool {
-        self.pending().any(|work| work.publish)
+        !self.queued.is_empty() || self.running.is_some()
     }
 
     fn pending(&self) -> impl Iterator<Item = &Work> {
         self.queued.iter().chain(self.running.iter().map(|(work, _)| work))
     }
 
-    fn enqueue(&mut self, now: Instant, scan: u64, targets: Vec<RowPath>, areas: Vec<String>) {
-        let publish = !targets.is_empty();
-        if publish || !areas.is_empty() {
-            self.queued.push(Work { scan, targets, areas, publish, due: now + FIRST, again: true });
+    fn enqueue(&mut self, now: Instant, scan: u64, targets: Vec<RowPath>, area: Area) {
+        if !targets.is_empty() {
+            self.queued.push(Work { scan, targets, area, due: now + FIRST, again: true });
+        } else if !matches!(&area, Area::Paths(paths) if paths.is_empty()) {
+            self.fences.push((now + FIRST + AGAIN, area));
         }
     }
 
     /// A replacement scan or cleanup supersedes the patches. Keep the pending areas fenced
     /// through the final round even if the scan that owned them has been replaced.
-    pub(crate) fn supersede(&mut self) {
+    pub(crate) fn supersede(&mut self, now: Instant) {
         self.stale_scan |= self.busy();
-        for work in self.queued.iter_mut().chain(self.running.iter_mut().map(|(work, _)| work)) {
-            work.publish = false;
-        }
+        // Dropping the receiver lets other drives proceed even if Windows is still inside
+        // the old read. Its affected area keeps the rest of the observation window.
+        let running = self.running.take().map(|(mut work, _)| {
+            // An abandoned in-flight round supplied no final observation.
+            work.again = true;
+            work
+        });
+        self.fences.extend(self.queued.drain(..).chain(running).map(|work| {
+            let last = work.due.max(now) + if work.again { AGAIN } else { Duration::ZERO };
+            (last, work.area)
+        }));
     }
 
     pub(crate) fn scan_replaced(&mut self, roots: &[String], began: Instant) {
-        self.supersede();
+        self.supersede(Instant::now());
         self.unpublished_patch = false;
         self.approximate = false;
         self.stale_scan = roots.iter().any(|root| self.overlaps_change(root, Some(began)));
     }
 
-    fn mark_changed(&mut self, areas: &[String], when: Instant) {
-        for area in areas {
+    fn mark_changed(&mut self, area: &Area, when: Instant) {
+        let Area::Paths(paths) = area else {
+            self.changed_anywhere = self.changed_anywhere.max(Some(when));
+            return;
+        };
+        for area in paths {
             let time = self.changed_areas.entry(area.clone()).or_insert(when);
             *time = (*time).max(when);
         }
     }
 
     fn overlaps_change(&self, root: &str, read_since: Option<Instant>) -> bool {
-        self.pending().any(|work| work.areas.iter().any(|area| overlaps(area, root)))
-            || self.changed_areas.iter().any(|(area, when)| {
-                read_since.is_none_or(|started| started <= *when) && overlaps(area, root)
-            })
+        let older = |when: Instant| read_since.is_none_or(|started| started <= when);
+        self.changed_anywhere.is_some_and(older)
+            || self.pending().any(|work| work.area.overlaps(root))
+            || self.fences.iter().any(|(_, area)| area.overlaps(root))
+            || self.changed_areas.iter().any(|(area, when)| older(*when) && overlaps(area, root))
     }
 
     fn stale_place(&self, place: &Place) -> bool {
@@ -133,7 +166,16 @@ impl Rereads {
     }
 
     fn next_wake(&self, now: Instant) -> Option<Instant> {
-        if self.running.is_some() { Some(now + POLL) } else { self.queued.iter().map(|work| work.due).min() }
+        let read = if self.running.is_some() { Some(now + POLL) } else { self.queued.iter().map(|work| work.due).min() };
+        read.into_iter().chain(self.fences.iter().map(|(due, _)| *due)).min()
+    }
+
+    fn finish_fences(&mut self, now: Instant) -> bool {
+        let due: Vec<_> = self.fences.extract_if(.., |(due, _)| *due <= now).collect();
+        for (deadline, area) in &due {
+            self.mark_changed(area, *deadline);
+        }
+        !due.is_empty()
     }
 
     fn start_due(&mut self, now: Instant) {
@@ -143,16 +185,12 @@ impl Rereads {
         let Some((idx, _)) = self.queued.iter().enumerate().min_by_key(|(_, work)| work.due).filter(|(_, work)| work.due <= now) else { return };
         let work = self.queued.remove(idx);
         let (tx, rx) = mpsc::channel();
-        if work.publish {
-            let targets = work.targets.clone();
-            // One round at a time, so a slower observation cannot undo a later one.
-            let _ = std::thread::Builder::new().spawn(move || {
-                let reads = targets.iter().map(|row| read_verified(row, drives::volume_stamp, read_now)).collect();
-                let _ = tx.send(reads);
-            });
-        } else {
-            let _ = tx.send(Vec::new());
-        }
+        let targets = work.targets.clone();
+        // One live worker, so a slower observation cannot undo a later one.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let reads = targets.iter().map(|row| read_verified(row, drives::volume_stamp, read_now)).collect();
+            let _ = tx.send(reads);
+        });
         self.running = Some((work, rx));
     }
 
@@ -164,7 +202,7 @@ impl Rereads {
             Ok(reads) => Some(reads),
         };
         let (mut work, _) = self.running.take().unwrap();
-        let paths = work.targets.iter().filter(|_| work.publish).map(|row| row.named_path().to_path_buf());
+        let paths = work.targets.iter().map(|row| row.named_path().to_path_buf());
         let results: Vec<_> = match answer {
             Some(reads) => paths.zip(reads).collect(),
             None => paths.map(|path| (path, Read::Unknown)).collect(),
@@ -177,11 +215,11 @@ impl Rereads {
         } else {
             // Any independent read started during the observation window may have missed a
             // late shell effect. A fresh read has to start after the final observation.
-            self.mark_changed(&work.areas, now);
+            self.mark_changed(&work.area, now);
             // A missing containing folder may have moved beside its old path, outside the
             // branch we just read. Removing its old rows cannot establish the new totals.
-            self.stale_scan |= work.publish && round.results.iter().any(|(path, read)| {
-                matches!(read, Read::Gone) && work.areas.contains(&search_places::norm(path))
+            self.stale_scan |= round.results.iter().any(|(path, read)| {
+                matches!(read, Read::Gone) && work.area.names(path)
             });
         }
         Some(round)
@@ -190,6 +228,12 @@ impl Rereads {
 
 fn overlaps(a: &str, b: &str) -> bool {
     search_places::within(a, b) || search_places::within(b, a)
+}
+
+/// For these canonical verbs the row or its parent is the expected scope. Other verbs may
+/// use clipboard sources, different destinations, or extension-defined side effects.
+fn shell_may_change_elsewhere(verb: &str) -> bool {
+    !["delete", "properties"].iter().any(|name| verb.eq_ignore_ascii_case(name))
 }
 
 fn read_verified(row: &RowPath, mut stamp: impl FnMut(&Path) -> Option<drives::VolumeStamp>, read: impl FnOnce(&Path) -> Read) -> Read {
@@ -232,20 +276,30 @@ fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
 
 impl Next {
     pub(super) fn reread_after_shell_verb(&mut self, cx: &mut Cx<'_, Msg>, scan: u64, row: &RowPath, on_scan: bool, verb: &str) {
+        let (targets, area, uncertain) = self.shell_change(scan, row, on_scan, verb);
+        if shell_may_change_elsewhere(verb) {
+            self.record_mutation_area(Instant::now(), targets, Area::Anywhere, self.page.tree.is_some());
+            self.watch_mutation_rereads(cx);
+        } else {
+            self.reread_after_mutation(cx, scan, targets, &[area], uncertain);
+        }
+    }
+
+    fn shell_change(&self, scan: u64, row: &RowPath, on_scan: bool, verb: &str) -> (Vec<RowPath>, PathBuf, bool) {
         let path = row.named_path();
         let area = path.parent().filter(|p| p.is_absolute()).unwrap_or(path);
         let mut targets = Vec::new();
-        let mut uncertain = false;
+        let mut uncertain = shell_may_change_elsewhere(verb);
         if on_scan && scan == self.page.scan_id {
             match self.page.tree.as_ref().and_then(|tree| shell_target(tree, path)) {
                 Some((target, bounded)) => {
                     targets.push(row.at(&target));
-                    uncertain = bounded || ["", "cut", "move"].iter().any(|name| verb.eq_ignore_ascii_case(name));
+                    uncertain |= bounded;
                 }
                 None => uncertain = true,
             }
         }
-        self.reread_after_mutation(cx, scan, targets, &[area.to_path_buf()], uncertain);
+        (targets, area.to_path_buf(), uncertain)
     }
 
     /// Queue branch patches for this scan, and mark overlapping older Search indexes stale.
@@ -262,13 +316,17 @@ impl Next {
     }
 
     fn record_mutation(&mut self, now: Instant, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
-        let areas: Vec<_> = areas.iter().map(|area| search_places::norm(area)).collect();
+        let area = Area::Paths(areas.iter().map(|area| search_places::norm(area)).collect());
+        self.record_mutation_area(now, targets, area, uncertain);
+    }
+
+    fn record_mutation_area(&mut self, now: Instant, targets: Vec<RowPath>, area: Area, uncertain: bool) {
         let uncovered = targets.is_empty() && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| {
-            areas.iter().any(|area| overlaps(area, root))
+            area.overlaps(root)
         });
         self.page.rereads.stale_scan |= uncertain || uncovered;
-        self.page.rereads.mark_changed(&areas, now);
-        self.page.rereads.enqueue(now, self.page.scan_id, targets, areas);
+        self.page.rereads.mark_changed(&area, now);
+        self.page.rereads.enqueue(now, self.page.scan_id, targets, area);
         self.page.touch();
     }
 
@@ -279,11 +337,14 @@ impl Next {
     }
 
     pub(super) fn poll_mutation_rereads(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now = Instant::now();
         if self.page.rereads.busy() && self.file_op_refusal(crate::advisor_page::WHY_MENU_BUSY).is_some() {
-            self.page.rereads.supersede();
+            self.page.rereads.supersede(now);
             self.page.touch();
         }
-        let now = cx.now();
+        if self.page.rereads.finish_fences(now) {
+            self.page.touch();
+        }
         if let Some(round) = self.page.rereads.take_ready(now) {
             self.apply_mutation_round(round);
         }
@@ -303,33 +364,50 @@ impl Next {
             return;
         }
         let Some(tree) = self.page.tree.as_ref() else { return };
-        let mut patches = Vec::new();
+        let mut staged: Option<Tree> = None;
+        let mut equivalent = false;
         let mixed_scan = tree.method != sprawl_core::ScanMethod::Walk || tree.root_path == Path::new(sprawl_core::MULTIPLE);
         for (path, result) in round.results {
-            let existing = sprawl_advisor::find_path(tree, &path);
-            if existing.is_some_and(|n| tree.path_of(n) != path) {
+            let current = staged.as_ref().unwrap_or(tree);
+            let existing = sprawl_advisor::find_path(current, &path);
+            if existing.is_some_and(|n| current.path_of(n) != path) {
                 self.page.rereads.stale_scan |= round.last;
                 continue;
             }
             match (existing, result) {
+                (Some(n), Read::Present(sub)) if sprawl_shell::tree_edit::branch_matches(current, n, &path, &sub) => {
+                    equivalent = true;
+                }
                 (Some(n), Read::Present(sub)) => {
-                    if !sprawl_shell::tree_edit::branch_matches(tree, n, &path, &sub) {
-                        // A standalone file read estimates allocation even when the previous
-                        // walk had the real allocation from the parent directory's listing.
+                    // A standalone file read estimates allocation even when the previous
+                    // walk had the real allocation from the parent directory's listing.
+                    self.page.rereads.approximate |= mixed_scan || tree.method != sub.method || !sub.nodes[ROOT].is_dir;
+                    sprawl_shell::tree_edit::replace_branch(staged.get_or_insert_with(|| (**tree).clone()), n, &sub);
+                }
+                (None, Read::Present(sub)) if staged.is_some() => {
+                    // A later read can find a child that the earlier parent observation had
+                    // removed. Restore it only below its exact, still-present parent.
+                    let parent = path.parent().and_then(|p| sprawl_advisor::find_path(current, p).filter(|&n| current.path_of(n) == p));
+                    if let (Some(parent), Some(name)) = (parent, path.file_name().and_then(|name| name.to_str())) {
                         self.page.rereads.approximate |= mixed_scan || tree.method != sub.method || !sub.nodes[ROOT].is_dir;
-                        patches.push((path, Some(sub)));
+                        sprawl_shell::tree_edit::insert_branch(staged.as_mut().unwrap(), parent, name, &sub);
+                    } else {
+                        self.page.rereads.stale_scan |= round.last;
                     }
                 }
                 (Some(n), Read::Gone) if n != ROOT => {
                     self.page.rereads.approximate |= mixed_scan;
-                    patches.push((path, None));
+                    sprawl_shell::tree_edit::detach(staged.get_or_insert_with(|| (**tree).clone()), n);
                 }
                 (None, Read::Gone) => {} // An earlier round may already have removed it.
                 _ => self.page.rereads.stale_scan |= round.last,
             }
         }
-        if !patches.is_empty() {
-            self.apply_rescans(&patches);
+        if let Some(tree) = staged {
+            self.publish_rescanned_tree(tree);
+        } else if round.last && equivalent && !self.page.rereads.unpublished_patch && !self.page.ui.reads.dates.is_empty() {
+            // Creation and access times are read on demand and aren't stored in the tree.
+            self.search();
         }
         self.page.touch();
     }
@@ -340,6 +418,106 @@ mod tests {
     use super::*;
     use crate::{find, header::Scanned, listing::tests::tree_of, Poster};
     use std::sync::Arc;
+
+    #[test]
+    fn rereview_reverting_to_the_shown_filter_rebuilds_it_after_a_patch() {
+        let (mut n, _) = crate::tests::dispatching();
+        let base = Arc::new(tree_of(&[("a.bin", 0, 8, false), ("b.txt", 0, 4, false)]));
+        n.page.tree = Some(base.clone());
+        n.page.filtered = Some(("*.bin".into(), Arc::new(sprawl_core::filter_tree(&base, "*.bin"))));
+        n.page.filter.field_mut().set_text("*.txt");
+        n.apply_filter(false);
+        n.apply_rescans(&[(base.path_of(1), None)]);
+        let patched = n.page.tree.clone().unwrap();
+        n.page.filter.field_mut().set_text("*.bin");
+        n.filtered("*.txt".into(), patched.clone(), sprawl_core::filter_tree(&patched, "*.txt"));
+        assert_eq!(n.page.filtering.as_deref(), Some("*.bin"));
+        n.filtered("*.bin".into(), patched.clone(), sprawl_core::filter_tree(&patched, "*.bin"));
+        assert_eq!(n.page.shown_tree().unwrap().nodes[ROOT].size, 0);
+        assert_eq!(n.page.rereads.scan_refusal(), None);
+    }
+
+    #[test]
+    fn rereview_obsolete_held_worker_does_not_block_the_next_drives_rereads() {
+        let now = Instant::now();
+        let mut rereads = Rereads::default();
+        rereads.enqueue(now, 1, vec![RowPath::new(r"D:\old".into(), None)], Area::Paths(vec![r"d:\old".into()]));
+        let (hold, rx) = mpsc::channel();
+        rereads.running = Some((rereads.queued.remove(0), rx));
+        rereads.scan_replaced(&[r"e:\current".into()], now + FIRST);
+        assert_eq!(rereads.scan_refusal(), None);
+        assert!(rereads.overlaps_change(r"d:\old", Some(now + FIRST)));
+        rereads.enqueue(now + FIRST, 2, vec![RowPath::new(r"E:\current".into(), None)], Area::Paths(vec![r"e:\current".into()]));
+        rereads.start_due(now + FIRST * 2);
+        assert_eq!(rereads.running.as_ref().map(|(work, _)| work.scan), Some(2));
+        assert!(hold.send(vec![Read::Gone]).is_err(), "the old receiver is detached");
+    }
+
+    #[test]
+    fn rereview_abandoned_final_worker_fences_only_its_area() {
+        let mut rereads = Rereads::default();
+        let now = Instant::now();
+        let cancelled = now + FIRST + AGAIN;
+        let (held, rx) = mpsc::channel();
+        rereads.running = Some((Work {
+            scan: 1, targets: vec![RowPath::new(r"D:\old".into(), None)], area: Area::Paths(vec![r"d:\old".into()]),
+            due: cancelled, again: false,
+        }, rx));
+        rereads.supersede(cancelled);
+        assert!(held.send(vec![Read::Gone]).is_err());
+        let new_read = cancelled + POLL;
+        assert!(!rereads.overlaps_change(r"e:\fresh", Some(new_read)));
+        assert!(rereads.overlaps_change(r"d:\old", Some(new_read)), "starting after cancellation is still inside the observation window");
+        assert!(rereads.finish_fences(cancelled + AGAIN));
+        assert!(rereads.overlaps_change(r"d:\old", Some(new_read)), "the final cutoff survives the fence");
+        assert!(!rereads.overlaps_change(r"d:\old", Some(cancelled + AGAIN + POLL)));
+    }
+
+    #[test]
+    fn rereview_an_equivalent_final_observation_reschedules_a_dated_search() {
+        let (mut n, jobs) = crate::tests::dispatching();
+        let tree = Arc::new(tree_of(&[("a.bin", 0, 8, false)]));
+        n.page.tree = Some(tree.clone());
+        n.page.places.push(Arc::new(find::of_scan(tree.clone())));
+        n.page.field.field_mut().set_text("ext:bin dc:today");
+        n.read_box();
+        assert!(!n.page.ui.reads.dates.is_empty());
+        let apply = |n: &mut Next, last| n.apply_mutation_round(Round { scan: 0, results: vec![(tree.path_of(ROOT), Read::Present((*tree).clone()))], last });
+        apply(&mut n, false);
+        assert!(jobs.try_recv().is_err());
+        apply(&mut n, true);
+        assert!(!jobs.try_recv().expect("the date query is run again").dates.is_empty());
+        assert!(Arc::ptr_eq(n.page.tree.as_ref().unwrap(), &tree));
+    }
+
+    #[test]
+    fn rereview_overlapping_observations_use_the_staged_tree() {
+        let (mut n, _) = crate::tests::dispatching();
+        let tree = Arc::new(tree_of(&[("folder", 0, 0, true), ("a.bin", 1, 8, false)]));
+        let parent = tree.path_of(1);
+        let file = tree.path_of(2);
+        let mut latest_file = tree_of(&[]);
+        latest_file.root_path = file.clone();
+        latest_file.nodes[ROOT] = tree.nodes[2].clone();
+        for observed in [&[("a.bin", 0, 3, false)][..], &[]] {
+            n.page.tree = Some(tree.clone());
+            let mut older_parent = tree_of(observed);
+            older_parent.root_path = parent.clone();
+            n.apply_mutation_round(Round { scan: 0, results: vec![(parent.clone(), Read::Present(older_parent)), (file.clone(), Read::Present(latest_file.clone()))], last: true });
+            assert_eq!(n.page.tree.as_ref().unwrap().nodes[ROOT].size, 8);
+        }
+    }
+
+    #[test]
+    fn rereview_verbs_that_can_change_other_locations_keep_the_scan_stale() {
+        let (mut n, _) = crate::tests::dispatching();
+        let tree = Arc::new(tree_of(&[("folder", 0, 0, true), ("a.bin", 1, 8, false)]));
+        let row = RowPath::new(tree.path_of(2), None);
+        n.page.tree = Some(tree);
+        assert!(n.shell_change(0, &row, true, "Paste").2);
+        assert!(n.shell_change(0, &row, true, "rename").2);
+        assert!(!n.shell_change(0, &row, true, "properties").2);
+    }
 
     // Deliver a worker observation through the same queue used by the timer.
     fn deliver(n: &mut Next, now: Instant, reads: Vec<Read>) {
@@ -363,25 +541,34 @@ mod tests {
         let mut other = find::of_scan(tree);
         other.scan = false;
         other.read_since = Some(now + FIRST);
-        let while_pending = n.page.rereads.search_refusal([&other].into_iter());
+        assert_eq!(n.page.rereads.search_refusal([&other].into_iter()), Some(STALE_SEARCH));
         let mut unchanged = tree_of(&[]);
         unchanged.nodes[ROOT].is_dir = false;
         unchanged.nodes[ROOT].files = 1;
         unchanged.nodes[ROOT].size = 8;
         unchanged.nodes[ROOT].allocated = 8;
         deliver(&mut n, now + FIRST, vec![Read::Present(unchanged)]);
-        n.record_mutation(now + FIRST + POLL, Vec::new(), std::slice::from_ref(&other.root), false);
-        deliver(&mut n, now + FIRST * 2 + POLL, Vec::new());
         deliver(&mut n, now + FIRST + AGAIN, vec![Read::Gone]);
         assert_eq!(n.page.rereads.search_refusal([&other].into_iter()), Some(STALE_SEARCH), "the old refresh missed the delayed delete");
-        assert_eq!(while_pending, Some(STALE_SEARCH));
         other.read_since = Some(now + FIRST + AGAIN + POLL);
-        assert_eq!(n.page.rereads.search_refusal([&other].into_iter()), Some(STALE_SEARCH), "finishing the first verb keeps the second pending");
-        let second_final = now + FIRST * 2 + POLL + AGAIN;
-        deliver(&mut n, second_final, Vec::new());
-        assert_eq!(n.page.rereads.search_refusal([&other].into_iter()), Some(STALE_SEARCH));
-        other.read_since = Some(second_final + POLL);
         assert_eq!(n.page.rereads.search_refusal([&other].into_iter()), None);
+    }
+
+    #[test]
+    fn rereview_expiring_one_fence_keeps_a_later_overlapping_fence() {
+        let mut rereads = Rereads::default();
+        let now = Instant::now();
+        let first = now + FIRST + AGAIN;
+        let second = first + Duration::from_secs(1);
+        rereads.enqueue(now, 0, Vec::new(), Area::Paths(vec![r"d:\folder".into()]));
+        rereads.enqueue(now + Duration::from_secs(1), 0, Vec::new(), Area::Paths(vec![r"d:\folder\child".into()]));
+        assert!(rereads.finish_fences(first));
+        let between = first + POLL;
+        assert!(rereads.overlaps_change(r"d:\folder", Some(between)));
+        assert!(!rereads.overlaps_change(r"d:\folder\sibling", Some(between)), "neither the expired fence nor the sibling masks this check");
+        assert!(rereads.finish_fences(second));
+        assert!(rereads.overlaps_change(r"d:\folder", Some(between)));
+        assert!(!rereads.overlaps_change(r"d:\folder", Some(second + POLL)));
     }
 
     #[test]
@@ -406,7 +593,7 @@ mod tests {
         n.page.tree = Some(tree.clone());
         let now = Instant::now();
         n.record_mutation(now, vec![RowPath::new(file.clone(), None)], std::slice::from_ref(&root), false);
-        n.page.rereads.supersede();
+        n.page.rereads.supersede(now);
         n.page.scan_id += 1;
         let replacement = Arc::new((*tree).clone());
         n.page.tree = Some(replacement.clone());
@@ -451,8 +638,7 @@ mod tests {
         assert_eq!(n.page.search_mutation_refusal(&mix), Some(STALE_SCAN));
         let other_only = mix.rows.into_iter().filter(|&r| n.page.hits.item(r).is_some_and(|(p, _)| !p.scan)).collect();
         assert_eq!(n.page.search_mutation_refusal(&n.page.search_selection(other_only)), None);
-        deliver(&mut n, now + FIRST, vec![Read::Gone]);
-        deliver(&mut n, now + FIRST + AGAIN, vec![Read::Gone]);
+        assert!(n.page.rereads.finish_fences(now + FIRST + AGAIN));
         assert!(Arc::ptr_eq(n.page.tree.as_ref().unwrap(), &replacement), "late results never patch the replacement");
         let roots = search_places::current_roots(Some(&replacement));
         n.page.rereads.scan_replaced(&roots, now + FIRST);
@@ -606,10 +792,10 @@ mod tests {
         n.page.tree = Some(tree.clone());
         n.page.scan_id = 4;
         let now = Instant::now();
-        n.page.rereads.enqueue(now, 4, vec![RowPath::new(file.clone(), None)], Vec::new());
-        n.page.rereads.supersede();
+        n.page.rereads.enqueue(now, 4, vec![RowPath::new(file.clone(), None)], Area::Paths(Vec::new()));
+        n.page.rereads.supersede(now);
         assert_eq!(n.page.rereads.note([]), Some(STALE_SCAN));
-        assert_eq!(n.page.rereads.next_wake(now), Some(now + FIRST));
+        assert_eq!(n.page.rereads.next_wake(now), Some(now + FIRST + AGAIN));
 
         n.page.scan_id = 5;
         n.page.rereads.scan_replaced(&[], now);
@@ -661,8 +847,7 @@ mod tests {
         let area = tree.path_of(ROOT);
         n.record_mutation(when, Vec::new(), &[area], true);
         assert_eq!(n.page.rereads.scan_refusal(), Some(STALE_SCAN));
-        deliver(&mut n, when + FIRST, Vec::new());
-        deliver(&mut n, when + FIRST + AGAIN, Vec::new());
+        assert!(n.page.rereads.finish_fences(when + FIRST + AGAIN));
 
         let older = when - Duration::from_secs(1);
         let newer = when + FIRST + AGAIN + POLL;
