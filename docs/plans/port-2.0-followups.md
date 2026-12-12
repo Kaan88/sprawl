@@ -11,8 +11,15 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
 - Batch 12 native Explorer hand check. Use disposable files in Tree View, File View and Search. Open the row menu with Menu and Shift+F10, then try direct Shift+right-click. Cancel once, then try Rename, Delete and a Properties change. Check the totals and Search after each read, including with a filter on. Exercise the administrator permission switch and a Cut followed by a late paste.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
+- Verify batch 17 in an elevated Windows VM with a disposable volume. Cover Stop and close with leftover scratch, cleanup of a verified private mount, and the notice after an interrupted virtual disk shrink.
 - Batch 10 hand checks: walk the wizard on a fresh profile, then test an upgrade with `wizard_done=1`. Verify Explorer's verb after Finish, the all-users elevation prompt on the next launch, and the update check after Finish or Skip with automatic checks enabled. The tests use fixture settings and fake registry and update actions.
 - MCP (batch 21): check a mixed-integrity session on Windows with one elevated Sprawl window and an unelevated Claude Code client. With the switch off, check the published scan and refuse a fresh read with Sprawl's rights. Enable and save the switch in Settings, retry without restarting, then turn it off again. Check that Setup hands the pipe to the replacement window, and that the original reclaims it if Setup fails.
+
+## Wipe and shrink follow-ups
+
+- PR 61 H2. Protect shrink-record publication against a different process replacing the validated file after its handle is released and before the replace-enabled rename. Cover both publication and retirement of an individual entry.
+- PR 61 M1. Verify the durability of shrink-record publication across power loss. The staged file is flushed before rename. Establish what guarantees the published name survives, then test recovery on a disposable VM volume.
+- PR 61 WinUI parity. Deliver private mount detach errors to the legacy wipe result when cleanup finishes after the worker has already returned.
 
 ## Setup wizard follow-ups
 
@@ -96,7 +103,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
 - Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
 - PR 52 (2.0 blockers), for 2.1:
-  - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`) and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
+  - The row menu's "Overwrite and delete..." (`rowmenu.rs:187`) is greyed. Say when it returns, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
   - Restore preference defaults leaves the settings still due in 2.1 as saved (`uninstaller`, `searchColsHidden`, `aiWebLookup` and the remaining `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.

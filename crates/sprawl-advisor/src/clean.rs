@@ -1024,13 +1024,16 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
         Action::Tool { command } if crate::remedies::is_shrink(action) => {
             // The attachment signal only authorizes recovery for the very path in this command.
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
-                // said at the next start if this Sprawl ends before the disk is detached
                 #[cfg(not(test))]
-                let recorded = crate::remedies::shrink_begins(path);
-                tool(command, stop, &mut o);
-                recover_shrink(path, &mut o, |out| tool(&crate::remedies::detach_command(path), &AtomicBool::new(false), out));
-                #[cfg(not(test))]
-                crate::remedies::shrink_ended(path, shrink_record_done(&o, recorded));
+                run_recorded_shrink(path, &mut o, || crate::remedies::prepare_shrink(path), |out, pins| {
+                    let run = tool_with_limit(command, stop, out, &[], pins.clone(), Duration::from_secs(3600));
+                    recover_shrink(path, out, |recovery| {
+                        tool_with(&crate::remedies::detach_command(path), &AtomicBool::new(false), recovery, &[], pins);
+                    });
+                    run
+                });
+                #[cfg(test)]
+                o.problem(path, "a shrink in tests needs a fixture record and tool");
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }
@@ -1079,14 +1082,34 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
 }
 
 /// Whether the record of a disk being shrunk can go. A detach Windows confirmed (the shrink's
-/// own, or the recovery's after a Stop) always lets it go. A run that never said it attached
-/// lets it go only when it ended by itself and the record wasn't there before it: a run refused
-/// because an earlier one left the disk attached must not clear that earlier run's record.
-fn shrink_record_done(o: &Outcome, recorded_before: bool) -> bool {
+/// own, or the recovery's after a Stop) always lets it go. Without an attachment signal, only
+/// a refusal before launch can clear the fresh entry. The script may fail before sending a
+/// signal, even after an attachment.
+fn shrink_record_done(o: &Outcome, recorded_before: bool, run: &ToolRun) -> bool {
     match o.shrink_attachment {
         Some(ShrinkAttachment::Detached) => true,
-        None => !recorded_before && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed,
+        None => !recorded_before && matches!(run, ToolRun::NotStarted),
         Some(_) => false,
+    }
+}
+
+fn run_recorded_shrink(path: &Path, out: &mut Outcome,
+    prepare: impl FnOnce() -> std::io::Result<crate::remedies::ShrinkRun>,
+    run: impl FnOnce(&mut Outcome, ToolPins) -> ToolRun,
+) {
+    use std::sync::Arc;
+    let record = match prepare() {
+        Ok(record) => Arc::new(record),
+        Err(error) => {
+            out.problem(path, format!("shrink did not start because Sprawl couldn't save its recovery record ({error})"));
+            return;
+        }
+    };
+    let run = run(out, ToolPins::hold(record.clone()));
+    if shrink_record_done(out, record.recorded_before, &run) {
+        if let Err(error) = Arc::into_inner(record).map_or(Ok(()), crate::remedies::ShrinkRun::retire) {
+            out.notes.push(format!("Sprawl couldn't clear its shrink recovery record ({error})."));
+        }
     }
 }
 
@@ -4340,6 +4363,7 @@ fn encoded(s: &str) -> String {
 /// A built-in tool command, by Windows PowerShell without a window, from System32 (so no tool
 /// reads settings from the folder Sprawl started in); its last lines of output are kept. The
 /// tool and anything it starts run in a job, so Stop (or closing Sprawl) ends all of them.
+#[cfg(test)]
 fn tool(command: &str, stop: &AtomicBool, o: &mut Outcome) {
     tool_with(command, stop, o, &[], ToolPins::default());
 }
@@ -4362,26 +4386,40 @@ pub(crate) fn uncompress_batch(pinned: Vec<sprawl_core::local::Directory>, direc
 /// The most output a tool's answer is read whole up to.
 const TOOL_OUTPUT: usize = 1 << 20;
 
+enum ToolRun {
+    NotStarted,
+    Started(Option<String>),
+}
+
+impl ToolRun {
+    fn output(self) -> Option<String> {
+        match self {
+            Self::NotStarted => None,
+            Self::Started(output) => output,
+        }
+    }
+}
+
 /// [`tool`], with `env` set for it. Its whole output (each line as the tool wrote it, never
 /// wrapped) when that was read completely and is at most [`TOOL_OUTPUT`]; None when it was
 /// longer, a read failed, or the run was stopped.
 fn tool_with(command: &str, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins) -> Option<String> {
-    tool_with_limit(command, stop, o, env, pins, Duration::from_secs(3600))
+    tool_with_limit(command, stop, o, env, pins, Duration::from_secs(3600)).output()
 }
 
 /// The time a tool command may take before it is ended: an hour, as DISM can run long. The
 /// free-space wipe has its own, longer one ([`run_tool`]).
-fn tool_with_limit(command: &str, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> Option<String> {
-    let Some(sys) = system_dir() else { o.problem(Path::new(command), "Windows' System32 folder wasn't found"); return None };
+fn tool_with_limit(command: &str, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> ToolRun {
+    let Some(sys) = system_dir() else { o.problem(Path::new(command), "Windows' System32 folder wasn't found"); return ToolRun::NotStarted };
     let command = system_command(command, &sys);
     let command = command.as_str();
     let elevated = match checked_tool_elevation(sprawl_core::elevation()) {
         Ok(elevated) => elevated,
-        Err(error) => { o.problem(Path::new(command), error); return None }
+        Err(error) => { o.problem(Path::new(command), error); return ToolRun::NotStarted }
     };
     if let Some(why) = refusal_unless_allowed(elevated_risk_at(command, elevated), crate::ELEVATED_USER_TOOLS.load(Ordering::Relaxed)) {
         o.problem(Path::new(command), why);
-        return None;
+        return ToolRun::NotStarted;
     }
     run_powershell(command, &sys, elevated, stop, o, env, pins, limit)
 }
@@ -4409,9 +4447,9 @@ pub(crate) fn run_wipe_cipher(args: impl FnOnce() -> std::io::Result<String>, st
 }
 
 /// The run itself, once [`tool_with`] has let `command` through: see there.
-fn run_powershell(command: &str, sys: &Path, elevated: bool, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> Option<String> {
+fn run_powershell(command: &str, sys: &Path, elevated: bool, stop: &AtomicBool, o: &mut Outcome, env: &[(&str, &std::ffi::OsStr)], pins: ToolPins, limit: Duration) -> ToolRun {
     use std::ffi::OsStr;
-    if stop.load(Ordering::Relaxed) { o.stopped = true; return None; }
+    if stop.load(Ordering::Relaxed) { o.stopped = true; return ToolRun::NotStarted; }
     let ps = sys.join(r"WindowsPowerShell\v1.0\powershell.exe");
     // the command on lines of its own (a trailing comment can't swallow the rest), its exit code
     // kept, and the output in UTF-8
@@ -4440,9 +4478,9 @@ fn run_powershell(command: &str, sys: &Path, elevated: bool, stop: &AtomicBool, 
     let child = match tool_job::environment(command.starts_with("git "), &env)
         .and_then(|env| tool_job::Running::start(&ps, &args, sys, &env, pins)) {
         Ok(c) => c,
-        Err(e) => { o.problem(Path::new(command), format!("not started in a stoppable job: {e}")); return None }
+        Err(e) => { o.problem(Path::new(command), format!("not started in a stoppable job: {e}")); return ToolRun::NotStarted }
     };
-    wait_output(child, command, limit, stop, o, shrink)
+    ToolRun::Started(wait_output(child, command, limit, stop, o, shrink))
 }
 
 fn wait_output(child: tool_job::Running, command: &str, limit: Duration, stop: &AtomicBool, o: &mut Outcome, mut shrink: Option<ShrinkSignals>) -> Option<String> {
@@ -4535,7 +4573,7 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
     o.output = lines[lines.len().saturating_sub(12)..].to_vec();
     if o.timed_out {
         let allowed = limit_words(limit.as_secs());
-        let ended = if end.unconfirmed { "; Windows hasn't confirmed it ended" } else { " and was ended" };
+        let ended = if end.unconfirmed { "" } else { " and was ended" };
         o.problem(path, format!("ran past the {allowed} Sprawl allows{ended}"));
     }
     if let Status::Exited(c) = end.status {
@@ -4547,6 +4585,78 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfirmed_timeout_records_the_limit_without_a_stale_end_status() {
+        let mut out = Outcome::default();
+        let end = tool_job::End {
+            status: tool_job::Status::TimedOut, unconfirmed: true, interrupted: true, problems: Vec::new(), truncated: false,
+        };
+        finish_tool("cipher", &mut out, Duration::from_secs(7 * 86_400), end, Vec::new(), false);
+        assert!(out.timed_out && out.tool_unconfirmed);
+        assert_eq!(out.problems, ["cipher: ran past the 7 days Sprawl allows"]);
+    }
+
+    #[test]
+    fn shrink_tool_requires_a_durable_unlocked_recovery_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-durable").unwrap();
+        let record = dir.path().join("shrink-attached.txt");
+        let disk = dir.path().join("fixture.vhdx");
+        std::fs::write(&record, disk.to_str().unwrap()).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&record).unwrap();
+        let mut refused = Outcome::default();
+        run_recorded_shrink(&disk, &mut refused, || crate::remedies::prepare_shrink_at(&record, &disk),
+            |_, _| panic!("a failed record must prevent launch"));
+        assert!(refused.problems[0].contains("couldn't save its recovery record"));
+        drop(held);
+        std::fs::remove_file(&record).unwrap();
+        let mut held_by_job = None;
+        let mut pending = Outcome::default();
+        let prepare = || crate::remedies::prepare_shrink_at(&record, &disk);
+        run_recorded_shrink(&disk, &mut pending, prepare, |o, pins| {
+            assert!(record.is_file(), "the tool must see a newly published record");
+            assert!(std::fs::File::open(&record).is_err(), "the record must stay held during launch");
+            held_by_job = Some(pins);
+            o.shrink_attachment = Some(ShrinkAttachment::Detached);
+            ToolRun::Started(None)
+        });
+        assert!(pending.problems.is_empty());
+        assert!(prepare().is_err(), "another run must wait for the job to release its pin");
+        drop(held_by_job);
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), disk.to_str().unwrap());
+
+        let mut finished = Outcome::default();
+        run_recorded_shrink(&disk, &mut finished, prepare, |o, _| {
+            o.shrink_attachment = Some(ShrinkAttachment::Detached);
+            ToolRun::Started(None)
+        });
+        assert!(finished.problems.is_empty() && !record.exists());
+    }
+
+    #[test]
+    fn a_started_shrink_with_no_attachment_signal_preserves_its_fresh_record() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-silent-exit").unwrap();
+        let record = dir.path().join("shrink-attached.txt");
+        let disk = dir.path().join("fixture.vhdx");
+        let prepare = || crate::remedies::prepare_shrink_at(&record, &disk);
+        let mut out = Outcome::default();
+        run_recorded_shrink(&disk, &mut out, prepare, |out, _| {
+            finish_tool("fixture shrink", out, Duration::from_secs(1), tool_job::End {
+                status: tool_job::Status::Exited(1), problems: Vec::new(), unconfirmed: false, truncated: false, interrupted: false,
+            }, Vec::new(), false);
+            ToolRun::Started(None)
+        });
+        assert!(out.shrink_attachment.is_none() && !out.problems.is_empty());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), disk.to_str().unwrap());
+        std::fs::remove_file(&record).unwrap();
+
+        let mut refused = Outcome::default();
+        run_recorded_shrink(&disk, &mut refused, prepare, |out, pins| {
+            run_powershell("fixture", dir.path(), false, &AtomicBool::new(true), out, &[], pins, Duration::from_secs(1))
+        });
+        assert!(refused.stopped && !record.exists());
+    }
 
     #[test]
     fn a_tools_limit_is_said_as_it_was_with_singular_and_plural() {
@@ -6499,16 +6609,16 @@ pub(crate) mod tests {
         let mut o = Outcome::default();
         let long = "x".repeat(300);
         let sys = system_dir().unwrap();
-        let text = run_powershell(&format!("1..40 | ForEach-Object {{ Write-Output ('{long}' + $_) }}"), &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(20)).expect("read whole");
+        let text = run_powershell(&format!("1..40 | ForEach-Object {{ Write-Output ('{long}' + $_) }}"), &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(20)).output().expect("read whole");
         assert_eq!(text.lines().count(), 40, "{:?}", o.problems);
         assert!(text.lines().all(|l| l.len() > 300));
         let mut o = Outcome::default();
-        assert!(run_powershell("1..3000 | ForEach-Object { Write-Output ('y' * 400) }", &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(30)).is_none(), "1.2 MB is cut");
+        assert!(run_powershell("1..3000 | ForEach-Object { Write-Output ('y' * 400) }", &sys, false, &stop, &mut o, &[], ToolPins::default(), Duration::from_secs(30)).output().is_none(), "1.2 MB is cut");
         assert!(o.problems.is_empty() && !o.timed_out && !o.output.is_empty(), "truncation drains the job without marking an I/O failure: {o:?}");
         // the binding reaches the tool
         let mut o = Outcome::default();
         let dir = std::ffi::OsString::from(r"C:\Reviewed\cache");
-        let text = run_powershell(r#"Write-Output "$env:SPRAWL_TOOL_DIR""#, &sys, false, &stop, &mut o, &[("SPRAWL_TOOL_DIR", dir.as_os_str())], ToolPins::default(), Duration::from_secs(20)).unwrap();
+        let text = run_powershell(r#"Write-Output "$env:SPRAWL_TOOL_DIR""#, &sys, false, &stop, &mut o, &[("SPRAWL_TOOL_DIR", dir.as_os_str())], ToolPins::default(), Duration::from_secs(20)).output().unwrap();
         assert_eq!(text.trim(), r"C:\Reviewed\cache");
         drop(owned);
     }
@@ -6635,7 +6745,7 @@ pub(crate) mod tests {
         let mut o = Outcome::default();
         let out = run_powershell(&script, &system_dir().unwrap(), false, &AtomicBool::new(false), &mut o,
             &[], ToolPins::default(), Duration::from_secs(30));
-        assert_eq!(out.as_deref().map(str::trim), Some("fixture succeeded"), "{:?}", o.problems);
+        assert_eq!(out.output().as_deref().map(str::trim), Some("fixture succeeded"), "{:?}", o.problems);
         assert!(o.problems.is_empty());
     }
 
@@ -7432,14 +7542,13 @@ pub(crate) mod tests {
     #[test]
     fn the_shrink_record_goes_only_when_the_disk_is_known_detached() {
         let o = |a: Option<ShrinkAttachment>| Outcome { shrink_attachment: a, ..Default::default() };
-        assert!(shrink_record_done(&o(Some(ShrinkAttachment::Detached)), false));
-        assert!(shrink_record_done(&Outcome { tool_interrupted: true, stopped: true, ..o(Some(ShrinkAttachment::Detached)) }, true));
-        assert!(!shrink_record_done(&o(Some(ShrinkAttachment::Attached)), false));
-        // refused before it attached anything
-        assert!(shrink_record_done(&o(None), false));
-        assert!(!shrink_record_done(&o(None), true), "an earlier run's record is not this run's to clear");
-        assert!(!shrink_record_done(&Outcome { timed_out: true, ..o(None) }, false));
-        assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
+        let launched = ToolRun::Started(None);
+        assert!(shrink_record_done(&o(Some(ShrinkAttachment::Detached)), false, &launched));
+        assert!(shrink_record_done(&Outcome { tool_interrupted: true, stopped: true, ..o(Some(ShrinkAttachment::Detached)) }, true, &launched));
+        assert!(!shrink_record_done(&o(Some(ShrinkAttachment::Attached)), false, &launched));
+        assert!(shrink_record_done(&o(None), false, &ToolRun::NotStarted));
+        assert!(!shrink_record_done(&o(None), true, &ToolRun::NotStarted), "an earlier run's record is not this run's to clear");
+        assert!(!shrink_record_done(&o(None), false, &launched));
     }
 
     /// Tests: the file or folder at `p` marked offline, as a cloud placeholder is.
