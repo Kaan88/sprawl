@@ -43,6 +43,7 @@ pub(crate) struct Pending {
     yes: Option<String>,
     /// The "Yes" button in the warning colour (deleting for good).
     danger: bool,
+    require_ok: bool,
     then: Option<Then>,
     /// A body laid out in XAML instead of `text` (the keyboard shortcuts), shown wider.
     rich: Option<String>,
@@ -76,33 +77,48 @@ impl Dialogs {
         // (also: menu commands and shortcuts wait while a question is open, see State::command)
         !self.queue.is_empty()
     }
+
+    pub(crate) fn requires_acknowledgement(&self) -> bool {
+        self.queue.iter().any(|p| p.require_ok)
+    }
+
+    fn blocks_report_key(&self, key: i32, repeat: bool) -> bool {
+        (key == 27 || repeat) && self.queue.front().is_some_and(|p| p.require_ok)
+    }
+}
+
+impl Pending {
+    fn overwrite_report(title: &str, text: &str, then: Option<Then>) -> Self {
+        Self { title: title.into(), text: text.into(), yes: None, danger: false, require_ok: true, then, rich: None, input: None }
+    }
 }
 
 impl State {
     /// Ask a yes-or-no question; `then` runs only on "Yes". "No" is the default.
     pub(crate) fn ask(&mut self, title: &str, text: &str, yes: &str, danger: bool, then: impl FnOnce(&mut State) + 'static) {
-        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: Some(yes.into()), danger, then: Some(Box::new(then)), rich: None, input: None });
+        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: Some(yes.into()), danger, require_ok: false, then: Some(Box::new(then)), rich: None, input: None });
     }
 
     /// Ask for a line of text (a new name): `initial` is in the box with `select` selected;
     /// `then` runs with what was typed on `yes`. Enter says yes, Esc says no.
     pub(crate) fn ask_text(&mut self, title: &str, text: &str, initial: &str, select: (i32, i32), yes: &str, then: impl FnOnce(&mut State, String) + 'static) {
         let input = Input { initial: initial.into(), select, then: Box::new(then) };
-        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: Some(yes.into()), danger: false, then: None, rich: None, input: Some(input) });
+        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: Some(yes.into()), danger: false, require_ok: false, then: None, rich: None, input: Some(input) });
     }
 
     /// A message with an OK button.
     pub(crate) fn tell(&mut self, title: &str, text: &str) {
-        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: None, danger: false, then: None, rich: None, input: None });
+        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: None, danger: false, require_ok: false, then: None, rich: None, input: None });
     }
 
-    pub(crate) fn tell_then(&mut self, title: &str, text: &str, then: impl FnOnce(&mut State) + 'static) {
-        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: None, danger: false, then: Some(Box::new(then)), rich: None, input: None });
+    pub(crate) fn tell_overwrite_report(&mut self, title: &str, text: &str, close: bool) {
+        let then: Then = Box::new(State::exit_now);
+        self.dialog_push(Pending::overwrite_report(title, text, close.then_some(then)));
     }
 
     /// A message laid out in XAML (`body`: elements, the namespaces are on the card).
     pub(crate) fn tell_rich(&mut self, title: &str, body: String) {
-        self.dialog_push(Pending { title: title.into(), text: String::new(), yes: None, danger: false, then: None, rich: Some(body), input: None });
+        self.dialog_push(Pending { title: title.into(), text: String::new(), yes: None, danger: false, require_ok: false, then: None, rich: Some(body), input: None });
     }
 
     fn dialog_push(&mut self, p: Pending) {
@@ -238,7 +254,10 @@ impl State {
     /// key but Esc (no), Enter (yes) and Tab (on to "Yes", then "No", then the box again; Shift+Tab
     /// the other way), and Space is only a space; on a button it is as without a box; with the
     /// focus in none of them every key but Esc only brings the focus back.
-    pub(crate) fn dialog_key(&mut self, key: i32) -> bool {
+    pub(crate) fn dialog_key(&mut self, key: i32, repeat: bool) -> bool {
+        if self.dialogs.blocks_report_key(key, repeat) {
+            return true;
+        }
         let Some(p) = self.dialogs.queue.front() else { return false };
         let two = p.yes.is_some();
         if p.input.is_some() {
@@ -316,6 +335,17 @@ impl State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_overwrite_report_requires_ok_even_after_the_worker_is_gone() {
+        let mut dialogs = Dialogs::default();
+        dialogs.queue.push_back(Pending::overwrite_report("Some files were damaged", "fixture", None));
+        assert!(dialogs.requires_acknowledgement(), "the native close is gated by the report");
+        assert!(dialogs.blocks_report_key(27, false));
+        assert!(dialogs.blocks_report_key(13, true));
+        assert!(!dialogs.blocks_report_key(13, false));
+        dialogs.queue.pop_front();
+        assert!(!dialogs.requires_acknowledgement());
+    }
     #[test]
     fn the_flags_follow_where_the_keyboard_really_is() {
         // Tab to Rename, then a click back into the box: coming back to the window must put the

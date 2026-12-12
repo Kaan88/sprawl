@@ -141,6 +141,16 @@ pub fn end_message(damaged: Vec<String>, notes: Vec<String>, late: &str) -> Opti
     }
 }
 
+/// A Stop is part of the outcome, so it stays visible even when the ordinary notes are capped.
+pub fn overwrite_end_message(damaged: Vec<String>, notes: Vec<String>, stopped: Option<&Path>) -> Option<(&'static str, String)> {
+    let report = end_message(damaged, notes, "");
+    match (report, stopped) {
+        (Some((title, text)), Some(path)) => Some((title, format!("{text}\n\n{}: the run was stopped before this item finished", path.display()))),
+        (None, Some(path)) => Some(("Some items were left alone", format!("{}: the run was stopped before this item finished", path.display()))),
+        (report, None) => report,
+    }
+}
+
 /// Which rows a Delete in Tree View takes (1.0.16's `delete`): several marked rows, or one marked
 /// with the keyboard elsewhere, are [`TreePick::Many`] (the marks and the keyboard's row when it is
 /// one of them, top-most); else the keyboard's row alone, never the root.
@@ -897,6 +907,16 @@ pub fn named_warning_left(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwrite_report_keeps_the_stop_even_when_notes_are_capped() {
+        let notes = (0..20).map(|n| format!("fixture note {n}")).collect();
+        let (title, body) = overwrite_end_message(vec!["damaged fixture".into()], notes, Some(Path::new("last folder"))).unwrap();
+        assert_eq!(title, "Some files were damaged");
+        assert!(body.starts_with("damaged fixture"));
+        assert!(!body.contains("fixture note 19"));
+        assert!(body.ends_with("last folder: the run was stopped before this item finished"));
+    }
 
     /// A hand-picked Delete on a leftover test browser profile outside AppData (here in the
     /// repository's target folder): warned about (up to twenty items, then how many more stay),

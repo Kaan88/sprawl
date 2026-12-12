@@ -489,6 +489,10 @@ impl Next {
     /// (the caption's Close, Alt+F4 and the taskbar's Close, a timed close), and a page with
     /// changes not saved asks to save them, close without them, or stay.
     pub(crate) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.page.deleting.defer_close_for_overwrite_report() {
+            cx.request_redraw_all();
+            return;
+        }
         if self.hold_setup_close() {
             return;
         }

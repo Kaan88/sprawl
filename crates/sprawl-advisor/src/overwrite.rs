@@ -520,7 +520,7 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, check: &
     };
     // its named streams first: all of them are opened before any is written, so a stream that
     // can't be overwritten leaves the whole file as it was
-    let names = match win::streams(p, &h) {
+    let names = match win::data_stream_names(&h) {
         Ok(n) => n,
         Err(e) => {
             o.problem(p, format!("left alone: its named streams couldn't be read ({e})"));
@@ -609,9 +609,14 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, check: &
     }
     let mut written = 0u64;
     let mut recheck = |at: &Path, written, o: &mut Outcome| {
-        if protected_now(p, check, o) || (at != p && protected_now(at, check, o)) {
+        let mut refusal = |path: &Path| match check(path) {
+            Ok(None) => None,
+            Ok(Some(keep)) => Some(format!("{} is on your Keep list", keep.display())),
+            Err(why) => Some(why),
+        };
+        if let Some(why) = refusal(p).or_else(|| if at != p { refusal(at) } else { None }) {
             o.overwritten += written;
-            o.damage(at, "it was overwritten in whole or in part before a protection stopped the run; it stays");
+            o.damage(at, format!("it was overwritten in whole or in part. A later protection check blocked further changes to this file ({why}). It stays."));
             if was_readonly {
                 restore_readonly(at, o, || win::set_readonly(&h, info.attrs));
             }
@@ -648,7 +653,6 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, check: &
     if !streams.is_empty() && !recheck(p, written, o) {
         return;
     }
-    drop(streams);
     if let Err(e) = wipe(&data, &plan, &mut written) {
         if was_readonly {
             restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
@@ -670,7 +674,6 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, check: &
         o.overwritten += written;
         return;
     }
-    drop(data);
     let to = match random_name(p) {
         Some(to) => to,
         None => {
@@ -696,15 +699,28 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, check: &
     if !recheck(&to, written, o) {
         return;
     }
-    match win::delete(&h) {
-        Ok(()) => {
-            o.files += 1;
-            o.bytes += info.size;
-            o.overwritten += written;
-            progress(o.bytes);
+    // Sharing applies to individual streams. Refuse removal if the checked file gained
+    // any stream that did not participate in the pass, or if its inventory can't be read.
+    let same_streams = win::data_stream_names(&h).is_ok_and(|names| {
+        names.len() == streams.len() && names.iter().all(|name| streams.iter().any(|(held, ..)| name == held))
+    });
+    if !same_streams {
+        if was_readonly {
+            restore_readonly(&to, o, || win::set_readonly(&h, info.attrs));
         }
-        // the name went with the delete as it was asked; nothing to report
-        Err(e) if e.raw_os_error() == Some(145) => {
+        o.overwritten += written;
+        o.damage(&to, "overwritten once, but its named streams changed or couldn't be checked again. It stays under this name.");
+        return;
+    }
+    // Each stream has its own sharing mode. Keep the data handles live across both namespace
+    // operations. If Windows won't unlink with them held, report the file under its new name.
+    match win::mark_posix_delete(&h) {
+        Ok(()) => {
+            // POSIX removes the link by the time the delete handle closes. Keep the
+            // stream locks past that close, including on filesystems that defer the unlink.
+            drop(h);
+            drop(data);
+            drop(streams);
             o.files += 1;
             o.bytes += info.size;
             o.overwritten += written;
@@ -726,9 +742,9 @@ fn remove_folder(path: &Path, h: &win::Handle, check: &mut Recheck<'_>, o: &mut 
     if protected_now(path, check, o) {
         return false;
     }
-    match win::folder_has_streams(h) {
-        Ok(false) => {}
-        Ok(true) => {
+    match win::data_stream_names(h) {
+        Ok(names) if names.is_empty() => {}
+        Ok(_) => {
             o.problem(path, "left as it is: its named streams couldn't be verified against the scan");
             return false;
         }
@@ -737,9 +753,20 @@ fn remove_folder(path: &Path, h: &win::Handle, check: &mut Recheck<'_>, o: &mut 
             return false;
         }
     }
-    match win::delete(h) {
+    match directory_delete(|| win::mark_posix_delete(h), || win::mark_delete(h, true)) {
         Ok(()) => { o.folders += 1; true }
         Err(e) => { o.problem(path, format!("couldn't be deleted ({e})")); false }
+    }
+}
+
+fn directory_delete(
+    unlink: impl FnOnce() -> std::io::Result<()>,
+    mark: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match unlink() {
+        // Old filesystems may require deletion on close. The mark never clears read-only.
+        Err(e) if matches!(e.raw_os_error(), Some(1 | 87)) => mark(),
+        result => result,
     }
 }
 
@@ -1364,6 +1391,103 @@ mod tests {
         Spare { since: Some(since), seen: Some(crate::clean::seen_in(std::sync::Arc::new(tree))), ..Spare::default() }
     }
 
+    #[test]
+    fn a_writer_cannot_open_the_truncated_file_before_or_after_rename() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = temp("writer-through-unlink");
+        let path = base.join("file.bin");
+        std::fs::write(&path, b"reviewed content").unwrap();
+        let spare = reviewed(&base);
+        let (mut old_name, mut random_name) = (false, false);
+        let mut check = |current: &Path| {
+            assert_eq!(current.parent(), Some(&*base));
+            if std::fs::metadata(current).is_ok_and(|m| m.len() == 0) {
+                let blocked = std::fs::OpenOptions::new().write(true).share_mode(7).open(current)
+                    .is_err_and(|err| err.raw_os_error() == Some(32));
+                assert!(blocked, "the writer opened {}", current.display());
+                if current == path { old_name = true; } else { random_name = true; }
+            }
+            Ok(None)
+        };
+        let o = super::run(&path, &spare, &AtomicBool::new(false), &mut check, &mut |_| {
+            assert_eq!(zeros(&base), 0, "completion is sent after the deletion handle closes");
+        });
+        assert!(old_name && random_name, "{o:?}");
+        assert_eq!(o.files, 1, "{o:?}");
+        assert_eq!(zeros(&base), 0);
+    }
+
+    #[test]
+    fn a_stream_that_appears_after_rename_spares_the_surviving_file() {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+        let base = temp("late-stream");
+        let path = base.join("file.bin");
+        std::fs::write(&path, b"reviewed content").unwrap();
+        let spare = reviewed(&base);
+        let mut added = None;
+        let mut check = |current: &Path| {
+            assert_eq!(current.parent(), Some(&*base));
+            if current != path && added.is_none() {
+                let name = stream_path(current, ":late:$DATA");
+                let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(7).open(&name).unwrap();
+                writer.write_all(b"fresh stream").unwrap();
+                added = Some(name);
+            }
+            Ok(None)
+        };
+        let o = super::run(&path, &spare, &AtomicBool::new(false), &mut check, &mut |_| {});
+        assert_eq!(o.files, 0, "{o:?}");
+        assert!(o.damaged.iter().any(|line| line.contains("named streams changed")), "{o:?}");
+        assert_eq!(std::fs::read(added.unwrap()).unwrap(), b"fresh stream");
+    }
+
+    #[test]
+    fn a_late_policy_read_failure_reports_damage_for_that_file_and_the_sibling_can_go() {
+        let base = temp("checked-late-policy");
+        let data = base.join("data");
+        let profile = base.join("profile");
+        let settings = profile.join("Sprawl").join("settings.ini");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "scanExclude=").unwrap();
+        let first = data.join("held.bin");
+        std::fs::write(&first, b"overwrite fixture").unwrap();
+        std::fs::write(data.join("sibling.bin"), b"sibling fixture").unwrap();
+        let spare = reviewed(&data);
+        let mut protections = Protections::new(Vec::new(), Vec::new());
+        let mut check = |path: &Path| {
+            let truncated = path == first && std::fs::metadata(path).is_ok_and(|m| m.len() == 0);
+            std::fs::write(&settings, if truncated { "malformed setting" } else { "scanExclude=" }).unwrap();
+            protections.check_with(path, || crate::exclusions::parse(&crate::exclusions::checked_setting_at(&profile, "scanExclude")?), |_| Ok(()))
+        };
+        let o = super::run(&data, &spare, &AtomicBool::new(false), &mut check, &mut |_| {});
+        assert_eq!((o.files, o.kept_chosen), (1, 0), "{o:?}");
+        assert!(o.problems.is_empty() && !o.stopped, "{o:?}");
+        assert_eq!(o.damaged.len(), 1);
+        assert!(o.damaged[0].contains("malformed") && o.damaged[0].contains("this file"));
+        assert_eq!(std::fs::metadata(&first).unwrap().len(), 0);
+        assert!(!data.join("sibling.bin").exists());
+    }
+
+    #[test]
+    fn an_old_directory_delete_refusal_never_clears_readonly() {
+        let base = temp("readonly-directory");
+        let dir = base.join("readonly");
+        std::fs::create_dir(&dir).unwrap();
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        let err = directory_delete(
+            || Err(std::io::Error::from_raw_os_error(87)),
+            || {
+                assert!(std::fs::metadata(&dir).unwrap().permissions().readonly());
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+        ).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert!(std::fs::metadata(&dir).unwrap().permissions().readonly());
+    }
+
     fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Outcome {
         let root = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
             path
@@ -1700,7 +1824,7 @@ mod tests {
         std::fs::write(&sp, pattern).unwrap();
         {
             let (hand, _info) = win::open_checked(&f).unwrap();
-            assert_eq!(win::streams(&f, &hand).unwrap(), vec![":extra:$DATA".to_string()]);
+            assert_eq!(win::data_stream_names(&hand).unwrap(), vec![":extra:$DATA".to_string()]);
         }
 
         // the stream itself: written over, then emptied, through the same calls the engine uses

@@ -881,7 +881,7 @@ impl State {
             );
             return;
         }
-        if self.advisor.deleting.is_some() && self.advisor.cleanup.running().is_none() {
+        if let Some(stop) = self.advisor.delete_stop.clone().filter(|_| self.advisor.deleting.is_some() && self.advisor.cleanup.running().is_none()) {
             if self.advisor.close_after_delete { return; }
             let (title, words, button) = manual_delete::close_question(self.advisor.delete_total.1);
             self.ask(
@@ -889,10 +889,10 @@ impl State {
                 &words,
                 button,
                 false,
-                |s| {
-                    if let Some(stop) = &s.advisor.delete_stop { stop.store(true, std::sync::atomic::Ordering::Relaxed); }
-                    s.advisor.close_after_delete = true;
-                    crate::state::text(&s.root, "FootLeft", "Stopping the Delete, then closing...");
+                move |s| {
+                    if accept_delete_close(s.advisor.delete_stop.as_ref(), &stop, &mut s.advisor.close_after_delete) {
+                        crate::state::text(&s.root, "FootLeft", "Stopping the Delete, then closing...");
+                    }
                 },
             );
             return;
@@ -1130,6 +1130,7 @@ impl State {
         let skipped_at_confirmation = sprawl_advisor::exclusions::configured();
         let (total, more) = (basis.total, basis.more);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.advisor.close_after_delete = false;
         self.advisor.delete_stop = Some(stop.clone());
         let at = std::time::Instant::now();
         self.own_deletes.add(paths.iter().map(|p| p.to_string_lossy().into_owned()), at);
@@ -1152,7 +1153,7 @@ impl State {
             if f.took_new > 0 {
                 let _ = tx.send(DelMsg::TookNew(f.took_new, f.late));
             }
-            let _ = tx.send(DelMsg::Done(f.results, f.notes, Vec::new()));
+            let _ = tx.send(DelMsg::Done(f.results, f.notes, Vec::new(), None));
         });
     }
 
@@ -1179,7 +1180,7 @@ impl State {
                     self.advisor.delete_took_new += n;
                     self.advisor.delete_took_late = late;
                 }
-                DelMsg::Done(results, notes, damaged) => {
+                DelMsg::Done(results, notes, damaged, stopped) => {
                     finished = true;
                     self.delete_card(None);
                     self.advisor.deleting = None;
@@ -1189,12 +1190,18 @@ impl State {
                     let took = std::mem::take(&mut self.advisor.delete_took_new);
                     let late = late_text(&std::mem::take(&mut self.advisor.delete_took_late));
                     crate::state::text(&self.root, "FootLeft", &manual_delete::foot_done(took));
-                    self.apply_rescans(results);
+                    let overwrite = self.advisor.delete_total.1 == DeleteVerb::Overwrite;
+                    self.apply_scan_observations(results, overwrite);
                     // files that took some of the overwrite are the first thing to say, and the
                     // list is never cut: each one is a file the user must know about
-                    if let Some((title, body)) = manual_delete::end_message(damaged, notes, &late) {
-                        if close {
-                            self.tell_then(title, &body, |s| s.exit_now());
+                    let report = if overwrite {
+                        manual_delete::overwrite_end_message(damaged, notes, stopped.as_deref())
+                    } else {
+                        manual_delete::end_message(damaged, notes, &late)
+                    };
+                    if let Some((title, body)) = report {
+                        if overwrite {
+                            self.tell_overwrite_report(title, &body, close);
                         } else {
                             self.tell(title, &body);
                         }
@@ -1211,11 +1218,7 @@ impl State {
             let close = std::mem::take(&mut self.advisor.close_after_delete);
             if self.advisor.delete_total.1 == DeleteVerb::Overwrite {
                 let words = "Some files may have been partly overwritten. Scan again to see what is there now.";
-                if close {
-                    self.tell_then("Overwrite stopped unexpectedly", words, |s| s.exit_now());
-                } else {
-                    self.tell("Overwrite stopped unexpectedly", words);
-                }
+                self.tell_overwrite_report("Overwrite stopped unexpectedly", words, close);
                 return;
             }
             if close { return self.exit_now(); }
@@ -1285,49 +1288,26 @@ pub(crate) enum DelMsg {
     /// Items new or changed since the scan that went with a hand-picked Delete, and those of
     /// them its question didn't list.
     TookNew(u64, Late),
-    Done(Vec<(PathBuf, Option<sprawl_core::Tree>)>, Vec<String>, Vec<String>),
+    Done(Vec<(PathBuf, Option<sprawl_core::Tree>)>, Vec<String>, Vec<String>, Option<PathBuf>),
 }
 
-/// Take node `n` out of the tree after it was deleted: its totals come off every parent and the
-/// whole branch is emptied so file-type totals forget it.
-fn detach(t: &mut sprawl_core::Tree, n: usize, mut alloc: Option<&mut Vec<u64>>) {
-    let (size, files, folders, is_dir) = (t.nodes[n].size, t.nodes[n].files, t.nodes[n].folders, t.nodes[n].is_dir);
-    let own_alloc = alloc.as_ref().map_or(t.nodes[n].allocated, |a| a[n]);
-    let parent = t.nodes[n].parent;
-    if let Some(p) = parent {
-        t.nodes[p].children.retain(|&c| c != n);
+fn accept_delete_close(
+    active: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    reviewed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    close: &mut bool,
+) -> bool {
+    if !active.is_some_and(|current| std::sync::Arc::ptr_eq(current, reviewed)) {
+        return false;
     }
-    let mut p = parent;
-    while let Some(i) = p {
-        let node = &mut t.nodes[i];
-        node.size = node.size.saturating_sub(size);
-        node.files = node.files.saturating_sub(files);
-        node.folders = node.folders.saturating_sub(folders + u64::from(is_dir));
-        node.allocated = node.allocated.saturating_sub(own_alloc);
-        if let Some(a) = alloc.as_deref_mut() {
-            a[i] = a[i].saturating_sub(own_alloc);
-        }
-        p = node.parent;
-    }
-    let mut stack = vec![n];
-    while let Some(i) = stack.pop() {
-        stack.extend(t.nodes[i].children.clone());
-        t.nodes[i].is_dir = true;
-        t.nodes[i].size = 0;
-        t.nodes[i].allocated = 0;
-        t.nodes[i].children.clear();
-        if let Some(a) = alloc.as_deref_mut() {
-            a[i] = 0;
-        }
-    }
+    reviewed.store(true, std::sync::atomic::Ordering::Relaxed);
+    *close = true;
+    true
 }
 
 /// Put `sub` (a fresh scan of node `n`'s path) in place of what the tree had below `n`: the old
 /// branch is taken out, the new one added at the end, and the totals of every parent follow.
 pub(crate) fn replace_branch(t: &mut sprawl_core::Tree, n: usize, sub: &sprawl_core::Tree, mut alloc: Option<&mut Vec<u64>>) {
-    for c in t.nodes[n].children.clone() {
-        detach(t, c, alloc.as_deref_mut());
-    }
+    sprawl_shell::tree_edit::detach_many(t, t.nodes[n].children.clone(), alloc.as_deref_mut().map(Vec::as_mut_slice));
     let new = &sub.nodes[sprawl_core::ROOT];
     // what is left on n now (its own size, for a file) against what the scan found
     let old_alloc = alloc.as_ref().map_or(t.nodes[n].allocated, |a| a[n]);
@@ -1399,9 +1379,7 @@ fn forget_missing(t: &mut sprawl_core::Tree, k: usize, sub: &sprawl_core::Tree, 
             }
         }
     }
-    for g in gone {
-        detach(t, g, Some(alloc));
-    }
+    sprawl_shell::tree_edit::detach_many(t, gone, Some(alloc));
 }
 
 /// Still in the tree: every step up is among its parent's children (a detached branch isn't).
@@ -1430,49 +1408,53 @@ impl State {
     /// After a clean-up: each path as it is now (a fresh scan of it, or None when it is gone) goes
     /// into the tree, and the tables, the map and the findings follow.
     pub(crate) fn apply_rescans(&mut self, now: Vec<(PathBuf, Option<sprawl_core::Tree>)>) {
+        self.apply_scan_observations(now, false);
+    }
+
+    fn apply_scan_observations(&mut self, now: Vec<(PathBuf, Option<sprawl_core::Tree>)>, exact: bool) {
         if self.tree.is_none() || now.is_empty() {
             return;
         }
         // the tree is edited in place below: Tree View's rows are put in order again
         self.order_gen += 1;
         let filtered = self.full_tree.is_some();
+        let find: fn(&sprawl_core::Tree, &std::path::Path) -> Option<usize> =
+            if exact { sprawl_advisor::history::find_path } else { sprawl_advisor::find_path };
         let mut changed = false;
-        for (path, sub) in &now {
-            if let Some(full) = self.full_tree.as_mut().map(std::sync::Arc::make_mut) {
-                let alloc = self.full_parts.as_mut().map(|p| &mut p.alloc);
-                if let Some(k) = sprawl_advisor::find_path(full, path).filter(|&k| k != ROOT) {
-                    changed = true;
-                    match sub {
-                        Some(s) => replace_branch(full, k, s, alloc),
-                        None => detach(full, k, alloc),
-                    }
+        for batch in now.chunk_by(|(_, a), (_, b)| a.is_none() == b.is_none()) {
+            if batch[0].1.is_none() {
+                let paths = || batch.iter().map(|(p, _)| p.as_path());
+                if let Some(full) = self.full_tree.as_mut().map(std::sync::Arc::make_mut) {
+                    let (nodes, _) = sprawl_shell::tree_edit::gone_nodes(full, paths(), exact);
+                    changed |= !nodes.is_empty();
+                    let alloc = self.full_parts.as_mut().map(|p| p.alloc.as_mut_slice());
+                    sprawl_shell::tree_edit::detach_many(full, nodes, alloc);
                 }
-            }
-            if filtered {
-                // the filtered view on screen loses what is gone at once; it is made again
-                // from the full tree below
                 let t = std::sync::Arc::make_mut(self.tree.as_mut().unwrap());
-                if let Some(k) = sprawl_advisor::find_path(t, path).filter(|&k| k != ROOT) {
-                    match sub {
-                        None => detach(t, k, Some(&mut self.alloc)),
-                        Some(s) => forget_missing(t, k, s, &mut self.alloc),
-                    }
-                }
-                // the filtered view is made again below, and `set_tree` clears the picks then;
-                // until it arrives they would be indices of detached nodes (Fable P3-6)
-                let live: Vec<usize> = self.marked.iter().copied().filter(|&n| alive(self.tree.as_ref().unwrap(), n)).collect();
-                self.marked = live.into_iter().collect();
+                let (nodes, _) = sprawl_shell::tree_edit::gone_nodes(t, paths(), exact);
+                changed |= !filtered && !nodes.is_empty();
+                sprawl_shell::tree_edit::detach_many(t, nodes, Some(&mut self.alloc));
                 continue;
             }
-            let t = std::sync::Arc::make_mut(self.tree.as_mut().unwrap());
-            if let Some(k) = sprawl_advisor::find_path(t, path) {
-                changed = true;
-                match sub {
-                    Some(s) => replace_branch(t, k, s, Some(&mut self.alloc)),
-                    None if k != ROOT => detach(t, k, Some(&mut self.alloc)),
-                    None => {}
+            for (path, sub) in batch {
+                let sub = sub.as_ref().unwrap();
+                let t = std::sync::Arc::make_mut(self.tree.as_mut().unwrap());
+                if let Some(full) = self.full_tree.as_mut().map(std::sync::Arc::make_mut) {
+                    if let Some(k) = find(full, path).filter(|&k| k != ROOT) {
+                        changed = true;
+                        replace_branch(full, k, sub, self.full_parts.as_mut().map(|p| &mut p.alloc));
+                    }
+                    if let Some(k) = find(t, path).filter(|&k| k != ROOT) {
+                        forget_missing(t, k, sub, &mut self.alloc);
+                    }
+                } else if let Some(k) = find(t, path) {
+                    changed = true;
+                    replace_branch(t, k, sub, Some(&mut self.alloc));
                 }
             }
+        }
+        if filtered {
+            self.marked.retain(|&n| alive(self.tree.as_ref().unwrap(), n));
         }
         if !changed {
             return;
@@ -1541,6 +1523,19 @@ pub(crate) fn tree_targets(marked: &std::collections::BTreeSet<usize>, selected:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_stop_and_close_consent_cannot_arm_the_next_delete() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let reviewed = Arc::new(AtomicBool::new(false));
+        let next = Arc::new(AtomicBool::new(false));
+        let mut requested = false;
+        assert!(!accept_delete_close(None, &reviewed, &mut requested));
+        assert!(!accept_delete_close(Some(&next), &reviewed, &mut requested));
+        assert!(!requested && !next.load(Ordering::Relaxed));
+        assert!(accept_delete_close(Some(&reviewed), &reviewed, &mut requested));
+        assert!(requested && reviewed.load(Ordering::Relaxed));
+    }
 
 
     /// Which Deletes may warn instead of refusing: the ones the user picks by hand from the scan
@@ -1691,7 +1686,7 @@ mod tests {
         assert!(sprawl_advisor::find_path(&t, &base.join("cache").join("sub")).is_none());
         // and a path that is gone comes out
         let o = sprawl_advisor::find_path(&t, &base.join("other")).unwrap();
-        detach(&mut t, o, Some(&mut alloc));
+        sprawl_shell::tree_edit::detach_many(&mut t, vec![o], Some(&mut alloc));
         assert_eq!(t.nodes[ROOT].size, 10);
         assert!(!alive(&t, o) && alive(&t, a));
         let _ = std::fs::remove_dir_all(&base);

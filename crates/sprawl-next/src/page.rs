@@ -1833,6 +1833,15 @@ impl Page {
         crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &pal, &ink, self.high_contrast, std::time::Instant::now());
     }
 
+    /// Settings has its own paint path. Preserve the draft under an overwrite report.
+    pub(crate) fn paint_overwrite_report(&mut self, p: &mut Painter, v: &View) -> bool {
+        if !self.deleting.overwrite_report_pending() {
+            return false;
+        }
+        let window = Rect::new(0.0, 0.0, v.w, v.h);
+        crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &self.pal, &self.ink, self.high_contrast, std::time::Instant::now());
+        true
+    }
     /// The Search page inside the pane.
     fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay, strip: &[StripLine]) {
         let (pal, ink) = (self.pal, self.ink);

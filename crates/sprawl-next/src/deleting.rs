@@ -321,6 +321,18 @@ impl Deleting {
         self.run.as_ref().is_some_and(|run| run.verb == DeleteVerb::Overwrite)
     }
 
+    pub(crate) fn overwrite_report_pending(&self) -> bool {
+        self.modals.iter().any(|m| matches!(m, Modal::Notice { overwrite_report: true, .. }))
+    }
+
+    pub(crate) fn defer_close_for_overwrite_report(&mut self) -> bool {
+        if self.overwrite_report_pending() {
+            self.close_after = true;
+            return true;
+        }
+        false
+    }
+
     /// Why no Delete may start now (1.0.16's `delete_busy_refusal`): the window's reason, a
     /// Delete running, then a check before its question.
     pub fn busy(&self, scene: &Scene) -> Option<String> {
@@ -679,7 +691,7 @@ impl Deleting {
                 finished.change.scan = run.scan_id;
                 out.overwrite = Some(finished.change);
             }
-            if let Some((title, body)) = md::end_message(finished.damaged, finished.notes, "") {
+            if let Some((title, body)) = md::overwrite_end_message(finished.damaged, finished.notes, finished.stopped.as_deref()) {
                 self.overwrite_report(title, body);
             } else {
                 out.close = std::mem::take(&mut self.close_after);
@@ -706,8 +718,7 @@ impl Deleting {
     /// only a look: it is cancelled and the window closes.
     pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
         self.cancel_check();
-        if self.modals.iter().any(|m| matches!(m, Modal::Notice { overwrite_report: true, .. })) {
-            self.close_after = true;
+        if self.defer_close_for_overwrite_report() {
             return true;
         }
         let Some(run) = &self.run else { return false };

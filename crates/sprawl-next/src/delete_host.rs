@@ -241,7 +241,7 @@ impl Next {
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
                 if self.delete_answer(btn) {
-                    self.quit_window(cx);
+                    self.close_window(cx);
                 }
             }
             cx.request_redraw_all();
@@ -923,6 +923,9 @@ mod tests {
 
             if close {
                 assert!(n.delete_hold_close(&mut |_, _, _| true));
+                n.show_help_card(crate::help::Content::Shortcuts);
+                n.saves = false;
+                assert!(n.open_settings_section(sprawl_shell::prefs::Sec::General, false, |_| crate::settings_data::Env::demo()));
             } else {
                 n.page.deleting.stop();
             }
@@ -940,7 +943,22 @@ mod tests {
                 }
                 _ => panic!("no overwrite result"),
             }
-            assert_eq!(n.delete_answer(Btn::No), close);
+            if close {
+                let view = page::View { w: 900.0, h: 700.0, active: true, maximized: false, caret_on: false, bar_active: false };
+                let mut frame = mdshared_text::Bitmap::new(900, 700);
+                let mut gfx = mdshared_ui::gfx::Gfx::new();
+                let mut painter = mdshared_ui::gfx::Painter::new(&mut frame, &mut gfx, 1.0);
+                assert!(n.page.paint_overwrite_report(&mut painter, &view));
+                assert!(n.page.help_card.is_some() && n.settings_open.is_some());
+                let key = |name| Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), repeat: false, text: None });
+                let delay = Duration::from_millis(500);
+                let now = Instant::now() + delay;
+                assert_eq!(n.delete_sheet_event(&key(KeyName::Escape), now, delay), None);
+                let btn = n.delete_sheet_event(&key(KeyName::Enter), now, delay).expect("OK on the painted report");
+                assert!(n.delete_answer(btn));
+            } else {
+                assert!(!n.delete_answer(Btn::No));
+            }
             if !close {
                 n.poll_search_reads();
                 assert!(dispatched.recv_timeout(Duration::from_secs(2)).is_ok());
@@ -961,6 +979,30 @@ mod tests {
         assert!(!close && change.unwrap().uncertain);
         assert!(!n.page.deleting.running_overwrite());
         assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { title, .. }) if title == "Overwrite stopped unexpectedly"));
+    }
+
+    #[test]
+    fn the_real_overwrite_route_leaves_a_file_replaced_after_review() {
+        let (mut n, base, _cleanup) = window("overwrite-replaced");
+        n.scan_volume = sprawl_shell::drives::volume_stamp(&base);
+        assert!(n.scan_volume.is_some());
+        n.page.tab = page::TREE_TAB;
+        n.page.deleting = crate::deleting::Deleting::with(Arc::new(OverwriteProfile::default()), Arc::new(|| {}));
+        let tree = n.page.tree.clone().unwrap();
+        let file = base.join("a.bin");
+        let node = sprawl_advisor::find_path(&tree, &file).unwrap();
+        let mut target = n.view_target(Surface::Tree, vec![file.clone()], 1, true);
+        target.tile = Some(MapTile { tree, node });
+        n.overwrite_row_menu(target);
+        assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Overwrite { .. })));
+        let saved = base.join("original.bin");
+        std::fs::rename(&file, &saved).unwrap();
+        std::fs::write(&file, b"new bytes").unwrap();
+        click_yes(&mut n);
+        until(&mut n, |n| !n.page.deleting.running_overwrite());
+        assert_eq!(std::fs::read(&file).unwrap(), b"new bytes");
+        assert_eq!(std::fs::read(&saved).unwrap(), [b'x'; 10]);
+        assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { title, .. }) if title == "Some items were left alone"));
     }
 
     struct EngineWithLateProtection {

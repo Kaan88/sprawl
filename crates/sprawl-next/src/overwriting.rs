@@ -94,6 +94,7 @@ pub(crate) struct Finished {
     pub change: Change,
     pub notes: Vec<String>,
     pub damaged: Vec<String>,
+    pub stopped: Option<PathBuf>,
 }
 
 pub(crate) fn run(work: Vec<Work>, spare: Spare, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, io: &dyn Io, progress: &mut dyn FnMut(u64)) -> Finished {
@@ -105,6 +106,7 @@ pub(crate) fn run(work: Vec<Work>, spare: Spare, skipped_at_confirmation: Vec<Pa
         let path = target.row.named_path();
         let result = (|| -> Result<overwrite::Outcome, String> {
             if stop.load(Ordering::Relaxed) {
+                finished.stopped.get_or_insert_with(|| path.to_path_buf());
                 return Err("the run was stopped".into());
             }
             io.verify(&target.row)?;
@@ -124,7 +126,7 @@ pub(crate) fn run(work: Vec<Work>, spare: Spare, skipped_at_confirmation: Vec<Pa
             finished.notes.push(md::spared_path_note(keep, &protections.kept));
         }
         if outcome.stopped {
-            finished.notes.push(format!("{}: the run was stopped before this item finished", path.display()));
+            finished.stopped.get_or_insert_with(|| path.to_path_buf());
         }
         if outcome.more_problems > 0 {
             finished.notes.push(format!("and {} more were left alone", sprawl_shell::format::thousands(outcome.more_problems)));

@@ -103,6 +103,7 @@ impl State {
         let since = self.active_began();
         let seen = self.active_tree().map(sprawl_advisor::clean::seen_in);
         let stop = Arc::new(AtomicBool::new(false));
+        self.advisor.close_after_delete = false;
         self.advisor.delete_stop = Some(stop.clone());
         let at = std::time::Instant::now();
         self.own_deletes.add(paths.iter().map(|p| p.to_string_lossy().into_owned()), at);
@@ -114,11 +115,13 @@ impl State {
         self.delete_card(Some(0));
         std::thread::spawn(move || {
             let (mut results, mut notes, mut damaged) = (Vec::new(), Vec::new(), Vec::new());
+            let mut stopped = None;
             let mut before = 0u64;
             let mut protections = overwrite::Protections::new(confirmed.clone(), skipped_at_confirmation);
             let spare = Spare { since: Some(since), keep: confirmed, seen, ..Spare::default() };
             for path in paths {
                 if stop.load(Ordering::Relaxed) {
+                    stopped.get_or_insert_with(|| path.clone());
                     notes.push(format!("{}: not overwritten, the run was stopped", path.display()));
                     continue;
                 }
@@ -132,7 +135,7 @@ impl State {
                     notes.push(crate::commands::spared_path_note(keep, &protections.kept));
                 }
                 if outcome.stopped {
-                    notes.push(format!("{}: the run was stopped before this item finished", path.display()));
+                    stopped.get_or_insert_with(|| path.clone());
                 }
                 if outcome.more_problems > 0 {
                     notes.push(format!("and {} more were left alone", outcome.more_problems));
@@ -153,7 +156,7 @@ impl State {
                     notes.push(format!("{} could not be read again; scan again to refresh it", path.display()));
                 }
             }
-            let _ = tx.send(DelMsg::Done(results, notes, damaged));
+            let _ = tx.send(DelMsg::Done(results, notes, damaged, stopped));
         });
     }
 

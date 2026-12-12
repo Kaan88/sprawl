@@ -5200,6 +5200,9 @@ impl Next {
         if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
             return;
         }
+        if self.page.deleting.overwrite_report_pending() && self.delete_event(cx, &event) {
+            return;
+        }
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
             return;
@@ -5845,7 +5848,12 @@ impl App for Next {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
             settings_host::paint(&self.page, sp, p, &view);
-            cx.set_ime_focus(sp.ime_rect());
+            let ime = sp.ime_rect();
+            if self.page.paint_overwrite_report(p, &view) {
+                cx.set_ime_focus(None);
+            } else {
+                cx.set_ime_focus(ime);
+            }
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
@@ -5880,7 +5888,9 @@ impl App for Next {
         self.map_paint(cx, p, &view, map);
         self.publish_mcp();
         if let Some(wizard) = &mut self.setup_wizard {
-            wizard.paint(p, &self.page, &view);
+            if !self.page.deleting.overwrite_report_pending() {
+                wizard.paint(p, &self.page, &view);
+            }
         } else if !popup && self.settings_refused().is_none() {
             if let Some(offer) = &mut self.setup_offer {
                 offer.paint(p, &self.page, &view);

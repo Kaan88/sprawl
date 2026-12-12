@@ -381,8 +381,22 @@ impl Next {
         let mut staged: Option<Tree> = None;
         let mut equivalent = false;
         let mixed_scan = tree.method != sprawl_core::ScanMethod::Walk || tree.root_path == Path::new(sprawl_core::MULTIPLE);
-        for (path, result) in round.results {
+        let mut observations = round.results.into_iter().peekable();
+        while let Some((path, result)) = observations.next() {
             let current = staged.as_ref().unwrap_or(tree);
+            if matches!(&result, Read::Gone) {
+                let mut paths = vec![path];
+                while observations.peek().is_some_and(|(_, read)| matches!(read, Read::Gone)) {
+                    paths.push(observations.next().unwrap().0);
+                }
+                let (gone, uncertain) = sprawl_shell::tree_edit::gone_nodes(current, paths.iter().map(PathBuf::as_path), true);
+                self.page.rereads.stale_scan |= round.last && uncertain;
+                if !gone.is_empty() {
+                    self.page.rereads.approximate |= mixed_scan;
+                    sprawl_shell::tree_edit::detach_many(staged.get_or_insert_with(|| (**tree).clone()), gone, None);
+                }
+                continue;
+            }
             let existing = sprawl_advisor::find_path(current, &path);
             if existing.is_some_and(|n| current.path_of(n) != path) {
                 self.page.rereads.stale_scan |= round.last;
@@ -409,11 +423,6 @@ impl Next {
                         self.page.rereads.stale_scan |= round.last;
                     }
                 }
-                (Some(n), Read::Gone) if n != ROOT => {
-                    self.page.rereads.approximate |= mixed_scan;
-                    sprawl_shell::tree_edit::detach(staged.get_or_insert_with(|| (**tree).clone()), n);
-                }
-                (None, Read::Gone) => {} // An earlier round may already have removed it.
                 _ => self.page.rereads.stale_scan |= round.last,
             }
         }
