@@ -444,6 +444,9 @@ fn build() {
     if let Some(p) = std::env::var_os("USERPROFILE") {
         flags.push(format!("--remap-path-prefix={}=user", PathBuf::from(p).display()));
     }
+    // CARGO_ENCODED_RUSTFLAGS replaces .cargo/config.toml's rustflags, so the static C runtime
+    // has to be asked for here too: a clean Windows has no VC++ redistributable
+    flags.push("-Ctarget-feature=+crt-static".to_string());
     let flags = flags.join("\u{1f}");
     // A scan slowdown like 1.0's (15-55x on folder scans) must not ship again: a timing check
     // on disposable data, in release mode, before anything is built or signed.
