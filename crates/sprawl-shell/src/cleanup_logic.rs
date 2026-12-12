@@ -3249,6 +3249,7 @@ mod admin_tests {
     #[test]
     fn logs_are_pruned_by_real_time() {
         let dir = std::env::temp_dir().join(format!("sprawl-cleanup-prune-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let at = |name: &str, secs: u64| {
@@ -3275,6 +3276,7 @@ mod admin_tests {
             assert!(!is_log_name(mine), "{mine}");
         }
         let dir = std::env::temp_dir().join(format!("sprawl-cleanup-mine-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("2026-12-01 09.05.07 (my notes).txt"), b"mine").unwrap();
@@ -3292,6 +3294,7 @@ mod admin_tests {
     #[test]
     fn the_record_just_written_is_never_pruned() {
         let dir = std::env::temp_dir().join(format!("sprawl-cleanup-ahead-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
@@ -3309,6 +3312,7 @@ mod admin_tests {
     #[test]
     fn stop_and_close_stays_open_when_the_record_failed() {
         let dir = std::env::temp_dir().join(format!("sprawl-cleanup-norecord-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // the record's folder is a file: the save fails as it would on a full or read-only disk
@@ -3326,6 +3330,7 @@ mod admin_tests {
     #[test]
     fn each_clean_up_has_its_own_log() {
         let dir = std::env::temp_dir().join(format!("sprawl-cleanup-logs-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         let when = Some([2026, 12, 1, 9, 5, 7]);
         assert_eq!(log_name(when, 0), "2026-12-01 09.05.07.txt");
@@ -3363,6 +3368,7 @@ mod admin_tests {
     #[test]
     fn a_link_at_the_log_folder_or_at_a_record_is_never_followed() {
         let dir = std::env::temp_dir().join(format!("sprawl-log-link-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         let (elsewhere, logs) = (dir.join("elsewhere"), dir.join("Cleanup logs"));
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -3853,11 +3859,12 @@ mod run_tests {
     /// A folder of this test's own in the temp folder, made empty: the only place it touches.
     /// temp_dir() can be an 8.3 short name (as on a runner, `C:\Users\RUNNER~1\...`) while a
     /// rescan says every folder the long way, so the test's own paths say it the long way too.
-    fn fixture(name: &str) -> PathBuf {
+    fn fixture(name: &str) -> (PathBuf, crate::TestCleanup) {
         let dir = std::env::temp_dir().join(format!("sprawl-run-{name}-{}", std::process::id()));
+        let cleanup = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        sprawl_core::canonical_root(&dir)
+        (sprawl_core::canonical_root(&dir), cleanup)
     }
 
     /// A folder `name` in `dir` holding one file of 1000 bytes.
@@ -3904,7 +3911,7 @@ mod run_tests {
     /// back, the run holds back too. Each refusal is said, in the order of the ticks.
     #[test]
     fn the_review_and_the_plan_agree() {
-        let dir = fixture("agree");
+        let (dir, _cleanup) = fixture("agree");
         let delete = |name: &str| finding(&folder(&dir, name), Risk::Green, Remedy::Delete, Action::Remove);
         let ok = delete("ok");
         // not from the built-in rules: the check again raises it to amber
@@ -3970,7 +3977,7 @@ mod run_tests {
     /// review is kept as it was shown until the review opens again.
     #[test]
     fn a_command_runs_only_on_its_review() {
-        let dir = fixture("receipts");
+        let (dir, _cleanup) = fixture("receipts");
         let tool = |name: &str| finding(&folder(&dir, name), Risk::Green, Remedy::Command, Action::Tool { command: "npm cache clean --force".into() });
         let (missing, failed) = (tool("missing"), tool("failed"));
         let packed = folder(&dir, "packed");
@@ -4028,7 +4035,7 @@ mod run_tests {
     /// it is held.
     #[test]
     fn an_external_commands_receipt_is_taken_only_as_reviewed() {
-        let dir = fixture("tool-receipts");
+        let (dir, _cleanup) = fixture("tool-receipts");
         let command = "npm cache clean --force";
         let tool = |name: &str| finding(&folder(&dir, name), Risk::Green, Remedy::Command, Action::Tool { command: command.into() });
         let (good, other_item, other_rule, other_made_for) = (tool("good"), tool("item"), tool("rule"), tool("made-for"));
@@ -4075,7 +4082,7 @@ mod run_tests {
     /// in the compression's own words.
     #[test]
     fn a_compressions_receipt_is_taken_only_as_reviewed() {
-        let dir = fixture("compress-receipts");
+        let (dir, _cleanup) = fixture("compress-receipts");
         let (good, good_cmd) = compress_finding(&folder(&dir, "good"));
         let (cmd_item, cmd_item_cmd) = compress_finding(&folder(&dir, "cmd"));
         let (path_item, path_item_cmd) = compress_finding(&folder(&dir, "path"));
@@ -4117,7 +4124,7 @@ mod run_tests {
     /// review is open and for that database only.
     #[test]
     fn a_held_edit_does_not_run() {
-        let dir = fixture("held-edit");
+        let (dir, _cleanup) = fixture("held-edit");
         let db = dir.join("places.sqlite");
         std::fs::write(&db, b"a history database").unwrap();
         let before = std::fs::read(&db).unwrap();
@@ -4348,7 +4355,7 @@ mod run_tests {
     /// review, a Keep list that can't be read, a Keep added since the review.
     #[test]
     fn a_refused_item_is_skipped_and_the_batch_goes_on() {
-        let dir = fixture("skip");
+        let (dir, _cleanup) = fixture("skip");
         let fake = Fake::default();
         let kept_since = dir.join("kept");
         fake.keeps.lock().unwrap().extend([Ok(None), Err("the Keep list couldn't be read".to_string()), Ok(Some(kept_since.clone())), Ok(None)]);
@@ -4372,7 +4379,7 @@ mod run_tests {
     /// ("missing"); the rest run unbound, as an unbound run (1.0.16's) runs every part.
     #[test]
     fn what_a_review_showed_of_a_privacy_part_travels_with_its_work() {
-        let dir = fixture("shown");
+        let (dir, _cleanup) = fixture("shown");
         let fake = Fake { privacy_on: true, ..Fake::default() };
         let mut plan = planned(&dir, &["first", "privacy", "both"]);
         assert!(plan.shown().iter().all(Option::is_none), "unbound, as 1.0.16's");
@@ -4390,7 +4397,7 @@ mod run_tests {
     /// to nothing, and nothing runs.
     #[test]
     fn a_privacy_action_is_bound_by_what_it_does_and_never_starts_unbound() {
-        let dir = fixture("unbound");
+        let (dir, _cleanup) = fixture("unbound");
         let p = folder(&dir, "reg");
         let mk = || PlannedRun { work: vec![(p.clone(), Action::Reg { part: "registry.explorer/runmru".into() }, None, false, false, None, None, None)], items: vec![row(&p, Fate::Gone)], roots: Vec::new() };
         // bound by its action, flag or not
@@ -4413,7 +4420,7 @@ mod run_tests {
     /// finished, and nothing after it starts. The batch is broken, not the item skipped.
     #[test]
     fn an_unconfirmed_tool_end_breaks_the_batch() {
-        let dir = fixture("unconfirmed");
+        let (dir, _cleanup) = fixture("unconfirmed");
         let fake = Fake::default();
         let mut run = Running::start_with(planned(&dir, &["first", "unconfirmed", "after"]), vec![], clean::Spare::default(), fake.clone());
         let labels = finish(&mut run);
@@ -4432,7 +4439,7 @@ mod run_tests {
     /// record says so.
     #[test]
     fn stop_ends_the_batch_after_the_item_in_hand() {
-        let dir = fixture("stop");
+        let (dir, _cleanup) = fixture("stop");
         let fake = Fake::default();
         let mut run = Running::start_with(planned(&dir, &["first", "stopped", "after"]), vec![], clean::Spare::default(), fake.clone());
         finish(&mut run);
@@ -4464,7 +4471,7 @@ mod run_tests {
     fn what_clear_left_by_its_age_limit_is_not_called_new_since_the_scan() {
         let d = Done { kept_recent: 3, ..Done::default() };
         assert_eq!(d.left_alone().as_deref(), Some("3 newer than the age limit"));
-        let dir = fixture("kept");
+        let (dir, _cleanup) = fixture("kept");
         let mut run = Running::start_with(planned(&dir, &["kept"]), vec![], clean::Spare::default(), Fake::default());
         finish(&mut run);
         let mut text = String::new();
@@ -4484,7 +4491,7 @@ mod run_tests {
     /// its own, a plain removal with neither, and the Keep list as it was read just before.
     #[test]
     fn the_executor_is_handed_what_was_planned() {
-        let dir = fixture("handed");
+        let (dir, _cleanup) = fixture("handed");
         let fake = Fake::default();
         let kept_since = dir.join("kept-since");
         fake.keeps.lock().unwrap().extend([Ok(None), Ok(Some(kept_since)), Ok(None)]);
@@ -4516,7 +4523,7 @@ mod run_tests {
     /// on, the application is the refusal.
     #[test]
     fn the_privacy_refusal_comes_before_the_applications() {
-        let dir = fixture("order");
+        let (dir, _cleanup) = fixture("order");
         let fake = Fake::default();
         let mut run = Running::start_with(planned(&dir, &["both"]), vec![], clean::Spare::default(), fake.clone());
         finish(&mut run);
@@ -4667,7 +4674,7 @@ mod run_tests {
     /// ticked ([`clean::Spare::plan_roots`]).
     #[test]
     fn each_item_is_judged_in_the_whole_plan() {
-        let dir = fixture("plan-roots");
+        let (dir, _cleanup) = fixture("plan-roots");
         let fake = Fake::default();
         let mut plan = planned(&dir, &["first", "after"]);
         plan.roots = vec![dir.join("ticked")];
@@ -4684,7 +4691,7 @@ mod run_tests {
     /// to" again, and counted again), and counted again it is what it frees alone.
     #[test]
     fn the_review_counts_each_item_in_the_plan_the_ticks_make() {
-        let dir = fixture("plan-measure");
+        let (dir, _cleanup) = fixture("plan-measure");
         let (a, b) = (folder(&dir, "a"), folder(&dir, "b"));
         let fa = finding(&a, Risk::Green, Remedy::Delete, Action::Match { pattern: "*.bin".into() });
         let fb = finding(&b, Risk::Green, Remedy::Delete, Action::Match { pattern: "*.bin".into() });
@@ -4721,7 +4728,7 @@ mod run_tests {
     /// goes; a count made for another destination isn't shown as counted.
     #[test]
     fn whole_deletes_side_by_side_count_what_the_run_takes() {
-        let dir = fixture("plan-whole");
+        let (dir, _cleanup) = fixture("plan-whole");
         let mk = |n: &str| {
             let p = dir.join(n);
             std::fs::create_dir_all(&p).unwrap();
@@ -4787,7 +4794,7 @@ mod run_tests {
     /// goes, and Preview counts each file once, as the run takes it once.
     #[test]
     fn a_promoted_folder_covers_what_is_ticked_inside_it() {
-        let dir = fixture("promote");
+        let (dir, _cleanup) = fixture("promote");
         let parent = folder(&dir, "parent");
         let child = folder(&parent, "cache");
         let mut info = finding(&parent, Risk::Green, Remedy::Info, Action::Remove);
@@ -4813,7 +4820,7 @@ mod run_tests {
     /// more is owed, and due once that one ends, of the selection as it is then.
     #[test]
     fn a_recount_asked_for_mid_count_is_made_after_it() {
-        let dir = fixture("recount");
+        let (dir, _cleanup) = fixture("recount");
         let a = folder(&dir, "a");
         let fa = finding(&a, Risk::Green, Remedy::Delete, Action::Match { pattern: "*.bin".into() });
         let mut c = Cleanup::default();
@@ -4838,7 +4845,7 @@ mod run_tests {
     /// promoting a folder takes ticks only from rows under it.
     #[test]
     fn coverage_follows_the_findings() {
-        let dir = fixture("coverage");
+        let (dir, _cleanup) = fixture("coverage");
         let parent = folder(&dir, "parent");
         let mut info = finding(&parent, Risk::Green, Remedy::Info, Action::Remove);
         (info.action, info.command) = (None, None);
@@ -4871,7 +4878,7 @@ mod run_tests {
     /// exact only when counted in it as it is now; otherwise it is "up to".
     #[test]
     fn every_figure_is_exact_only_when_counted_in_the_selection_now() {
-        let dir = fixture("selection");
+        let (dir, _cleanup) = fixture("selection");
         let count_with = |c: &mut Cleanup, f: &Finding, bin_on: bool, keep: Vec<PathBuf>| {
             c.measure_to(vec![f.clone()], clean::Spare { keep, ..Default::default() }, bin_on);
             let until = Instant::now() + Duration::from_secs(60);
@@ -4994,7 +5001,7 @@ mod run_tests {
     /// The room read for another plan, or before the plan changed: "up to".
     #[test]
     fn a_to_bin_figure_is_exact_only_with_the_whole_plan_counted() {
-        let dir = fixture("bin-plan");
+        let (dir, _cleanup) = fixture("bin-plan");
         let five = |n: &str| {
             let p = dir.join(n);
             std::fs::create_dir_all(&p).unwrap();
@@ -5035,7 +5042,7 @@ mod run_tests {
     /// list the worker would load (another window's Keep makes it "up to").
     #[test]
     fn links_goals_and_other_windows_keeps_stay_up_to() {
-        let dir = fixture("up-to-r8");
+        let (dir, _cleanup) = fixture("up-to-r8");
         // a link run: never counted, always "up to"
         let keeper = folder(&dir, "a").join("keep.bin");
         let copy = folder(&dir, "b").join("copy.bin");
@@ -5105,7 +5112,7 @@ mod run_tests {
     /// list, whatever its caller brings.
     #[test]
     fn counts_hold_only_in_their_own_selection_and_keep_list() {
-        let dir = fixture("r9-counts");
+        let (dir, _cleanup) = fixture("r9-counts");
         let five = |n: &str, risk: Risk| {
             let p = dir.join(n);
             std::fs::create_dir_all(&p).unwrap();
@@ -5157,7 +5164,7 @@ mod run_tests {
     /// the one the consent boxes were ticked for: otherwise nothing is planned.
     #[test]
     fn a_plan_with_another_bin_setting_than_the_consent_runs_nothing() {
-        let dir = fixture("bin-consent");
+        let (dir, _cleanup) = fixture("bin-consent");
         let own = folder(&dir, "own");
         std::fs::write(own.join("data.bin"), b"12345").unwrap();
         let f = finding(&own, Risk::Orange, Remedy::Delete, Action::Remove);
@@ -5184,7 +5191,7 @@ mod run_tests {
     /// whose kept copy is inside a ticked folder doesn't run (its keeper would go from under it).
     #[test]
     fn only_ticked_items_cover_by_every_path() {
-        let dir = fixture("cover-paths");
+        let (dir, _cleanup) = fixture("cover-paths");
         let parent = folder(&dir, "parent");
         let inner = folder(&parent, "inner");
         let mut findings = vec![finding(&inner, Risk::Green, Remedy::Delete, Action::Remove)];
@@ -5228,7 +5235,7 @@ mod run_tests {
         wake_counts_with(|| {
             WOKEN.fetch_add(1, Ordering::SeqCst);
         });
-        let dir = fixture("wake");
+        let (dir, _cleanup) = fixture("wake");
         let p = dir.join("a");
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("data.bin"), b"12345").unwrap();
@@ -5265,7 +5272,7 @@ mod run_tests {
     /// told to stop, and a worker told to stop counts nothing more: it doesn't walk on.
     #[test]
     fn a_replaced_count_is_told_to_stop_and_counts_nothing_more() {
-        let dir = fixture("replaced");
+        let (dir, _cleanup) = fixture("replaced");
         let p = dir.join("a");
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("data.bin"), b"12345").unwrap();
@@ -5299,7 +5306,7 @@ mod run_tests {
     /// was counted with is as it is now: a Keep added meanwhile makes it "up to".
     #[test]
     fn a_report_bound_again_takes_back_its_counts() {
-        let dir = fixture("bound-again");
+        let (dir, _cleanup) = fixture("bound-again");
         let a = dir.join("a");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("data.bin"), b"12345").unwrap();

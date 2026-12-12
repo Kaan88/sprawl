@@ -1089,6 +1089,7 @@ mod history_file_tests {
     #[test]
     fn a_change_is_made_to_the_file_as_it_is_now_and_an_error_comes_back() {
         let dir = std::env::temp_dir().join(format!("sprawl-shell-history-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("searches.txt");

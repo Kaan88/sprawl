@@ -529,6 +529,7 @@ impl Settings {
 #[test]
 fn unreadable_settings_work_offline() {
     let dir = std::env::temp_dir().join(format!("sprawl-settings-unreadable-{}", std::process::id()));
+    let _cleanup_dir = crate::TestCleanup(dir.clone());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("Sprawl")).unwrap();
     let file = dir.join("Sprawl").join("settings.ini");

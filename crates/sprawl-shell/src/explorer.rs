@@ -195,6 +195,7 @@ mod tests {
     fn the_windows_reveal_all_opens_are_counted() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let base = std::env::temp_dir().join(format!("sprawl-reveal-{}-{nanos}", std::process::id()));
+        let _cleanup_base = crate::TestCleanup(base.clone());
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();

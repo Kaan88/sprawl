@@ -44,3 +44,14 @@ pub mod update_logic;
 pub mod update_apply;
 pub mod crash_log;
 pub mod remembered;
+
+#[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

@@ -360,6 +360,7 @@ mod tests {
     #[test]
     fn sees_a_new_file_and_finds_its_folder() {
         let dir = std::env::temp_dir().join(format!("dt-watch-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let w = Watcher::start(&dir).expect("watch");
@@ -380,6 +381,7 @@ mod tests {
     #[test]
     fn the_wake_is_called_after_a_batch_and_the_watcher_writes_nothing() {
         let dir = std::env::temp_dir().join(format!("dt-watch-wake-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -445,6 +447,7 @@ mod tests {
     #[test]
     fn a_flood_nobody_takes_is_bounded_and_counted() {
         let dir = std::env::temp_dir().join(format!("dt-watch-flood-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let w = Watcher::start(&dir).expect("watch");
@@ -475,6 +478,7 @@ mod tests {
     fn dropping_ends_the_thread_and_lets_the_folder_go_at_once() {
         for round in 0..20 {
             let dir = std::env::temp_dir().join(format!("dt-watch-drop-{}-{round}", std::process::id()));
+            let _cleanup_dir = crate::TestCleanup(dir.clone());
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("a")).unwrap();
             let w = Watcher::start(&dir).expect("watch");
@@ -488,6 +492,7 @@ mod tests {
             assert!(closed.load(Ordering::SeqCst), "the handle is closed by the drop, after the thread ended");
             assert!(t.elapsed() < Duration::from_secs(1), "the drop waits for the read to end, not for a change");
             let moved = dir.with_extension("moved");
+            let _cleanup_moved = crate::TestCleanup(moved.clone());
             let _ = std::fs::remove_dir_all(&moved);
             std::fs::rename(&dir, &moved).expect("the folder is not held after the drop");
             std::fs::remove_dir_all(&moved).unwrap();
@@ -497,6 +502,7 @@ mod tests {
     #[test]
     fn a_folder_that_goes_away_ends_the_thread_and_the_drop_still_closes_once() {
         let dir = std::env::temp_dir().join(format!("dt-watch-gone-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let w = Watcher::start(&dir).expect("watch");
@@ -510,6 +516,7 @@ mod tests {
         }
         // a handle of its own for as long as the Watcher lives: a new one opened now is not it
         let other = std::env::temp_dir().join(format!("dt-watch-gone2-{}", std::process::id()));
+        let _cleanup_other = crate::TestCleanup(other.clone());
         std::fs::create_dir_all(&other).unwrap();
         let w2 = Watcher::start(&other).expect("watch");
         std::thread::sleep(Duration::from_millis(100));

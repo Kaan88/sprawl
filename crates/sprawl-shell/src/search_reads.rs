@@ -569,6 +569,7 @@ mod reads_tests {
     #[test]
     fn a_newer_search_stops_an_older_ones_reading() {
         let dir = std::env::temp_dir().join(format!("sprawl-read-cancel-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
@@ -602,6 +603,7 @@ mod reads_tests {
     fn a_match_read_only_in_part_is_counted_and_said() {
         use sprawl_advisor::used::{Accessed, ANSWER_BUDGET, PER_PATH};
         let dir = std::env::temp_dir().join(format!("sprawl-read-part-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         let big = dir.join("big");
         std::fs::create_dir_all(&big).unwrap();
@@ -633,6 +635,7 @@ mod reads_tests {
     #[test]
     fn a_range_with_no_match_says_how_many_were_read() {
         let dir = std::env::temp_dir().join(format!("sprawl-read-decided-{}", std::process::id()));
+        let _cleanup_dir = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for n in ["a.txt", "b.txt", "gone.txt"] {

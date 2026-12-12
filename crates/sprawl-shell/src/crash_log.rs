@@ -41,11 +41,12 @@ mod tests {
     use super::*;
 
     /// A temp folder of its own, by its long name.
-    fn temp(tag: &str) -> PathBuf {
+    fn temp(tag: &str) -> (PathBuf, crate::TestCleanup) {
         let dir = std::env::temp_dir().join(format!("sprawl-crash-log-{}-{tag}", std::process::id()));
+        let cleanup = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        sprawl_core::canonical_root(&dir)
+        (sprawl_core::canonical_root(&dir), cleanup)
     }
 
     #[test]
@@ -55,7 +56,7 @@ mod tests {
 
     #[test]
     fn a_note_is_written_and_replaces_the_last_one() {
-        let dir = temp("record");
+        let (dir, _cleanup) = temp("record");
         let log = dir.join("Sprawl").join("crash.log");
         record("the first", Some(&log));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "the first", "its folder made where missing");
@@ -82,7 +83,7 @@ mod tests {
 
     #[test]
     fn a_real_panic_leaves_its_note_in_local_app_data() {
-        let dir = temp("panic");
+        let (dir, _cleanup) = temp("panic");
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["crash_log::tests::a_child_that_panics", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
@@ -104,7 +105,7 @@ mod tests {
     /// itself never panics on the failed print.
     #[test]
     fn a_panic_with_stderr_gone_still_leaves_its_note() {
-        let dir = temp("no-stderr");
+        let (dir, _cleanup) = temp("no-stderr");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["crash_log::tests::a_child_that_panics", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")

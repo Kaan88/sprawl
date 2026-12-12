@@ -9,11 +9,12 @@ use sprawl_install::{sha256_hex, FileEntry, FILES};
 use std::cell::{Cell, RefCell};
 
 /// A folder of its own in the temp folder, in its long form (CI's TEMP is an 8.3 name).
-fn fixture(tag: &str) -> PathBuf {
+fn fixture(tag: &str) -> (PathBuf, crate::TestCleanup) {
     let dir = std::env::temp_dir().join(format!("sprawl-apply-{}-{tag}", std::process::id()));
+    let cleanup = crate::TestCleanup(dir.clone());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    sprawl_core::canonical_root(&dir)
+    (sprawl_core::canonical_root(&dir), cleanup)
 }
 
 fn entry(name: &str, bytes: &[u8]) -> FileEntry {
@@ -50,7 +51,7 @@ fn staging_writes_each_checked_file_into_the_stage_and_refuses_a_bad_download() 
     if per_user_only().is_err() {
         return;
     }
-    let dir = fixture("stage");
+    let (dir, _cleanup) = fixture("stage");
     installed(&dir);
     let files: [(&str, &[u8]); 1] = [("sprawl.exe", b"new program")];
     let a = release("99.0.0", &files);
@@ -103,7 +104,7 @@ fn install_stops_the_others_only_after_the_files_check_out_then_swaps_keeps_reco
     if per_user_only().is_err() {
         return;
     }
-    let dir = fixture("install");
+    let (dir, _cleanup) = fixture("install");
     installed(&dir);
     let staged = staged_new(&dir, &[("sprawl.exe", b"new program")]);
     let (held, log) = install_logged(&dir, &staged, Ok(2));
@@ -135,7 +136,7 @@ fn a_bad_staged_file_stops_nothing_and_changes_nothing() {
     if per_user_only().is_err() {
         return;
     }
-    let dir = fixture("preflight");
+    let (dir, _cleanup) = fixture("preflight");
     installed(&dir);
     let mut staged = staged_new(&dir, &[("sprawl.exe", b"new program")]);
     staged[0].2 = sha256_hex(b"something else");
@@ -152,7 +153,7 @@ fn others_that_cannot_be_stopped_leave_the_installed_files_as_they_were() {
     if per_user_only().is_err() {
         return;
     }
-    let dir = fixture("stop-fails");
+    let (dir, _cleanup) = fixture("stop-fails");
     installed(&dir);
     let staged = staged_new(&dir, &[("sprawl.exe", b"new program")]);
     let why = "Another Sprawl process could not be stopped. Close it and try Update again.".to_string();
@@ -172,7 +173,7 @@ fn a_swap_that_fails_mid_way_puts_the_old_files_back() {
     if per_user_only().is_err() {
         return;
     }
-    let dir = fixture("mid-swap");
+    let (dir, _cleanup) = fixture("mid-swap");
     installed(&dir);
     let staged = staged_new(&dir, &[("sprawl.exe", b"new program"), (FILES[1], b"new bootstrap")]);
     // another program holds the second file open without letting it be renamed: sprawl.exe has
@@ -226,7 +227,7 @@ fn startup_cleanup_removes_what_an_update_left_and_only_that() {
     if per_user_only().is_err() {
         return;
     }
-    let dir = fixture("startup");
+    let (dir, _cleanup) = fixture("startup");
     installed(&dir);
     std::fs::write(dir.join("sprawl.exe.old"), b"old").unwrap();
     std::fs::write(dir.join("notes.old"), b"keep").unwrap();
@@ -256,7 +257,7 @@ fn setup_is_downloaded_into_a_new_folder_checked_and_held() {
     if per_user_only().is_err() {
         return;
     }
-    let parent = fixture("setup-fetch");
+    let (parent, _cleanup) = fixture("setup-fetch");
     let a = with_setup("9.9.9", b"setup bytes");
     let files: [(&str, &[u8]); 1] = [("Sprawl-Setup-9.9.9.exe", b"setup bytes")];
     let asked = Cell::new(0);
@@ -357,6 +358,7 @@ fn swap_tried(dir: &Path, p: &Path) -> (bool, bool, bool) {
 #[test]
 fn the_checked_setup_cannot_be_swapped_while_held() {
     let dir = std::env::temp_dir().join(format!("sprawl-held-setup-{}", std::process::id()));
+    let _cleanup_dir = crate::TestCleanup(dir.clone());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("Sprawl-Setup.exe");
@@ -404,6 +406,7 @@ fn path_with_me(me: &Path) -> std::ffi::OsString {
 #[test]
 fn a_failed_setup_brings_the_window_back() {
     let dir = std::env::temp_dir().join(format!("sprawl-setup-fails-{}", std::process::id()));
+    let _cleanup_dir = crate::TestCleanup(dir.clone());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let me = std::env::current_exe().unwrap();
@@ -450,6 +453,7 @@ fn a_failed_setup_brings_the_window_back() {
 fn the_setup_is_held_until_its_process_has_ended() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = std::env::temp_dir().join(format!("sprawl-setup-wait-{}", std::process::id()));
+    let _cleanup_dir = crate::TestCleanup(dir.clone());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(dir.with_extension("moved"));
     std::fs::create_dir_all(&dir).unwrap();
