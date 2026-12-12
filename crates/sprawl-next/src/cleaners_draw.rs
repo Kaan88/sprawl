@@ -515,7 +515,7 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
                 let procs = pg.procs.as_ref().map(|(_, p)| p);
                 let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, procs, std::time::SystemTime::now(), &pg.flow.privacy_shown);
                 let shown = |s: &str| pg.shown_text(s);
-                let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown);
+                let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown, false);
                 geo.sheet_list = sg.view;
                 geo.sheet_content = sg.content;
                 geo.sheet_bar = sg.bar;
@@ -1282,7 +1282,7 @@ fn side_draw(pg: &mut CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, caret_
         _ if pg.ask => {
             let mut k = crate::kit::Kit { p: d.p, pal: d.pal, t: d.t, hc: d.hc, hits: Vec::new(), hover: d.hover.clone(), held: d.held.clone() };
             let pending = (pg.memory.proposals.len(), pg.memory.cleaner_proposals.len());
-            let end = crate::ask_ai_draw::pane(&mut k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::CL_EXAMPLES, caret_on, false, pg.policy.profile, pending);
+            let end = crate::ask_ai_draw::pane(&mut k, view, y0, &mut pg.ai, &sprawl_shell::advisor_logic::CL_EXAMPLES, caret_on, false, pg.policy.profile, pending, None);
             d.hits.extend(k.hits);
             end
         }
@@ -1505,6 +1505,11 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         any = true;
     }
     y = if any { top + 30.0 + 6.0 } else { y + 4.0 };
+    if let Some(reply) = pg.ai.row_reply(&p.key) {
+        y = details_lab(d, x, y, "AI reply");
+        y += d.p.paragraph(Face::Ui, 12.5, x, y, w, reply, t.t1) + 4.0;
+        y += d.p.paragraph(Face::Ui, 12.0, x, y, w, crate::ask_ai_draw::REPLY_CHECK, t.t3) + 6.0;
+    }
     if showing_files && bytes > 0 {
         y = biggest_files(pg, d, x, y + 6.0, w, p);
     }

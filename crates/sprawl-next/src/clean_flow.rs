@@ -1037,7 +1037,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 }
             }
         }
-        FlowHit::Card | FlowHit::SheetBar => {}
+        FlowHit::ScanAgain | FlowHit::Card | FlowHit::SheetBar => {}
     }
     out
 }

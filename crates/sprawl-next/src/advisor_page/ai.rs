@@ -5,6 +5,8 @@ use sprawl_shell::cleanup_logic::{counts_as_space, held_in_app, key, untickable}
 use super::{AdvisorPage, Took};
 use crate::ask_ai::{self, Hit, Message};
 
+pub(super) mod saved;
+
 impl AdvisorPage {
     fn ai_generation(&self) -> Option<u64> {
         if self.scanning || self.analysing() || self.blocked.is_some() {
@@ -126,7 +128,8 @@ impl AdvisorPage {
             self.ai_finding_keys.push(key(&f.path));
             let _ = writeln!(extra, "- [id: finding/{i}] · {} · {path} · {:?} · {:?}{ticked}", f.title, f.risk, f.remedy);
         }
-        self.ai.ask(cfg, context, q, extra);
+        let target = if *hit == Hit::ExplainFinding { self.sel_finding().map(|(f, _)| key(&f.path)) } else { None };
+        self.ai.ask(cfg, context, q, extra, target);
         Ok(())
     }
 
@@ -155,15 +158,54 @@ impl AdvisorPage {
     }
 
     fn install_ai(&mut self, run: AiRun) {
-        let (Some(r), Some(t)) = (self.report.as_mut(), self.analysed.as_ref()) else { return };
-        let mut cl = self.cl.borrow_mut();
         // A review on the previous report holds the user's exact selection.
-        if cl.cleanup.is_reviewing() || cl.cleanup.running().is_some() || cl.flow.file_op {
-            self.ai.answer("Finish the current file operation, then ask again.".into());
-            return;
+        {
+            let cl = self.cl.borrow();
+            if cl.cleanup.is_reviewing() || cl.cleanup.running().is_some() || cl.flow.file_op {
+                self.ai.answer("Finish the current file operation, then ask again.".into());
+                return;
+            }
+            if cl.policy.persist && cl.policy.profile && !cfg!(test) {
+                if let Some(t) = &self.analysed {
+                    saved::save(&t.path_of(sprawl_core::ROOT), &run);
+                }
+            }
         }
+        let added = self.install_ai_findings(run.findings);
+        self.saved_more = None;
+        let mut cl = self.cl.borrow_mut();
+        let match_cleaners = !run.cleaner_proposals.is_empty();
+        ask_ai::remember(&mut cl.memory, &mut self.ai, run.prefs, run.labels, run.proposals, run.cleaner_proposals);
+        cl.save_memory_now();
+        if match_cleaners { cl.match_proposed_cleaners(); }
+        drop(cl);
+        self.rebuild_list();
+        self.ticks_owed = true;
+        if self.visible { self.bind_report_ticks(); }
+        let summary = sprawl_advisor::facts::clean_text_to(&run.summary, 4000);
+        let found = sprawl_shell::format::plural(added, "finding");
+        let rejected = if run.rejected.is_empty() { String::new() } else {
+            format!("\nSprawl rejected {}.", sprawl_shell::format::plural(run.rejected.len() as u64, "suggestion"))
+        };
+        self.ai.answer(format!("{} added {found}. {summary}{rejected}", run.model));
+    }
+
+    pub(super) fn install_saved_ai(&mut self, mut saved: saved::SavedRun) {
+        let added = if saved.findings.is_empty() {
+            0
+        } else {
+            let added = self.install_ai_findings(std::mem::take(&mut saved.findings));
+            self.rebuild_list();
+            added
+        };
+        self.saved_more = Some(saved.words(added));
+    }
+
+    fn install_ai_findings(&mut self, findings: Vec<Finding>) -> u64 {
+        let (Some(r), Some(t)) = (self.report.as_mut(), self.analysed.as_ref()) else { return 0 };
+        let mut cl = self.cl.borrow_mut();
         let model = |f: &sprawl_advisor::Finding| matches!(f.source, Source::Model(_));
-        let bound = self.visible && cl.cleanup.ticked_for() == Some(r.tree);
+        let bound = self.visible && !Self::cleaners_run(&cl) && cl.cleanup.ticked_for() == Some(r.tree);
         if bound {
             cl.cleanup.drop_ticks(r.findings.iter().filter(|f| model(f)).map(|f| key(&f.path)));
         }
@@ -176,7 +218,7 @@ impl AdvisorPage {
         let mut indexes = keep.iter();
         r.counted.retain(|_| *indexes.next().unwrap());
         r.kept.retain(|(f, _)| !model(f));
-        let (findings, kept) = cl.memory.filter(run.findings);
+        let (findings, kept) = cl.memory.filter(findings);
         r.kept.extend(kept);
         let mut added = 0;
         for f in findings {
@@ -203,20 +245,7 @@ impl AdvisorPage {
         if bound {
             cl.cleanup.findings_changed(&r.findings, &mut r.counted);
         }
-        let match_cleaners = !run.cleaner_proposals.is_empty();
-        ask_ai::remember(&mut cl.memory, &mut self.ai, run.prefs, run.labels, run.proposals, run.cleaner_proposals);
-        cl.save_memory_now();
-        if match_cleaners { cl.match_proposed_cleaners(); }
-        drop(cl);
         self.sel = None;
-        self.rebuild_list();
-        self.ticks_owed = true;
-        if self.visible { self.bind_report_ticks(); }
-        let summary = sprawl_advisor::facts::clean_text_to(&run.summary, 4000);
-        let found = sprawl_shell::format::plural(added, "finding");
-        let rejected = if run.rejected.is_empty() { String::new() } else {
-            format!("\nSprawl rejected {}.", sprawl_shell::format::plural(run.rejected.len() as u64, "suggestion"))
-        };
-        self.ai.answer(format!("{} added {found}. {summary}{rejected}", run.model));
+        added
     }
 }

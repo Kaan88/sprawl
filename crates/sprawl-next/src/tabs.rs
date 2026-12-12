@@ -128,6 +128,8 @@ pub enum Took {
     /// The Advisor's direct "Delete..." of the finding at `path`, whose row is node `node` of the
     /// scan on screen: the window's manual Delete takes it (`deleting.rs`).
     Delete { node: usize, path: PathBuf },
+    /// Start a fresh disk scan of the Advisor review's source.
+    ScanAgain { scan_id: u64, root: PathBuf },
     /// The body took it, and asks the window to show something on the map and the tree (the
     /// Advisor's Show in Tree, and Growth's History and Tideline).
     Map(MapAsk),
