@@ -56,7 +56,7 @@ pub fn command_section(cmd: Cmd) -> Option<Sec> {
     }
 }
 
-fn section_index(section: Sec) -> usize {
+pub(crate) fn section_index(section: Sec) -> usize {
     Sec::ALL.iter().position(|&s| s == section).unwrap_or(0)
 }
 
@@ -108,14 +108,9 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
 /// by the caller, through the window's [`MenuIo`](settings_data::MenuIo). A picture uses
 /// [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
-    env_of_with_community(page, settings_data::read_community_choice)
-}
-
-fn env_of_with_community(page: &Page, read: impl FnOnce() -> Option<bool>) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
     env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
     env.ai = sprawl_advisor::config::AiConfig::load();
-    env.community = read();
     // read only: `has_key` would move a key kept under the app's old name
     env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
     // the registry backups, read once here as 1.0.16 reads them when the page shows them (never
@@ -375,6 +370,23 @@ impl Next {
         }
     }
 
+    fn read_settings_community_choice(&mut self, read: impl FnOnce() -> Option<bool> + Send + 'static) {
+        let Some(post) = self.post.clone() else { return };
+        let Some(sp) = self.settings_open.as_mut() else { return };
+        if sp.draft.env.community.is_some() || crate::community_downloads::Preferences::read(&sp.draft.settings).choice.is_some() {
+            return;
+        }
+        let id = self.settings_community_read_id;
+        sp.draft.env.community_loading = true;
+        std::thread::spawn(move || post.send(Msg::SettingsCommunityChoice(id, read())));
+    }
+
+    pub(crate) fn take_settings_community_choice(&mut self, id: u64, choice: Option<bool>) {
+        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_community_read_id) {
+            sp.take_community_fallback(choice);
+        }
+    }
+
     /// [`open_settings`](Self::open_settings) but the window's title and redraw: true when the
     /// page opened (an open page goes to the section asked for instead).
     pub(crate) fn open_settings_section(&mut self, section: Sec, system_dark: bool, env: impl FnOnce(&Page) -> Env) -> bool {
@@ -383,6 +395,7 @@ impl Next {
             if !sp.closing() {
                 sp.open(sec);
             }
+            self.load_settings_keep_list();
             return false;
         }
         // not over a review: a setting saved there (the Recycle Bin) would change what its
@@ -401,10 +414,8 @@ impl Next {
             body.hide();
         }
         let mut env = env(&self.page);
-        // the Keep list as the Advisor's memory has it (read now, when no read has: 1.0.16's
-        // `memory_ready`); a picture's stand-ins stay
-        if env.kept.is_none() {
-            env.kept = self.keep_list();
+        if let Some(status) = self.community_status() {
+            env.community_status = status;
         }
         // how many recent searches are kept, as their file holds them now (a picture's stand-in
         // stays)
@@ -418,8 +429,9 @@ impl Next {
         // (the registry's only in the window `main` makes)
         env.menu = self.explorer_menu;
         let explorer = self.read_explorer_menu();
-        env.explorer = explorer.unwrap_or(self.page.explorer_menu);
-        env.explorer_busy = explorer.is_none();
+        env.explorer = explorer.value().unwrap_or(self.page.explorer_menu);
+        env.explorer_busy = explorer == settings_data::MenuRead::Busy;
+        env.explorer_unavailable = explorer == settings_data::MenuRead::Unavailable;
         env.alert_task = self.alert_task.clone();
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
@@ -431,6 +443,12 @@ impl Next {
             sp.draft.history.wake = self.history_disk_wake.clone();
         }
         self.settings_open = Some(sp);
+        self.load_settings_keep_list();
+        self.settings_alert_read_id += 1;
+        self.settings_community_read_id += 1;
+        if self.saves {
+            self.read_settings_community_choice(settings_data::read_community_choice);
+        }
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
         true
     }
@@ -513,6 +531,20 @@ impl Next {
     fn keep_list(&mut self) -> Option<Vec<String>> {
         let body = self.page.slots.get_mut(crate::page::CLEANERS_TAB).and_then(|s| s.body())?;
         body.keep_list().map(|k| k.iter().map(|p| p.display().to_string()).collect())
+    }
+
+    fn load_settings_keep_list(&mut self) {
+        if self.settings_open.as_ref().is_some_and(|sp| sp.section_of() == Sec::Cleaning && sp.draft.env.kept.is_none()) {
+            if let Some(kept) = self.keep_list() {
+                if let Some(sp) = &mut self.settings_open {
+                    sp.take_keep_list(kept);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn community_status(&mut self) -> Option<String> {
+        self.page.slots.get_mut(crate::page::CLEANERS_TAB)?.body()?.community_status()
     }
 
     /// Settings' Keep list Add or Remove: made and saved at once by the Cleaners tab's memory
@@ -728,6 +760,16 @@ impl Next {
         }
         let saved = with_saved(&self.page.settings, written, keys);
         let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
+        if stored.iter().any(|key| matches!(*key, "offline" | "oUpdates")) {
+            self.reset_held_update_retry();
+        }
+        if stored.iter().any(|key| crate::alert_task::changes_task(key)) {
+            self.settings_alert_read_id += 1;
+            if let Some(sp) = self.settings_open.as_mut() {
+                sp.saved_alert_settings();
+            }
+            self.refresh_settings_alert_status();
+        }
         if stored.contains(&"decimal") {
             sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
         }
@@ -820,6 +862,7 @@ impl Next {
         let before = sp.section_of();
         let out = sp.event(cx, event);
         if before != sp.section_of() {
+            self.load_settings_keep_list();
             self.refresh_settings_alert_status();
         }
         self.settings_outcome(cx, out);
@@ -858,15 +901,34 @@ mod tests {
     use crate::Args;
 
     #[test]
-    fn settings_uses_the_legacy_community_choice_until_the_wizard_choice_is_saved() {
-        let settings = Settings::default();
-        let page = Page::new(true, false, &settings, false);
-        let draft = settings_data::Draft::new(settings.clone(), env_of_with_community(&page, || Some(true)), settings_data::Store::Never);
-        assert!(draft.on("communityFetch"));
-        let mut saved = settings;
-        saved.remember("communityFetch", "0");
-        let draft = settings_data::Draft::new(saved, env_of_with_community(&page, || Some(true)), settings_data::Store::Never);
-        assert!(!draft.on("communityFetch"));
+    fn settings_skips_the_legacy_community_read_with_a_saved_choice() {
+        let (mut n, _, _, messages) = crate::updates_tests::window(Ok(None));
+        n.saves = false;
+        n.page.settings.remember("communityFetch", "0");
+        assert!(n.open_settings_section(Sec::Ai, true, |_| Env::default()));
+        n.read_settings_community_choice(|| panic!("the saved choice must skip the legacy read"));
+        let sp = n.settings_open.as_ref().unwrap();
+        assert!(!sp.draft.env.community_loading && !sp.draft.on("communityFetch"));
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn settings_reads_the_legacy_community_choice_on_a_worker_when_needed() {
+        let (mut n, _, _, messages) = crate::updates_tests::window(Ok(None));
+        n.saves = false;
+        assert!(n.open_settings_section(Sec::Ai, true, |_| Env::default()));
+        let ui = std::thread::current().id();
+        n.read_settings_community_choice(move || {
+            assert_ne!(std::thread::current().id(), ui);
+            Some(true)
+        });
+        assert!(n.settings_open.as_ref().unwrap().draft.env.community_loading);
+        let Msg::SettingsCommunityChoice(id, choice) = messages.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+            else { panic!("no community choice") };
+        n.take_settings_community_choice(id, choice);
+        let sp = n.settings_open.as_ref().unwrap();
+        assert!(sp.draft.on("communityFetch"));
+        assert!(!sp.draft.env.community_loading && !sp.draft.dirty());
     }
     use mdshared_ui::gfx::Gfx;
 

@@ -104,6 +104,7 @@ mod alert_task;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
+mod community_downloads;
 mod clock;
 mod delete_draw;
 mod delete_host;
@@ -317,6 +318,7 @@ pub(crate) enum Msg {
     SettingsSavedLate(settings_data::SaveAttempt, Settings, Option<u64>),
     SetupChoices(u64, setup::ProfileChoices),
     AlertStatus(u64, &'static str),
+    SettingsCommunityChoice(u64, Option<bool>),
     SearchScopeLanded(u64, Result<ScopeWrite, String>),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
@@ -601,6 +603,7 @@ struct Next {
     setup_close_requested: bool,
     setup_close_warning: Option<String>,
     settings_alert_read_id: u64,
+    settings_community_read_id: u64,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
     /// Restart as Administrator's questions to the system and its launch: the system's only in the
@@ -1345,6 +1348,7 @@ impl Next {
             setup_close_requested: false,
             setup_close_warning: None,
             settings_alert_read_id: 0,
+            settings_community_read_id: 0,
             theme_io: settings_host::ThemeIo::SYSTEM,
             mcp: None,
             filter_job: None,
@@ -2551,6 +2555,11 @@ impl Next {
     fn background(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.take_background() {
             self.quit_window(cx);
+        } else if self.settings_open.is_some() {
+            let status = self.community_status();
+            if let (Some(sp), Some(status)) = (&mut self.settings_open, status) {
+                sp.refresh_community_status(status);
+            }
         }
     }
 
@@ -3654,25 +3663,31 @@ impl Next {
     /// Options > Add "Scan with Sprawl" to Explorer: the entry added or removed, and what 1.0.16
     /// said of it in the footer. The tick is then what the registry has.
     fn toggle_explorer_menu(&mut self) {
-        let Some(installed) = self.read_explorer_menu() else {
-            self.page.said = Some(settings_data::MENU_BUSY.into());
-            return;
+        let installed = match self.read_explorer_menu() {
+            settings_data::MenuRead::Ready(installed) => installed,
+            state => {
+                let why = if state == settings_data::MenuRead::Busy { settings_data::MENU_BUSY } else { settings_data::MENU_UNAVAILABLE };
+                self.page.said = Some(why.into());
+                return;
+            }
         };
         let on = !installed;
         self.page.said = Some(explorer_menu_said((self.explorer_menu.set)(on), on).into());
         self.read_explorer_menu();
     }
 
-    pub(crate) fn read_explorer_menu(&mut self) -> Option<bool> {
+    pub(crate) fn read_explorer_menu(&mut self) -> settings_data::MenuRead {
         let installed = (self.explorer_menu.installed)();
-        self.explorer_menu_pending = installed.is_none();
-        if let Some(on) = installed {
+        self.explorer_menu_pending = installed == settings_data::MenuRead::Busy;
+        if let Some(on) = installed.value() {
             self.page.set_explorer_menu(on);
+        }
+        if !self.explorer_menu_pending {
             if let Some(wizard) = &mut self.setup_wizard {
-                wizard.refresh_explorer_menu(on);
+                wizard.refresh_explorer_menu(installed);
             }
             if let Some(settings) = &mut self.settings_open {
-                settings.refresh_explorer_menu(on);
+                settings.refresh_explorer_menu(installed);
             }
         }
         installed
@@ -5677,6 +5692,7 @@ impl App for Next {
                 Msg::Theme => self.theme(cx, platform::system_is_dark()),
                 Msg::SetupChoices(id, choices) => self.take_setup_choices(id, choices),
                 Msg::AlertStatus(id, status) => self.take_settings_alert_status(id, status),
+                Msg::SettingsCommunityChoice(id, choice) => self.take_settings_community_choice(id, choice),
                 Msg::Welcome(observed, mut welcome) if self.inventory_at == Some(observed) => {
                     if matches!(self.page.armed.held(), Some(Hover::Welcome(_))) { self.page.armed.cancel(); }
                     let can_restart = self.profile && self.saves && !self.time && self.bench.is_none();

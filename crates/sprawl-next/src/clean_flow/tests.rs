@@ -45,6 +45,7 @@ pub(crate) struct Fake {
     /// Each read of the Keep list, with the thread it was made on (a count's worker reads it,
     /// never the window's thread).
     pub(crate) reads: std::sync::Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+    pub(crate) community: Option<(crate::community_downloads::Preferences, Memory, Vec<sprawl_advisor::cleaners::CleanerDef>)>,
 }
 
 impl Default for Fake {
@@ -64,6 +65,7 @@ impl Default for Fake {
             kept: Vec::new(),
             stamp: None,
             reads: Default::default(),
+            community: None,
         }
     }
 }
@@ -75,6 +77,10 @@ impl World for Fake {
     fn privacy_setting_on(&self) -> bool {
         self.asked.borrow_mut().push("privacy");
         self.privacy
+    }
+    fn community_current(&self, reviewed: &[&sprawl_advisor::cleaners::CleanerDef]) -> bool {
+        self.asked.borrow_mut().push("community");
+        self.community.as_ref().is_some_and(|(prefs, memory, defs)| crate::community_downloads::selection_current(*prefs, memory, reviewed, defs))
     }
     fn elevated_risk(&self, _command: &str) -> Option<String> {
         self.risky.then(|| "a program in a folder you can change".to_string())
@@ -328,6 +334,37 @@ fn gate_owed_refuses_and_closes_the_review_when_the_rules_changed() {
     assert_eq!(b.press(&Fake::default()), Err(Refusal::Owed));
     assert!(!b.c.is_reviewing());
     assert_eq!(Refusal::Owed.words().as_deref(), Some(OWED));
+}
+
+#[test]
+fn run_refuses_community_cleaners_changed_or_disabled_since_review() {
+    let (cleaners, _) = sprawl_advisor::community::convert_winapp2("[A Cache]\nFileKey1=%LocalAppData%\\A\\Cache|*.*|RECURSE");
+    let mut pack = RulePack::empty("Sample");
+    pack.cleaners = cleaners;
+    let defs = sprawl_advisor::cleaners::catalogue(&[pack]);
+    let def = &defs[0];
+    let mut f = finding("Cache", Risk::Amber, Action::Remove);
+    f.source = Source::Rule(def.parts[0].rule.clone());
+    let mut saved = Memory::fresh();
+    saved.community_off = false;
+    saved.community_on.insert(def.id.clone(), sprawl_advisor::community::fingerprint(&def.text));
+    let prefs = crate::community_downloads::Preferences { choice: None, offline: true, days: 7 };
+    assert!(crate::community_downloads::selection_current(prefs, &saved, &[def], &defs));
+    let mut changed = defs.clone();
+    changed[0].text.push('\n');
+    let mut disabled = saved.clone();
+    disabled.community_on.clear();
+    let off = crate::community_downloads::Preferences { choice: Some(false), ..prefs };
+    for (prefs, memory, current) in [(prefs, saved.clone(), changed), (prefs, disabled, defs.clone()), (prefs, saved.clone(), Vec::new()), (off, saved.clone(), defs.clone())] {
+        let mut b = Bench::new(vec![f.clone()], vec![]);
+        b.report.catalogue.extend(defs.clone());
+        b.memory = saved.clone();
+        b.review_all();
+        let world = Fake { community: Some((prefs, memory, current)), ..Fake::default() };
+        assert_eq!(b.press(&world), Err(Refusal::Owed));
+        assert!(!b.c.is_reviewing());
+        assert_eq!(*world.asked.borrow(), ["community"]);
+    }
 }
 
 #[test]

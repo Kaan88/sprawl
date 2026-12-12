@@ -181,7 +181,7 @@ fn alert_rows_explain_what_the_checks_read() {
 
 #[cfg(test)]
 #[test]
-fn settings_displays_the_deferred_provider_web_and_community_choices_from_setup() {
+fn settings_shows_setup_ai_choices_and_allows_editing_community_downloads() {
     use crate::settings_data::{Env, Store, WIZARD_PROVIDER};
     use sprawl_shell::settings::Settings;
     let mut settings = Settings::default();
@@ -192,11 +192,12 @@ fn settings_displays_the_deferred_provider_web_and_community_choices_from_setup(
     let mut rows = build(&draft, Sec::Ai, None, 0);
     rows.refresh(&draft, true);
     assert_eq!(rows.form.value(rows.id_of("ai").unwrap()), Some(Value::Choice(4)));
-    for key in ["aiWebLookup", "communityFetch"] {
-        let id = rows.id_of(key).unwrap();
-        assert_eq!(rows.form.value(id), Some(Value::Bool(true)));
-        assert!(rows.form.disabled_reason(id).is_some());
-    }
+    let web = rows.id_of("aiWebLookup").unwrap();
+    assert_eq!(rows.form.value(web), Some(Value::Bool(true)));
+    assert!(rows.form.disabled_reason(web).is_some());
+    let community = rows.id_of("communityFetch").unwrap();
+    assert_eq!(rows.form.value(community), Some(Value::Bool(true)));
+    assert_eq!(rows.form.disabled_reason(community), None);
 }
 
 #[cfg(test)]
@@ -608,6 +609,9 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
+        if *name == "Offline and downloads" {
+            r.describe(name, &d.env.community_status);
+        }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
             if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
                 r.describe(name, status);
@@ -658,9 +662,6 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
             _ => rows.setup_pref(pref),
         }
         rows.key = None;
-    }
-    if keys.contains(&"communityFetch") {
-        rows.paragraph("Sprawl saves your community cleaner choice. Downloads return in Sprawl 2.1.");
     }
     if keys.contains(&"snapshots") {
         rows.header("Disk space alerts");
@@ -740,6 +741,18 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn set_community_status(&mut self, status: &str) {
+        for (heading, text) in self.group_help.iter_mut().filter(|(heading, _)| heading == "Offline and downloads") {
+            status.clone_into(text);
+            self.form.describe_group(heading, status);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn group_description(&self, heading: &str) -> Option<&str> {
+        self.group_help.iter().find(|(name, _)| name == heading).map(|(_, text)| text.as_str())
+    }
+
     pub(crate) fn set_alert_status(&mut self, status: &str) {
         for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
             status.clone_into(text);
@@ -835,6 +848,10 @@ impl Built {
             }
             let reason = if *key == "oExplorer" && d.env.explorer_busy {
                 Some(crate::settings_data::MENU_BUSY)
+            } else if *key == "oExplorer" && d.env.explorer_unavailable {
+                Some(crate::settings_data::MENU_UNAVAILABLE)
+            } else if *key == crate::community_downloads::SETTING && d.env.community_loading {
+                Some("Reading your community cleaner preference.")
             } else if not_wired(key) && !(d.setup && crate::settings_data::setup_only(key)) {
                 Some(not_wired_reason(key))
             } else if crate::settings_data::is_admin(key) && !d.env.elevated {

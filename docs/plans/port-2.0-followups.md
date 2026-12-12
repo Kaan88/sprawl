@@ -18,7 +18,7 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 
 - Batch 10 and 20 hand check: enable and disable an alert from the wizard's History step and verify the limited Windows task is registered and removed. The wizard uses the same scheduler as Settings.
 - Batch 23: bring the wizard's `wizardAiProvider` and `aiWebLookup` choices into the reviewed provider editor. Wire provider discovery, requests, and model and credential setup through the reviewed provider and offline checks.
-- Batch 23: bring the wizard's `communityFetch` choice into the reviewed community preference and download path. It must still respect Work offline and leave each downloaded cleaner disabled until approved.
+- Batch 23 hand check: Finish Setup with community downloads enabled, verify that the first eligible Advisor or Cleaners check honors the choice, and verify that Work offline prevents requests and new cleaners stay disabled until approved.
 
 ## Release checks (batch 24)
 
@@ -98,7 +98,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - PR 52 (2.0 blockers), for 2.1:
   - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`) and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
-  - Restore preference defaults leaves the settings still due in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup` and the remaining `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
+  - Restore preference defaults leaves the settings still due in 2.1 as saved (`uninstaller`, `searchColsHidden`, `aiWebLookup` and the remaining `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Reset them once they are wired again.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
@@ -117,3 +117,4 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
   - `check_program`: parse the PE resource directory and import table properly, instead of searching the bytes for the version strings and `MddBootstrapInitialize`.
   - Tests: give the clean-up log its own folder in tests (a seam over `cleanup_logic`'s log directory), so no test can write or prune the real `%LOCALAPPDATA%\Sprawl\Cleanup logs`.
 - Batch 20 release verification. In a disposable Windows account, upgrade a 1.0.16 install that already has alerts enabled and verify that its existing task still launches `sprawl.exe --check`. Verify click, dismissal and timeout of the Windows notification, then turn off both alerts and confirm the task is removed. Automated tests inject task registration and notification display.
+- Batch 23 rule approvals. Wire the separate management of imported and approved rule definitions, including forgetting them. The community catalogue uses its existing per-definition enablement and its own pack switches.

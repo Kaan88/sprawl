@@ -52,7 +52,7 @@ fn window_with(tag: &str, look: Result<Option<Avail>, String>, run: Run) -> (spr
     let seen = Arc::new(Seen::default());
     let mut m = Machine::inert();
     m.setup_parent = Some(parent.clone());
-    m.fetch = Arc::new(|_, _| Ok(SETUP.to_vec()));
+    m.fetch = Arc::new(|_, _, permit| { permit()?; Ok(SETUP.to_vec()) });
     let s = seen.clone();
     let run = Mutex::new(Some(run));
     m.run_setup = Arc::new(move |_, path, args| {
@@ -239,7 +239,7 @@ fn an_install_that_ends_any_other_way_leaves_nothing_for_the_next_update() {
     let _ = std::fs::remove_dir_all(parent);
     // a Setup that doesn't download intact is never run
     let (_cleanup, mut n, messages, seen, parent) = window_with("bad", Ok(Some(latest())), Some(None));
-    n.updater.machine.fetch = Arc::new(|_, _| Ok(b"something else".to_vec()));
+    n.updater.machine.fetch = Arc::new(|_, _, permit| { permit()?; Ok(b"something else".to_vec()) });
     press_install(&mut n);
     assert_eq!(next_step(&mut n, &messages), Effect::None);
     assert_eq!(next_step(&mut n, &messages), Effect::None);

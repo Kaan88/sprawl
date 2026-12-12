@@ -131,9 +131,9 @@ impl Wizard {
         self.rows = settings_rows::build_setup(&self.draft, self.step, self.drive_page);
     }
 
-    pub(crate) fn refresh_explorer_menu(&mut self, installed: bool) {
-        if self.draft.env.explorer_busy {
-            self.draft.take_explorer_snapshot(Some(installed));
+    pub(crate) fn refresh_explorer_menu(&mut self, state: crate::settings_data::MenuRead) {
+        if self.draft.env.explorer_busy || self.draft.env.explorer_unavailable {
+            self.draft.take_explorer_snapshot(state, true);
             self.rows.refresh(&self.draft, true);
         }
     }
@@ -376,7 +376,7 @@ impl Next {
         self.page.settings.bool(WIZARD_DONE) == Some(true)
     }
 
-    fn setup_save_pending(&self) -> bool {
+    pub(crate) fn setup_save_pending(&self) -> bool {
         self.setup_wizard.as_ref().is_some_and(|wizard| wizard.saving.is_some())
             || self.setup_offer.as_ref().is_some_and(|offer| offer.saving.is_some())
     }
@@ -420,8 +420,9 @@ impl Next {
         let env = Env {
             drives: settings_host::fixed(&self.page),
             menu: self.explorer_menu,
-            explorer: explorer.unwrap_or(self.page.explorer_menu),
-            explorer_busy: explorer.is_none(),
+            explorer: explorer.value().unwrap_or(self.page.explorer_menu),
+            explorer_busy: explorer == crate::settings_data::MenuRead::Busy,
+            explorer_unavailable: explorer == crate::settings_data::MenuRead::Unavailable,
             alert_task: self.alert_task.clone(),
             ..Env::default()
         };
@@ -1020,6 +1021,26 @@ mod tests {
         let wizard = n.setup_wizard.as_ref().unwrap();
         assert_eq!(wizard.rows.form.disabled_reason(id), None);
         assert!(wizard.draft.on("oExplorer"));
+    }
+
+    #[test]
+    fn explorer_permanent_read_failure_stops_retrying_and_explains_the_disabled_row() {
+        let mut n = window(Settings::default());
+        n.explorer_menu = menu_fake::IO;
+        menu_fake::reset(true, true);
+        n.read_explorer_menu();
+        menu_fake::busy(true);
+        assert!(n.open_setup());
+        assert!(n.explorer_menu_pending);
+        menu_fake::unavailable();
+        n.read_explorer_menu();
+        assert!(!n.explorer_menu_pending);
+        let wizard = n.setup_wizard.as_mut().unwrap();
+        wizard.step = 3;
+        wizard.rebuild();
+        let id = wizard.rows.id_of("oExplorer").unwrap();
+        assert_eq!(wizard.rows.form.disabled_reason(id), Some(crate::settings_data::MENU_UNAVAILABLE));
+        assert!(n.page.explorer_menu);
     }
 
     #[test]

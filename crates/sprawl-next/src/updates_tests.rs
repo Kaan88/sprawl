@@ -403,6 +403,42 @@ fn update_dispatch_reads_the_saved_policy_on_its_worker() {
 }
 
 #[test]
+fn a_held_update_backs_off_after_each_saved_policy_veto() {
+    let (mut n, looks, _, messages) = window(Ok(None));
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let saved = offline.clone();
+    n.updater.network_settings = Some(Arc::new(move || {
+        let mut settings = Settings::default();
+        settings.remember("wizard_done", "1");
+        settings.remember("offline", if saved.load(Ordering::Acquire) { "1" } else { "0" });
+        settings
+    }));
+    n.page.settings.forget("wizard_done");
+    let mut now = Instant::now();
+    n.update_tick(now, |_| {});
+    n.page.settings.remember("wizard_done", "1");
+    for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+        let due = now + Duration::from_secs(seconds);
+        let mut armed = None;
+        n.update_tick(now, |at| armed = Some(at));
+        let Msg::Update(answer @ Answer::Deferred) = messages.recv_timeout(Duration::from_secs(5)).unwrap()
+            else { panic!("the saved offline setting should veto the check") };
+        n.update_answer(answer);
+        assert_eq!(armed, Some(due));
+        assert!(n.updater.schedule.held());
+        n.update_tick(due - Duration::from_millis(1), |_| panic!("the current retry is already armed"));
+        assert!(!n.updater.running);
+        now = due;
+    }
+    assert_eq!(looks.load(Ordering::SeqCst), 0);
+    offline.store(false, Ordering::Release);
+    n.update_tick(now, |_| {});
+    deliver(&mut n, &messages);
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    assert!(!n.updater.schedule.held());
+}
+
+#[test]
 fn a_timing_run_and_a_window_not_on_screen_never_start_the_schedule() {
     let (mut n, looks, _, _messages) = window(Ok(None));
     n.profile = false;

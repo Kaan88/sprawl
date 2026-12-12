@@ -18,7 +18,7 @@
 //! [`Hive`] so tests run against a fake one and never touch the registry.
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
@@ -103,15 +103,37 @@ fn this_exe() -> Option<String> {
 
 struct MenuTurn(HANDLE);
 
-impl MenuTurn {
-    fn take(name: &str, wait_ms: u32) -> Option<Self> {
-        let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.ok()?;
-        if matches!(unsafe { WaitForSingleObject(handle, wait_ms) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
-            Some(Self(handle))
-        } else {
-            unsafe { let _ = CloseHandle(handle); }
-            None
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuRead {
+    Ready(bool),
+    Busy,
+    Unavailable,
+}
+
+impl MenuRead {
+    pub fn value(self) -> Option<bool> {
+        match self {
+            Self::Ready(on) => Some(on),
+            Self::Busy | Self::Unavailable => None,
         }
+    }
+}
+
+enum LockError {
+    Busy,
+    Unavailable,
+}
+
+impl MenuTurn {
+    fn take(name: &str, wait_ms: u32) -> Result<Self, LockError> {
+        let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.map_err(|_| LockError::Unavailable)?;
+        let error = match unsafe { WaitForSingleObject(handle, wait_ms) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Self(handle)),
+            WAIT_TIMEOUT => LockError::Busy,
+            _ => LockError::Unavailable,
+        };
+        unsafe { let _ = CloseHandle(handle); }
+        Err(error)
     }
 
     fn account_name() -> Option<String> {
@@ -136,7 +158,7 @@ pub fn with_install_cleanup<T>(remove: impl FnOnce() -> T) -> Option<T> {
 }
 
 fn with_turn<T>(name: &str, wait_ms: u32, change: impl FnOnce() -> T) -> Option<T> {
-    let _turn = MenuTurn::take(name, wait_ms)?;
+    let _turn = MenuTurn::take(name, wait_ms).ok()?;
     Some(change())
 }
 
@@ -170,13 +192,26 @@ fn a_menu_change_cannot_interleave_with_the_old_install_restore() {
         let restore = menu.load(SeqCst);
         menu.store(false, SeqCst); // the old uninstaller removed the verb
         std::thread::scope(|s| {
-            assert_eq!(s.spawn(|| with_turn(&name, 0, || menu.store(false, SeqCst))).join().unwrap(), None);
+            s.spawn(|| {
+                assert!(matches!(MenuTurn::take(&name, 0), Err(LockError::Busy)));
+                assert_eq!(with_turn(&name, 0, || menu.store(false, SeqCst)), None);
+            }).join().unwrap();
         });
         assert_eq!(with_turn(&name, 0, || menu.store(restore, SeqCst)), Some(()));
     }).unwrap();
     assert!(menu.load(SeqCst));
     assert_eq!(with_turn(&name, 0, || menu.store(false, SeqCst)), Some(()));
     assert!(!menu.load(SeqCst));
+}
+
+#[test]
+fn a_mutex_creation_error_is_unavailable_instead_of_busy() {
+    use windows::Win32::System::Threading::CreateEventW;
+    let name = format!("Local\\Sprawl.ExplorerMenu.TEST.Event.{}", std::process::id());
+    let event = unsafe { CreateEventW(None, false, false, &HSTRING::from(name.as_str())) }.unwrap();
+    let result = MenuTurn::take(&name, 0);
+    unsafe { CloseHandle(event).unwrap(); }
+    assert!(matches!(result, Err(LockError::Unavailable)));
 }
 
 /// Whether the menu is installed for this account (1.0.16's `explorer_menu_installed`). False in a
@@ -189,11 +224,16 @@ pub fn installed() -> bool {
 }
 
 /// A busy cleanup can temporarily remove the verb. A UI can retain its last stable state.
-pub fn try_installed() -> Option<bool> {
+pub fn try_installed() -> MenuRead {
     if crate::settings::read_only() {
-        return Some(false);
+        return MenuRead::Ready(false);
     }
-    with_turn(&MenuTurn::account_name()?, 0, || installed_in(&mut CurrentUser))
+    let Some(name) = MenuTurn::account_name() else { return MenuRead::Unavailable };
+    match MenuTurn::take(&name, 0) {
+        Ok(_turn) => MenuRead::Ready(installed_in(&mut CurrentUser)),
+        Err(LockError::Busy) => MenuRead::Busy,
+        Err(LockError::Unavailable) => MenuRead::Unavailable,
+    }
 }
 
 /// The user's own keys (`HKEY_CURRENT_USER`), each opened for the one step and closed after.
