@@ -28,6 +28,17 @@ use sprawl_install::{sha256_hex, FileEntry, Manifest, FILES, MANIFEST, PUBLIC_KE
 
 mod check;
 #[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod accept_tests;
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -683,16 +694,5 @@ mod tests {
         assert_eq!(f["Silent"], "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
         // Setup's own [Run] starts Sprawl only when not silent, so the silent run starts nothing
         assert!(!f["Silent"].as_str().unwrap().contains("RESTARTSPRAWL"));
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
-
-#[cfg(test)]
-impl Drop for TestCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
