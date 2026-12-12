@@ -23,10 +23,11 @@
 //! is over (or the one with a dropdown open, or the one a press went to until its release), the
 //! keyboard to the one last pressed.
 
+use crate::theme_style::DrawTheme;
 use std::collections::HashMap;
 
-use mdshared_ui::controls::button::{self, Kind};
-use mdshared_ui::controls::field::{self, FramedField};
+use crate::theme_style::button::{self, Kind};
+use crate::theme_style::field::{self, FramedField};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
 use mdshared_ui::glyph;
 use std::time::Instant;
@@ -72,7 +73,7 @@ pub const FIND_TIMER: &str = "settings-find";
 pub const RECENT_CLEARED: &str = "Recent searches cleared. Pinned searches stay.";
 /// What the bar says after Restore preference defaults (1.0.16's words, in this page's voice),
 /// and the sentence added when Sprawl is not elevated.
-pub const RESTORED: &str = "Your preferences are back to their defaults, apart from those that return in Sprawl 2.1. Press Save to keep that, or Cancel to keep them as they were.";
+pub const RESTORED: &str = "Preference defaults are staged. Press Save to keep them, or Cancel to discard them.";
 pub const RESTORED_ADMIN: &str = " Administrator permissions are unchanged unless Sprawl runs as administrator.";
 
 /// What the toolkit's shaped text selection needs of the window: its fonts, the time, the scale.
@@ -763,10 +764,17 @@ impl SettingsPage {
     // ---- drawing ---------------------------------------------------------------------------
 
     /// Draws the page in `area` (the window under its title row).
+    #[cfg(test)]
     pub fn draw(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
+        self.draw_animated(p, area, caret_on, None);
+    }
+
+    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>) {
         let (pal, ink) = self.colors();
+        let theme = crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced());
+        let _theme = theme.scope();
         let (rail, head, body, foot, main) = Self::lay(area);
-        p.fill(area, pal.page);
+        if p.frost_key().is_none() { p.fill(area, pal.page); }
         self.geo = Geometry { area, body, ..Geometry::default() };
 
         // the groups first, so that the header and the rail know what is shown
@@ -774,14 +782,14 @@ impl SettingsPage {
         self.ensure(self.sec, None);
         let sec = self.sec;
         if self.is_theme() {
-            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, body));
+            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, &pal, body));
             self.shown = Shown::Theme(wide);
         } else {
             self.shown = Shown::All;
             self.sync_shown();
             let all_fit = {
                 let b = self.built[sec].as_mut().expect("built");
-                b.form.layout(p, body);
+                b.layout(p, &pal, body);
                 Self::fits(&b.form, body)
             };
             if !all_fit {
@@ -806,8 +814,8 @@ impl SettingsPage {
         // the main side: the header, the groups, the bar
         self.draw_head(p, &pal, &ink, head);
         match self.shown {
-            Shown::All => self.built[sec].as_mut().expect("built").form.draw(p, &pal, body, caret_on),
-            Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").form.draw(p, &pal, body, caret_on),
+            Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, anim.map(|anim| (anim, mdshared_ui::anim::Id::new("Settings").with(sec)))),
+            Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, anim.map(|anim| (anim, mdshared_ui::anim::Id::new("Settings").with(sec).with(g)))),
             Shown::Theme(_) => {
                 let (icon_face, draft) = (self.icon_face, &self.draft);
                 let theme_hit = |h: Option<Hit>| match h {
@@ -822,7 +830,7 @@ impl SettingsPage {
         }
         self.draw_foot(p, &pal, foot, main);
         // the rail over its own ground, after the groups: its popups hang over them
-        p.fill(rail, pal.page);
+        if p.frost_key().is_none() { p.fill(rail, pal.page); }
         p.fill(Rect::new(rail.right() - 1.0, rail.y, 1.0, rail.h), pal.line);
         self.draw_rail(p, &pal, &ink, rail, caret_on);
         self.draw_results(p, &pal, &ink);
@@ -928,7 +936,7 @@ impl SettingsPage {
         };
         let right = if reset.w > 0.0 { reset.x - 14.0 } else { head.right() - PAD };
         let room = (right - x).max(0.0);
-        p.text(Face::Semibold, 20.0, x, icon.y + 11.0, sec.title(), pal.text, room);
+        p.theme_text(Face::Semibold, 20.0, x, icon.y + 11.0, sec.title(), pal.text, room);
         let n = settings_rows::count(sec);
         let counts = |groups: usize| format!("{groups} {} \u{b7} {n} {}", if groups == 1 { "group" } else { "groups" }, if n == 1 { "setting" } else { "settings" });
         let sub = match self.shown {
@@ -938,16 +946,12 @@ impl SettingsPage {
             }
             Shown::Theme(false) => {
                 let g = self.one_group().unwrap_or(0);
-                format!("Group {} of {}. {} of {} options are live here.", g + 1, settings_theme::GROUP_NAMES.len(), settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len())
+                format!("Group {} of {}", g + 1, settings_theme::GROUP_NAMES.len())
             }
-            Shown::Theme(true) => {
-                let (live, all) = (settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len());
-                let long = format!("{}. {live} of {all} options are live. {}", counts(settings_theme::GROUPS), sprawl_shell::later::THEME_REST);
-                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. {}", counts(settings_theme::GROUPS), sprawl_shell::later::THEME_REST) }
-            }
+            Shown::Theme(true) => counts(settings_theme::GROUPS),
             Shown::All => format!("{}, all on this page", counts(self.built[self.sec].as_ref().map_or(0, |b| b.headings.len()))),
         };
-        p.text(Face::Ui, 12.0, x, icon.y + 30.0, &sub, pal.faint, room);
+        p.theme_text(Face::Ui, 12.0, x, icon.y + 30.0, &sub, pal.faint, room);
         if reset.w > 0.0 {
             self.geo.reset = reset;
             self.draw_button(p, pal, reset, label, Kind::Secondary, Hit::Reset, false);
@@ -994,7 +998,7 @@ impl SettingsPage {
         };
         // the line that fits: the short form of the standing one, or a note over two lines
         let room = (right.x - left.right() - 28.0).max(0.0);
-        let text = if self.note.is_none() && !self.closing && p.measure(Face::Ui, 12.0, &long) > room { "Changes apply when you press Save.".to_string() } else { long };
+        let text = if self.note.is_none() && !self.closing && p.theme_measure(Face::Ui, 12.0, &long) > room { "Changes apply when you press Save.".to_string() } else { long };
         let lines = crate::settings_theme::wrap(p, Face::Ui, 12.0, room, &text);
         let ink = if bad { pal.warn } else { pal.muted };
         // three lines at most (what a Put back says of the values it left can take three)
@@ -1002,9 +1006,9 @@ impl SettingsPage {
         // what was drawn of the note, and all it wrapped to
         self.geo.foot_lines = (n, lines.len());
         for (i, line) in lines.iter().take(FOOT_LINES).enumerate() {
-            let w = p.measure(Face::Ui, 12.0, line).min(room);
+            let w = p.theme_measure(Face::Ui, 12.0, line).min(room);
             let y = foot.cy() + (i as f32 - (n as f32 - 1.0) / 2.0) * 16.0;
-            p.text(Face::Ui, 12.0, right.x - 14.0 - w, y, line, ink, room);
+            p.theme_text(Face::Ui, 12.0, right.x - 14.0 - w, y, line, ink, room);
         }
     }
 
@@ -1052,7 +1056,7 @@ impl SettingsPage {
                 p.icon(stock, 16.0, ic.cx(), ic.cy(), pal.text);
             }
             let face = if open && alone.is_some() { Face::Semibold } else { Face::Ui };
-            p.text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
+            p.theme_text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
             // the chevron promises sub-entries: only where opening the section would list some
             let listed = if *sec == Sec::Theme { settings_theme::GROUP_NAMES.len() } else { settings_data::groups(*sec).len() };
             if !open && alone.is_some() && listed > 1 {
@@ -1070,7 +1074,7 @@ impl SettingsPage {
                     } else if self.hover == Some(Hit::Sub(g)) {
                         p.rbox(sub, 6.0, mix(pal.page, pal.hover, 0.6));
                     }
-                    p.text(Face::Ui, 12.5, sub.x + 37.0, sub.cy(), name, if on { ink.text0 } else { pal.muted }, sub.w - 44.0);
+                    p.theme_text(Face::Ui, 12.5, sub.x + 37.0, sub.cy(), name, if on { ink.text0 } else { pal.muted }, sub.w - 44.0);
                     self.geo.rail.push((sub, Hit::Sub(g)));
                     y = sub.bottom() + gap;
                 }
@@ -1082,13 +1086,13 @@ impl SettingsPage {
             self.geo.folder = Rect::default();
             return;
         }
-        p.text(Face::Ui, 12.0, foot.x, foot.y + 8.0, &format!("Sprawl {}", env!("CARGO_PKG_VERSION")), pal.faint, w);
-        p.text(Face::Ui, 12.0, foot.x, foot.y + 28.0, "Settings file:", pal.faint, w);
-        let lead = p.measure(Face::Ui, 12.0, "Settings file: ");
+        p.theme_text(Face::Ui, 12.0, foot.x, foot.y + 8.0, &format!("Sprawl {}", env!("CARGO_PKG_VERSION")), pal.faint, w);
+        p.theme_text(Face::Ui, 12.0, foot.x, foot.y + 28.0, "Settings file:", pal.faint, w);
+        let lead = p.theme_measure(Face::Ui, 12.0, "Settings file: ");
         let link = Rect::new(foot.x + lead, foot.y + 18.0, (w - lead).max(0.0), 20.0);
         self.geo.folder = link;
         let hot = self.hover == Some(Hit::Folder);
-        p.text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { ink.accent_text }, link.w);
+        p.theme_text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { ink.accent_text }, link.w);
     }
 
     /// The names the rail lists under the open section.
@@ -1112,25 +1116,25 @@ impl SettingsPage {
                 return;
             }
             let said = "No setting matches.";
-            let w = (p.measure(Face::Ui, 13.0, said) + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
+            let w = (p.theme_measure(Face::Ui, 13.0, said) + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
             let card = Rect::new(find.x, find.bottom() + 4.0, w, 38.0);
             p.shadow_with(card, 8.0, pal.dark, 0.35);
-            p.frame(card, 8.0, pal.popup, pal.popup_line);
-            p.text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
+            p.theme_frame(card, 8.0, pal.popup, pal.popup_line);
+            p.theme_text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
             self.geo.no_match = true;
             return;
         }
-        let longest = self.hits.iter().map(|h| p.measure(Face::Ui, 13.0, &h.3)).fold(0.0, f32::max);
+        let longest = self.hits.iter().map(|h| p.theme_measure(Face::Ui, 13.0, &h.3)).fold(0.0, f32::max);
         let w = (longest + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
         let card = Rect::new(find.x, find.bottom() + 4.0, w, 8.0 + 30.0 * self.hits.len() as f32);
         p.shadow_with(card, 8.0, pal.dark, 0.35);
-        p.frame(card, 8.0, pal.popup, pal.popup_line);
+        p.theme_frame(card, 8.0, pal.popup, pal.popup_line);
         for (i, hit) in self.hits.iter().enumerate() {
             let row = Rect::new(card.x + 4.0, card.y + 4.0 + 30.0 * i as f32, card.w - 8.0, 30.0);
             if i == self.pick || self.hover == Some(Hit::Result(i)) {
                 p.rbox(row, 5.0, if i == self.pick { pal.on } else { pal.hover });
             }
-            p.text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, ink.text0, row.w - 20.0);
+            p.theme_text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, ink.text0, row.w - 20.0);
             self.geo.results.push(row);
         }
     }
@@ -1603,7 +1607,6 @@ impl SettingsPage {
 
     /// Back to Sprawl's own (and the Theme section's Reset): every pick Sprawl's own, the 2.1
     /// options too, Like Windows, and no set of the user's own, as 1.0.16's `theme_reset`. Only
-    /// Restore preference defaults keeps the 2.1 options ([`settings_data::Draft::restore_theme`]).
     pub fn back_to_own(&mut self) -> Outcome {
         self.draft.back_to_own();
         self.looks_changed();
@@ -2403,13 +2406,11 @@ mod tests {
                 Row::Text { help, .. } => (None, help.clone()),
                 _ => unreachable!(),
             };
-            let under = rows[at + 1..].iter().take_while(|r| !matches!(r, Row::Header(_))).count();
-            let (text, id) = match &rows[at + 1] {
-                Row::Toggle { label, id, .. } => (label.clone(), *id),
-                other => panic!("the paragraph follows the row: {other:?}"),
-            };
-            let lines = b.form.paragraph_lines(id).map(<[String]>::to_vec).unwrap_or_default();
-            found = Some(HistoryRow { button, help, text, lines, under });
+            let under = rows[at + 1..].iter().take_while(|r| !matches!(r, Row::Header(_)))
+                .filter(|row| row.id().is_some_and(|id| b.slot(id).is_some())).count();
+            let id = rows[at + 1].id().expect("the paragraph follows the row");
+            let (text, lines) = b.paragraph_content(id).expect("wrapped help");
+            found = Some(HistoryRow { button, help, text: text.to_string(), lines: lines.to_vec(), under });
         });
         found.expect("the History on disk row is shown")
     }
@@ -2618,7 +2619,7 @@ mod tests {
                         let mut bmp = mdshared_text::Bitmap::new(8, 8);
                         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
                         for l in &row.lines {
-                            assert!(p.measure(Face::Ui, 13.0, l) <= room + 0.5, "{step} {size:?} {scale}: {l:?} is cut");
+                            assert!(p.theme_measure(Face::Ui, 13.0, l) <= room + 0.5, "{step} {size:?} {scale}: {l:?} is cut");
                         }
                         assert!(!r.page.scrolls(), "{step} {size:?} {dark} {scale} has a scrollbar");
                     }
@@ -2860,28 +2861,25 @@ mod tests {
         }
     }
 
-    /// The 14 Theme options that return in 2.1 keep their saved picks through Restore preference
-    /// defaults, and Save leaves them as they were; the live options, light or dark and the
-    /// user's own set go back to Sprawl's own.
     #[test]
-    fn restore_keeps_the_theme_options_that_return_in_2_1() {
+    fn restore_resets_saved_and_draft_theme_options() {
+        use sprawl_shell::theme_options::{OPTS, Picks, index_of};
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
-        std::fs::write(r.file(), "settingsSchema=1\r\nlook.corners=pills\r\nlook.density=roomy\r\nlook.accent=sunset\r\nlook.surfaces=black\r\ntheme=2\r\n").unwrap();
+        let mut ini = String::from("settingsSchema=1\r\ntheme=2\r\n");
+        for option in OPTS.iter().filter(|o| o.key != "mode") {
+            let changed = (index_of(option, None) + 1) % option.choices.len();
+            ini.push_str(&format!("look.{}={}\r\n", option.key, option.choices[changed].0));
+        }
+        std::fs::write(r.file(), ini).unwrap();
         r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
-        let own = sprawl_shell::theme_options::Picks::default();
-        // a 2.1 option changed in the draft too: Restore takes the saved pick, not the draft's
+        let own = Picks::default();
         assert!(r.page.draft.pick_look("motion", 2));
         assert_eq!(r.page.restore_defaults(), Outcome::Mode(0));
-        let picks = r.page.draft.picks().clone();
-        for (k, _) in crate::settings_theme::UNAVAILABLE {
-            let saved = match k { "corners" => "pills", "density" => "roomy", k => own.name(k) };
-            assert_eq!(picks.name(k), saved, "{k}: returns in 2.1, kept as saved");
-        }
-        assert_eq!((picks.name("accent"), picks.name("surfaces")), (own.name("accent"), own.name("surfaces")), "live: back to Sprawl's own");
+        assert_eq!(r.page.draft.picks(), &own);
         let Outcome::Saved(_) = r.page.save() else { panic!("saved: {:?}", r.page.note()) };
         let saved = Settings::load_from(&r.file());
-        assert_eq!((saved.get("look.corners"), saved.get("look.density")), (Some("pills"), Some("roomy")), "written as they were");
-        assert_eq!(saved.get("look.accent"), Some(own.name("accent")));
+        assert_eq!(Picks::from_settings(|key| saved.get(key)), own);
+        assert_eq!(saved.get("theme"), Some("0"));
     }
 
     /// Clear recent searches now asks the window to clear them, and shows what it did: the
@@ -2960,11 +2958,6 @@ mod tests {
         assert!(!r.page.dark(), "Like Windows follows the system");
         r.page.draft.set(MODE_KEY, "1");
         r.draw();
-        // an option other than Light or dark takes no click
-        let corners = r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| b.look_id("corners").map(|id| (b.form.disabled_reason(id).map(str::to_string), b.form.control_rect(b.form.rows().iter().position(|r| r.id() == Some(id)).unwrap())))).unwrap();
-        assert!(corners.0.is_some(), "Corners is fixed, with its reason");
-        r.click(corners.1);
-        assert!(r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| b.form.popup_open().then_some(())).is_none(), "no menu opened");
         assert_eq!(r.page.draft.changed().iter().map(|p| p.key).collect::<Vec<_>>(), [MODE_KEY]);
     }
 
@@ -3123,7 +3116,7 @@ mod tests {
     }
 
     #[test]
-    fn an_option_whose_look_is_not_drawn_is_fixed_with_its_reason_and_the_rest_are_live() {
+    fn every_theme_option_is_enabled_and_focusable() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::Theme);
         for o in sprawl_shell::theme_options::OPTS.iter() {
@@ -3137,13 +3130,45 @@ mod tests {
                     Some((b.form.disabled_reason(id).map(str::to_string), b.form.focus_row(id)))
                 })
                 .unwrap_or_else(|| panic!("{} is on the page", o.key));
-            match settings_theme::unavailable(o.key) {
-                Some(why) => assert_eq!((reason.as_deref(), enabled), (Some(why), false), "{} is fixed", o.key),
-                None => assert_eq!(reason, None, "{} is live", o.key),
-            }
+            assert_eq!((reason, enabled), (None, true), "{}", o.key);
         }
-        // 21 options: seven make colours, fourteen wait for the toolkit
-        assert_eq!((settings_theme::drawn_count(), settings_theme::UNAVAILABLE.len()), (7, 14));
+    }
+
+    #[test]
+    fn theme_dropdown_picks_preview_and_survive_save_and_reopen() {
+        use sprawl_shell::theme_options::Picks;
+        let mut r = Rig::new((1480.0, 960.0), 1.0, true);
+        open(&mut r, Sec::Theme);
+        let before = pixels(&mut r);
+        let changes = [
+            ("backdrop", "mica"), ("corners", "eight14"), ("chips", "soft"),
+            ("tabs", "pills"), ("controls", "soft"), ("ticks", "round"),
+            ("bars", "gradient"), ("selection", "both"), ("press", "pressin"),
+            ("motion", "lively"), ("finish", "soft"), ("smalltext", "leadwords"),
+            ("text", "125"), ("density", "roomy"),
+        ];
+        for (key, choice) in changes {
+            let opt = sprawl_shell::theme_options::opt(key).unwrap();
+            let target = opt.choices.iter().position(|entry| entry.0 == choice).unwrap();
+            let current = r.page.draft.look(opt);
+            let control = look_control(&mut r, key);
+            r.click(control);
+            let arrow = if current < target { KeyName::Down } else { KeyName::Up };
+            for _ in 0..current.abs_diff(target) { r.page.key(&arrow, Mods::default(), None); }
+            assert_eq!(r.page.key(&KeyName::Enter, Mods::default(), None), Outcome::Redraw, "{key}");
+            r.draw();
+            assert_eq!(r.page.draft.picks().name(key), choice, "{key} previews in the draft");
+        }
+        assert_ne!(before.pixels, pixels(&mut r).pixels);
+        let before_save = Settings::load_from(&r.file());
+        assert_eq!(Picks::from_settings(|key| before_save.get(key)), Picks::default());
+        let draft = r.page.draft.picks().clone();
+        let Outcome::Saved(_) = r.page.save() else { panic!("save: {:?}", r.page.note()) };
+        let saved = Settings::load_from(&r.file());
+        let page = crate::page::Page::new(true, false, &saved, false);
+        assert_eq!(page.looks, draft);
+        assert_eq!(page.rows(Rect::new(0.0, 0.0, 500.0, 300.0)).row_h, 45.0);
+        assert_eq!(page.theme_style().tab_style().shape, mdshared_ui::segments::TabShape::Pills);
     }
 
     #[test]
@@ -3495,10 +3520,10 @@ mod tests {
     }
 
     /// Find lands somewhere for every hit: a button of a section (Open Local data) gets the
-    /// keyboard; a row shown fixed, which takes none, is said in the bar with why; a setting the
+    /// keyboard, as does a Theme option. A setting the
     /// page does not show (web lookup with no AI provider) is not offered.
     #[test]
-    fn find_goes_to_buttons_says_why_a_row_is_fixed_and_offers_no_hidden_row() {
+    fn find_goes_to_buttons_and_theme_options_and_offers_no_hidden_row() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::General);
         r.page.find_text("open local data");
@@ -3516,11 +3541,14 @@ mod tests {
         let at = r.page.built[r.page.section()].as_ref().unwrap();
         assert_eq!(at.form.focus_id(), at.id_of("startTab"));
         assert!(r.page.note().is_none());
-        // A fixed Theme option says why in the bar.
+        // A Theme option takes focus on its own form.
         r.page.find_text("corners");
         r.page.key(&KeyName::Enter, Mods::default(), None);
         r.draw();
-        assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Corners")), "{:?}", r.page.note());
+        assert_eq!(Sec::ALL[r.page.section()], Sec::Theme);
+        let focused = r.page.theme.as_mut().unwrap().each(&mut |b| b.look_id("corners").map(|id| b.form.focus_id() == Some(id)));
+        assert_eq!(focused, Some(true));
+        assert!(r.page.note().is_none());
         // the web lookup is found with a provider, and not without
         r.page.find_text("search the web");
         assert!(r.page.hits().iter().any(|h| h.2 == "aiWebLookup"));

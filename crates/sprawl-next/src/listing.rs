@@ -13,6 +13,7 @@
 //! Deliberately not here: anything that changes a file (rename in place, delete, move). The
 //! places for them are marked `TODO(port)` in the views, naming the WinUI function.
 
+use crate::theme_style::DrawTheme;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use mdshared_ui::slider::{self, ProgressLook};
+use mdshared_ui::slider::ProgressLook;
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -30,7 +31,7 @@ use mdshared_ui::menu::Menu;
 use mdshared_ui::rows::Rows;
 use mdshared_ui::scroll::{BarOutcome, BarPointer};
 use mdshared_ui::viewport::Viewport;
-use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderRelease, HeaderStyle, RowState, Selection, Sort, SortMark, Table};
+use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderRelease, HeaderStyle, RowState, Sort, SortMark, Table};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::{scroll, submenu, tokens};
 use sprawl_core::{Tree, ROOT};
@@ -580,8 +581,8 @@ pub fn pct_cell(p: &mut Painter, skin: &Skin, cell: Rect, pct: f64, text: Rgb) {
     look.track = Some(skin.pal.line);
     look.fill = Some(mix(skin.ink.card, skin.pal.accent, 0.55));
     look.high_contrast = skin.high_contrast;
-    slider::draw_progress_with(p, &skin.pal, bar, percent_fraction(pct), look);
-    p.text_right(Face::Ui, 12.0, bar.right() - 6.0, bar.cy(), &percent_text(pct), text);
+    crate::theme_style::Style::current().progress(p, &skin.pal, bar, percent_fraction(pct), look, 0.45);
+    p.theme_text_right(Face::Ui, 12.0, bar.right() - 6.0, bar.cy(), &percent_text(pct), text);
 }
 
 // ------------------------------------------------------------------------------ the grid
@@ -620,6 +621,7 @@ pub fn panes(area: Rect) -> (Rect, Rect) {
 
 /// A table's header, its columns the user arranges, the rows' scroll and what is lit.
 pub struct Grid {
+    pub row_height: f32,
     pub table: Table,
     /// The settings key the table's columns are kept under.
     pub key: &'static str,
@@ -648,7 +650,7 @@ pub enum Headed {
 
 impl Grid {
     pub fn new(table: Table, key: &'static str) -> Grid {
-        Grid { table, key, scroll: 0.0, col_menu: None, hot: None, header_down: false, note: NOTHING }
+        Grid { table, key, scroll: 0.0, row_height: ROW_H, col_menu: None, hot: None, header_down: false, note: NOTHING }
     }
 
     /// A new scan replaced what the rows showed: back to the top, nothing lit (the lit row was
@@ -660,13 +662,13 @@ impl Grid {
 
     /// The message an empty list draws, centred in `rows`.
     pub fn draw_note(&self, p: &mut Painter, skin: &Skin, rows: Rect) {
-        let w = p.measure(Face::Ui, 13.0, self.note).min(rows.w);
-        p.text(Face::Ui, 13.0, rows.x + (rows.w - w) / 2.0, rows.y + (rows.h / 3.0).max(ROW_H), self.note, skin.pal.faint, rows.w);
+        let w = p.theme_measure(Face::Ui, 13.0, self.note).min(rows.w);
+        p.theme_text(Face::Ui, 13.0, rows.x + (rows.w - w) / 2.0, rows.y + (rows.h / 3.0).max(ROW_H), self.note, skin.pal.faint, rows.w);
     }
 
     /// The rows' geometry for `count` rows in `area` (the pane's `rows`).
     pub fn rows(&self, area: Rect, count: usize) -> Rows {
-        let mut r = Rows::new(ROW_H, area.h, count);
+        let mut r = Rows::new(self.row_height, area.h, count);
         r.scroll = r.clamp_scroll(self.scroll);
         r
     }
@@ -877,7 +879,7 @@ pub fn bar_pointer_event(bar: &mut BarPointer, vp: &mut Viewport, bars: scroll::
 /// A pane's card: its shadow, then the fill and the line round it.
 pub fn draw_card(p: &mut Painter, skin: &Skin, card: Rect) {
     p.shadow_with(card, 8.0, skin.pal.dark, 0.35);
-    p.frame(card, 8.0, skin.ink.card, skin.pal.line);
+    crate::theme_style::card(p, &skin.pal, card, 8.0, skin.ink.card, skin.pal.line);
 }
 
 /// One row's background: the stripe, the picked fill with its accent mark, the lit row.
@@ -885,7 +887,8 @@ pub fn draw_row_bg(p: &mut Painter, skin: &Skin, r: Rect, i: usize, picked: bool
     if i % 2 == 1 {
         p.fill(r, skin.ink.stripe);
     }
-    table::draw_row_fill(p, &skin.pal, r, RowState { selected: picked, hovered, pressed: false, high_contrast: skin.high_contrast }, Selection::Marked);
+    let style = crate::theme_style::Style::current();
+    style.table_row(p, &skin.pal, r, RowState { selected: picked, hovered, pressed: false, high_contrast: skin.high_contrast });
 }
 
 /// The text colours of a row: its main text, a quiet one, and a faint one (the second and
@@ -934,6 +937,7 @@ fn types_table(mode: u8) -> Table {
 /// The File Types pane: a table of the types, biggest first, the colour each has on the map,
 /// and the type the user picked.
 pub struct Types {
+    pub row_height: f32,
     table: Table,
     mode: u8,
     pub scroll: f32,
@@ -947,7 +951,7 @@ pub struct Types {
 
 impl Types {
     pub fn new(scan: Option<&Scan>) -> Types {
-        let mut t = Types { table: types_table(0), mode: 0, scroll: 0.0, sort: DEFAULT_SORTS.exts, rows: Vec::new(), selected: None, hot: None, header_down: false };
+        let mut t = Types { row_height: ROW_H, table: types_table(0), mode: 0, scroll: 0.0, sort: DEFAULT_SORTS.exts, rows: Vec::new(), selected: None, hot: None, header_down: false };
         t.set_scan(scan);
         t
     }
@@ -994,7 +998,7 @@ impl Types {
     }
 
     fn row_rows(&self, g: &Geo) -> Rows {
-        let mut r = Rows::new(ROW_H, g.rows.h, self.rows.len());
+        let mut r = Rows::new(self.row_height, g.rows.h, self.rows.len());
         r.scroll = r.clamp_scroll(self.scroll);
         r
     }
@@ -1035,7 +1039,7 @@ impl Types {
                 let label = rows_logic::extension_label(&e.ext);
                 let (label, ink_label) = if label.is_empty() { ("(none)".to_string(), faint) } else { (label, text) };
                 let old = p.clip(cell);
-                p.text(Face::Ui, 12.0, cell.x + 8.0, cell.cy(), &label, ink_label, (cell.w - 8.0 - 4.0).max(0.0));
+                p.theme_text(Face::Ui, 12.0, cell.x + 8.0, cell.cy(), &label, ink_label, (cell.w - 8.0 - 4.0).max(0.0));
                 p.restore(old);
             }
             if let Some(c) = c_type {

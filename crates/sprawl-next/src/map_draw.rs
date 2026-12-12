@@ -4,6 +4,7 @@
 //! key). Everything over the frame is drawn with the painter the map's slot was placed with,
 //! so over the composition layer it shows with its true alpha.
 
+use crate::theme_style::DrawTheme;
 use mdshared_ui::gfx::{mix, rgb, Face, Painter, Path, Rect, Rgb, Shade};
 use mdshared_ui::glyph;
 use mdshared_ui::theme::Palette;
@@ -125,7 +126,7 @@ impl MapView {
         let widths: Vec<f32> = items
             .iter()
             .map(|(_, code, _, label, drop)| {
-                let text = p.measure(Face::Ui, 12.0, label);
+                let text = p.theme_measure(Face::Ui, 12.0, label);
                 let icon = if *code != '\0' { 12.0 + 6.0 } else { 0.0 };
                 if *drop {
                     10.0 + icon + text + 8.0 + 12.0 + 4.0
@@ -146,15 +147,15 @@ impl MapView {
             x += w + 4.0;
         }
         // History at the right
-        let hw = 9.0 + 12.0 + 6.0 + p.measure(Face::Ui, 12.0, "History") + 9.0;
+        let hw = 9.0 + 12.0 + 6.0 + p.theme_measure(Face::Ui, 12.0, "History") + 9.0;
         let hb = Rect::new(row.right() - hw, row.y + 2.0, hw, ITEM_H - 4.0);
         self.paint_item(p, s, hb, BarItem::History, icon::HISTORY, glyph::CLOCK, "History", false);
         self.bar_rects.push((BarItem::History, hb));
         if path {
             // the path, in the middle of the room between the group and History
             let room = Rect::new(group.right() + 12.0, row.y, (hb.x - 12.0 - group.right() - 12.0).max(0.0), ITEM_H);
-            let w = p.measure(Face::Ui, 12.0, &self.path_line).min(room.w);
-            p.text(Face::Ui, 12.0, room.x + (room.w - w) / 2.0, room.cy(), &self.path_line, pal.muted, room.w);
+            let w = p.theme_measure(Face::Ui, 12.0, &self.path_line).min(room.w);
+            p.theme_text(Face::Ui, 12.0, room.x + (room.w - w) / 2.0, room.cy(), &self.path_line, pal.muted, room.w);
         }
     }
 
@@ -193,8 +194,8 @@ impl MapView {
             s.icon(p, code, stock, 12.0, Rect::new(x, b.y, 12.0, b.h), ink);
             x += 12.0 + 6.0;
         }
-        let tw = p.measure(Face::Ui, 12.0, label);
-        p.text(Face::Ui, 12.0, x, b.cy(), label, ink, tw + 1.0);
+        let tw = p.theme_measure(Face::Ui, 12.0, label);
+        p.theme_text(Face::Ui, 12.0, x, b.cy(), label, ink, tw + 1.0);
         if drop {
             s.icon(p, icon::CHEVRON, glyph::DOWN, 8.0, Rect::new(b.right() - 4.0 - 12.0, b.y, 12.0, b.h), ink);
         }
@@ -247,7 +248,7 @@ impl MapView {
             let line = format!("The map renderer is unavailable: {why}");
             let box_ = Rect::new(slot.x + 12.0, slot.cy() - 13.0, slot.w - 24.0, 26.0);
             p.rbox(box_, 5.0, s.pal.popup);
-            p.text(Face::Ui, 13.0, box_.x + 8.0, box_.cy(), &line, s.pal.text, box_.w - 16.0);
+            p.theme_text(Face::Ui, 13.0, box_.x + 8.0, box_.cy(), &line, s.pal.text, box_.w - 16.0);
         }
         p.restore(old);
     }
@@ -265,7 +266,7 @@ impl MapView {
                 let cut = Rect::new(x + dx, y + dx, l.max_w, 20.0);
                 let old = p.clip(cut);
                 let under = p.snapshot(cut);
-                p.text(face, size, x + dx, cy + dx, &l.text, c, f32::INFINITY);
+                p.theme_text(face, size, x + dx, cy + dx, &l.text, c, f32::INFINITY);
                 p.fade(&under, a);
                 p.restore(old);
             }
@@ -318,8 +319,8 @@ impl MapView {
         for (i, part) in parts.iter().enumerate() {
             w += if i > 0 { 12.0 } else { 0.0 };
             w += match part {
-                Part::Swatch(_, t) => 10.0 + 5.0 + p.measure(Face::Ui, 12.0, t),
-                Part::Note(t) => p.measure(Face::Ui, 12.0, t),
+                Part::Swatch(_, t) => 10.0 + 5.0 + p.theme_measure(Face::Ui, 12.0, t),
+                Part::Note(t) => p.theme_measure(Face::Ui, 12.0, t),
             };
         }
         let h = 26.0;
@@ -337,10 +338,10 @@ impl MapView {
                 Part::Swatch(c, t) => {
                     p.rbox(Rect::new(x, r.cy() - 5.0, 10.0, 10.0), 2.0, c);
                     x += 15.0;
-                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, s.pal.text, r.right() - 10.0 - x) + 12.0;
+                    x += p.theme_text(Face::Ui, 12.0, x, r.cy(), &t, s.pal.text, r.right() - 10.0 - x) + 12.0;
                 }
                 Part::Note(t) => {
-                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, note, r.right() - 10.0 - x) + 12.0;
+                    x += p.theme_text(Face::Ui, 12.0, x, r.cy(), &t, note, r.right() - 10.0 - x) + 12.0;
                 }
             }
         }
@@ -355,13 +356,13 @@ impl MapView {
         let r = Rect::new(slot.right() - 14.0 - HUD_W, slot.y + 14.0, HUD_W, h);
         let under = p.snapshot(r.inset(-24.0));
         p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
-        p.frame(r, 10.0, pal.popup, s.line2());
+        p.theme_frame(r, 10.0, pal.popup, s.line2());
         let x = r.x + 14.0;
         let w = r.w - 28.0;
         let mut y = r.y + 12.0;
         // READING · FILE TABLE, and the percentage
-        p.text(Face::Semibold, 12.0, x, y + 8.0, &spaced(&shown.method), pal.faint, w - 60.0);
-        p.text_right(Face::Semibold, 12.0, x + w, y + 8.0, &shown.pct, pal.accent);
+        p.theme_text(Face::Semibold, 12.0, x, y + 8.0, &spaced(&shown.method), pal.faint, w - 60.0);
+        p.theme_text_right(Face::Semibold, 12.0, x + w, y + 8.0, &shown.pct, pal.accent);
         y += 16.0 + 8.0;
         // the block map and the sparkline, stretched to the panel's width
         if let Some(px) = &self.hud_pic {
@@ -373,18 +374,18 @@ impl MapView {
         for (i, (label, value)) in [("Files", &shown.files), ("Folders", &shown.folders), ("Data found", &shown.bytes), ("Items / s", &shown.rate)].into_iter().enumerate() {
             let cx = x + (i % 2) as f32 * (col + 14.0);
             let cy = y + (i / 2) as f32 * (39.0 + 6.0);
-            p.text(Face::Ui, 12.0, cx, cy + 8.0, label, pal.faint, col);
-            p.text(Face::Semibold, 17.0, cx, cy + 16.0 + 11.5, value, pal.text, col);
+            p.theme_text(Face::Ui, 12.0, cx, cy + 8.0, label, pal.faint, col);
+            p.theme_text(Face::Semibold, 17.0, cx, cy + 16.0 + 11.5, value, pal.text, col);
         }
         y += 2.0 * 39.0 + 6.0 + 8.0;
         let lanes = Rect::new(x, y, w, 134.0);
         let old = p.clip(lanes);
         for lane in shown.lanes.iter().flatten() {
             let ly = lanes.y + lane.y;
-            p.text(Face::Ui, 12.0, x, ly + 10.0, &lane.name, pal.text, 56.0);
+            p.theme_text(Face::Ui, 12.0, x, ly + 10.0, &lane.name, pal.text, 56.0);
             let bar = Rect::new(x + 56.0 + 8.0, ly + 6.0, lane.width, 8.0);
             p.rbox(bar, 4.0, [lane.colour.0, lane.colour.1, lane.colour.2]);
-            p.text_right(Face::Ui, 12.0, x + w, ly + 10.0, &lane.value, pal.muted);
+            p.theme_text_right(Face::Ui, 12.0, x + w, ly + 10.0, &lane.value, pal.muted);
         }
         p.restore(old);
         if o < 1.0 {
@@ -406,13 +407,13 @@ impl MapView {
         let r = Rect::new(slot.x + 14.0, slot.bottom() - 14.0 - h, w, h);
         self.hist_panel = Some(r);
         p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
-        p.frame(r, 10.0, pal.popup, s.line2());
+        p.theme_frame(r, 10.0, pal.popup, s.line2());
         let x = r.x + 17.0;
         let mut y = r.y + 13.0;
         let link_color = if s.high_contrast { s.ink.contrast_link.unwrap_or(pal.text) } else { s.ink.link };
         // the title and the close button
         s.icon(p, icon::HISTORY, glyph::CLOCK, 14.0, Rect::new(x, y, 16.0, 24.0), link_color);
-        p.text(Face::Semibold, 13.0, x + 24.0, y + 12.0, "History", pal.text, 200.0);
+        p.theme_text(Face::Semibold, 13.0, x + 24.0, y + 12.0, "History", pal.text, 200.0);
         let close = Rect::new(r.right() - 17.0 - 24.0, y, 24.0, 24.0);
         if self.hover == Some(MapHover::Hist(HistPart::Close)) {
             p.rbox(close, 4.0, mix(pal.popup, pal.text, 0.08));
@@ -420,7 +421,7 @@ impl MapView {
         s.icon(p, icon::CLOSE, glyph::CLOSE, 12.0, close, pal.text);
         self.hist_rects.push((HistPart::Close, close));
         y += 24.0 + 4.0;
-        p.text(Face::Semibold, 18.0, x, y + 12.0, &self.hist_text.when, pal.text, inner);
+        p.theme_text(Face::Semibold, 18.0, x, y + 12.0, &self.hist_text.when, pal.text, inner);
         y += 24.0 + 4.0;
         p.paragraph(Face::Ui, 12.0, x, y, inner, &self.hist_text.info, pal.muted);
         y += info_h + 4.0 + 4.0;
@@ -433,7 +434,7 @@ impl MapView {
             (false, true) => (mix(s.item(), pal.text, 0.06), pal.text),
             (false, false) => (s.item(), pal.text),
         };
-        p.frame(play, 4.0, surface, pal.line);
+        p.theme_frame(play, 4.0, surface, pal.line);
         let playing = self.hist.as_ref().is_some_and(|h| h.is_playing());
         s.icon(p, if playing { icon::PAUSE } else { icon::PLAY }, if playing { glyph::PAUSE } else { glyph::PLAY }, 13.0, play, foreground);
         self.hist_rects.push((HistPart::Play, play));
@@ -471,10 +472,10 @@ impl MapView {
         y += 4.0;
         // the link to the Advisor's Growth
         let link = "What grew, and when the drive fills: Advisor > Growth";
-        let lw = p.measure(Face::Ui, 12.0, link);
+        let lw = p.theme_measure(Face::Ui, 12.0, link);
         let lr = Rect::new(x, y, lw, 18.0);
         let lit = self.hover == Some(MapHover::Hist(HistPart::Growth));
-        p.text(Face::Ui, 12.0, x, lr.cy(), link, link_color, inner);
+        p.theme_text(Face::Ui, 12.0, x, lr.cy(), link, link_color, inner);
         if lit {
             p.fill(Rect::new(x, lr.cy() + 7.0, lw, 1.0), link_color);
         }
@@ -489,7 +490,7 @@ impl MapView {
                 p.outline(swatch, 2.0, pal.text);
             }
             lx += 15.0;
-            lx += p.text(Face::Ui, 12.0, lx, y + 8.0, t, pal.muted, 200.0) + 14.0;
+            lx += p.theme_text(Face::Ui, 12.0, lx, y + 8.0, t, pal.muted, 200.0) + 14.0;
         }
     }
 
@@ -518,7 +519,7 @@ impl MapView {
             (None, Some((text, x, y))) => (text.clone(), String::new(), (*x, *y)),
             _ => return,
         };
-        let tw = p.measure(Face::Semibold, 12.5, &title).max(if detail.is_empty() { 0.0 } else { p.measure(Face::Ui, 12.0, &detail) });
+        let tw = p.theme_measure(Face::Semibold, 12.5, &title).max(if detail.is_empty() { 0.0 } else { p.theme_measure(Face::Ui, 12.0, &detail) });
         let w = (tw + 20.0).min(slot.w - 16.0);
         let h = if detail.is_empty() { 28.0 } else { 46.0 };
         let mut x = slot.x + at.0 + 14.0;
@@ -531,10 +532,10 @@ impl MapView {
         }
         let r = Rect::new(x, y, w, h);
         p.soft_shadow(r, 6.0, &Shade::POPUP, 1.0);
-        p.frame(r, 6.0, pal.popup, pal.popup_line);
-        p.text(Face::Semibold, 12.5, r.x + 10.0, r.y + 14.0, &title, pal.text, r.w - 20.0);
+        p.theme_frame(r, 6.0, pal.popup, pal.popup_line);
+        p.theme_text(Face::Semibold, 12.5, r.x + 10.0, r.y + 14.0, &title, pal.text, r.w - 20.0);
         if !detail.is_empty() {
-            p.text(Face::Ui, 12.0, r.x + 10.0, r.y + 32.0, &detail, pal.muted, r.w - 20.0);
+            p.theme_text(Face::Ui, 12.0, r.x + 10.0, r.y + 32.0, &detail, pal.muted, r.w - 20.0);
         }
     }
 
@@ -838,7 +839,7 @@ mod tests {
         map.hist = Some(sprawl_shell::history_logic::Hist::new(Vec::new(), 0));
         let mut start = 0.0;
         let bmp = draw(pal.page, |p| {
-            start = ["grew", "shrank", "new"].iter().map(|t| 29.0 + p.measure(Face::Ui, 12.0, t)).sum();
+            start = ["grew", "shrank", "new"].iter().map(|t| 29.0 + p.theme_measure(Face::Ui, 12.0, t)).sum();
             map.paint_hist(p, &skin, SLOT);
         });
         let (_, link) = map.hist_rects.iter().find(|(part, _)| *part == HistPart::Growth).unwrap();

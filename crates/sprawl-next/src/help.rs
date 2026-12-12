@@ -1,9 +1,10 @@
 //! About and the two informational cards in the main window.
 
+use crate::theme_style::DrawTheme;
 use std::time::Instant;
 
 use mdshared_text::image::Image;
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::host::{Button, Event};
 use mdshared_ui::keys::KeyName;
@@ -164,9 +165,9 @@ impl Card {
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + 98.0) / 2.0, width, visible + 98.0);
         body.p.fill_a_over_chrome(window, if pal.dark { mdshared_ui::gfx::rgb(0x000000) } else { mdshared_ui::gfx::rgb(0x18263C) }, 0.48);
         body.p.shadow(card, 10.0, pal.dark);
-        body.p.frame(card, 10.0, pal.popup, if high_contrast { pal.line } else { ink.link });
+        body.p.theme_frame(card, 10.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + 22.0;
-        body.p.text(Face::Semibold, 17.0, x, card.y + 28.0, title, pal.text, body_w);
+        body.p.theme_text(Face::Semibold, 17.0, x, card.y + 28.0, title, pal.text, body_w);
         let area = Rect::new(x, card.y + 49.0, body_w, visible);
         self.scroll.layout(height, visible);
         self.scroll_area = Rect::new(area.x, area.y, area.w + 16.0, area.h);
@@ -216,7 +217,7 @@ impl CardBody<'_, '_> {
                 let mut y = area.y;
                 for (label, text) in rows {
                     if self.draw {
-                        self.p.text(Face::Ui, 12.0, area.x, y + 8.0, label, self.pal.muted, 92.0);
+                        self.p.theme_text(Face::Ui, 12.0, area.x, y + 8.0, label, self.pal.muted, 92.0);
                     }
                     for line in text.split('\n') {
                         y += self.paragraph(area.x + 106.0, y, area.w - 106.0, line);
@@ -238,7 +239,7 @@ impl CardBody<'_, '_> {
                     let mut y = area.y;
                     for (title, rows) in groups {
                         if self.draw {
-                            self.p.text(Face::Semibold, 12.0, x, y + 8.0, title, self.ink.link, col);
+                            self.p.theme_text(Face::Semibold, 12.0, x, y + 8.0, title, self.ink.link, col);
                         }
                         y += 21.0;
                         for (keys, label) in rows {
@@ -267,10 +268,10 @@ impl CardBody<'_, '_> {
     fn keycaps(&mut self, mut x: f32, y: f32, keys: &str) {
         for part in keys.split('+') {
             let part = if part == "Delete" { "Del" } else { part };
-            let w = (self.p.measure(Face::Semibold, 11.0, part) + 12.0).max(22.0);
+            let w = (self.p.theme_measure(Face::Semibold, 11.0, part) + 12.0).max(22.0);
             let cap = Rect::new(x, y, w, 18.0);
-            self.p.frame(cap, 4.0, self.pal.field, self.pal.line);
-            self.p.text_center(Face::Semibold, 11.0, cap, part, self.pal.text);
+            self.p.theme_frame(cap, 4.0, self.pal.field, self.pal.line);
+            self.p.theme_text_center(Face::Semibold, 11.0, cap, part, self.pal.text);
             x += w + 3.0;
         }
     }
@@ -339,9 +340,9 @@ pub fn about(p: &mut Painter, pane: Rect, pal: &Palette, logo: Option<&Image>, s
     if let Some(logo) = logo {
         p.image(&logo.rgba, logo.width, logo.height, Rect::new(x, y, 64.0, 64.0), 0.0, 1.0);
     }
-    p.text(Face::Semibold, 30.0, x + 82.0, y + 23.0, "Sprawl", pal.text, width - 82.0);
+    p.theme_text(Face::Semibold, 30.0, x + 82.0, y + 23.0, "Sprawl", pal.text, width - 82.0);
     let version = concat!("Version ", env!("CARGO_PKG_VERSION"), " · Disk space analyser");
-    p.text(Face::Ui, 13.0, x + 82.0, y + 49.0, version, pal.muted, width - 82.0);
+    p.theme_text(Face::Ui, 13.0, x + 82.0, y + 49.0, version, pal.muted, width - 82.0);
     let mut y = y + 80.0;
     for (i, text) in sprawl_shell::help::ABOUT.iter().enumerate() {
         y += p.paragraph(Face::Ui, 14.0, x, y, width, text, if i == 0 { pal.text } else { pal.muted }) + 10.0;

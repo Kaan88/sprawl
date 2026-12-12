@@ -1176,13 +1176,13 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own except for its deferred options ([`Draft::restore_theme`]). The active AI
+    /// Sprawl's own look. The active AI
     /// provider is set to Off. Saved servers, credentials, scan history, saved searches,
     /// the Keep list and Advisor memory are independent of this reset.
     pub fn restore_all(&mut self) {
         let keys: Vec<&'static str> = PREFS.iter().map(|p| p.key).collect();
         self.reset(&keys);
-        self.restore_theme();
+        self.back_to_own();
     }
 
     /// The choice picked for Theme page option `o` (not `mode`), as the settings keep it.
@@ -1270,19 +1270,6 @@ impl Draft {
         }
         self.own();
         true
-    }
-
-    /// The Theme part of Restore preference defaults (only that): Back to Sprawl's own for the
-    /// live options, light or dark and the user's own set; the options that return in 2.1
-    /// ([`crate::settings_theme::UNAVAILABLE`]) keep their saved picks, as Restore's note and the
-    /// CHANGELOG say of every 2.1 setting. The Theme page's own Back to Sprawl's own and its
-    /// Reset are [`Draft::back_to_own`], a full reset (1.0.16's `theme_reset`).
-    pub fn restore_theme(&mut self) {
-        let kept: Vec<(&str, String)> = crate::settings_theme::UNAVAILABLE.iter().map(|(k, _)| (*k, self.looks_orig.name(k).to_string())).collect();
-        self.back_to_own();
-        for (k, saved) in kept {
-            self.looks.set(k, &saved);
-        }
     }
 
     /// Back to Sprawl's own look: its picks, Like Windows, and no set of the user's own.
@@ -1933,8 +1920,8 @@ pub(crate) mod tests {
         let before = d.picks().clone();
         assert!(!d.paste_theme("hello world") && !d.paste_theme(&"accent=iris;".repeat(500)));
         assert_eq!(d.picks(), &before, "nothing changed");
-        // Restore's Theme part: Sprawl's own, but for what returns in 2.1 (none set here)
-        d.restore_theme();
+        // Restore's Theme part returns to Sprawl's own look.
+        d.back_to_own();
         assert_eq!((d.picks(), d.get(MODE_KEY), d.custom()), (&Picks::default(), "0", None));
     }
 

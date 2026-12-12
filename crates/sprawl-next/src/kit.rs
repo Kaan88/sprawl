@@ -2,8 +2,9 @@
 //! page's own (`cleaners_draw`'s `D`), over any kind of hit. The Cleaners page keeps its copy,
 //! so its pictures stay exactly as they are.
 
-use mdshared_ui::check::{self, Tick};
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::DrawTheme;
+use crate::theme_style::check::{self, Tick};
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
@@ -93,20 +94,20 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
     /// The mockup's small label: semibold, upper case, quiet.
     pub fn lab(&mut self, x: f32, cy: f32, text: &str, w: f32) {
         let t3 = self.t.t3;
-        self.p.text(Face::Semibold, 11.5, x, cy, &text.to_uppercase(), t3, w);
+        self.p.theme_text(Face::Semibold, 11.5, x, cy, &text.to_uppercase(), t3, w);
     }
 
     /// An outlined tag in `c`, at `x`: its width.
     pub fn tag(&mut self, x: f32, cy: f32, text: &str, c: Rgb) -> f32 {
-        let w = self.p.measure(Face::Ui, 11.5, text) + 14.0;
+        let w = self.p.theme_measure(Face::Ui, 11.5, text) + 14.0;
         let r = Rect::new(x, cy - 9.5, w, 19.0);
         self.p.outline(r, 9.5, c);
-        self.p.text(Face::Ui, 11.5, x + 7.0, cy, text, c, w);
+        self.p.theme_text(Face::Ui, 11.5, x + 7.0, cy, text, c, w);
         w
     }
 
     pub fn tag_w(&mut self, text: &str) -> f32 {
-        self.p.measure(Face::Ui, 11.5, text) + 14.0
+        self.p.theme_measure(Face::Ui, 11.5, text) + 14.0
     }
 
     pub fn tick(&mut self, cx: f32, cy: f32, state: TickState, hit: H, enabled: bool) {
@@ -152,7 +153,7 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
     /// The height [`fitted`](Self::fitted) takes for `text` in `w`: `line` when it fits on one
     /// line, else the lines it wraps to (inside a long word too: a path is never cut).
     pub fn fitted_h(&mut self, face: Face, sz: f32, w: f32, line: f32, text: &str) -> f32 {
-        if self.p.measure(face, sz, text) <= w {
+        if self.p.theme_measure(face, sz, text) <= w {
             line
         } else {
             self.p.paragraph_height_wrapped(face, sz, w.max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere).max(line)
@@ -164,8 +165,8 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
     /// short. Its height ([`fitted_h`](Self::fitted_h)).
     #[allow(clippy::too_many_arguments)] // drawing call: a place, a text and its look
     pub fn fitted(&mut self, face: Face, sz: f32, x: f32, top: f32, w: f32, line: f32, text: &str, c: Rgb) -> f32 {
-        if self.p.measure(face, sz, text) <= w {
-            self.p.text(face, sz, x, top + line / 2.0, text, c, w);
+        if self.p.theme_measure(face, sz, text) <= w {
+            self.p.theme_text(face, sz, x, top + line / 2.0, text, c, w);
             line
         } else {
             self.p.paragraph_wrapped(face, sz, x, top, w.max(1.0), text, c, mdshared_ui::gfx::Wrap::Anywhere).max(line)
@@ -194,7 +195,7 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
 /// first, so a line in a short room says less rather than stops in a word; the first sentence
 /// alone is shortened when even it does not fit.
 pub fn whole_sentences(p: &mut Painter, text: &str, room: f32) -> String {
-    if p.measure(Face::Ui, 12.0, text) <= room {
+    if p.theme_measure(Face::Ui, 12.0, text) <= room {
         return text.to_string();
     }
     // sentences, or the short phrase's pieces ("deleted for good \u{b7} ...")
@@ -203,7 +204,7 @@ pub fn whole_sentences(p: &mut Painter, text: &str, room: f32) -> String {
     for n in (1..parts.len()).rev() {
         let head = parts[..n].concat();
         let head = head.trim_end().trim_end_matches('\u{b7}').trim_end();
-        if p.measure(Face::Ui, 12.0, head) <= room {
+        if p.theme_measure(Face::Ui, 12.0, head) <= room {
             return head.to_string();
         }
     }

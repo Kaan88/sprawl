@@ -1,5 +1,6 @@
+use crate::theme_style::DrawTheme;
 use mdshared_ui::controls::button::Kind;
-use mdshared_ui::controls::field::{self, Look};
+use crate::theme_style::field::{self, Look};
 use mdshared_ui::gfx::{Face, Rect};
 
 use crate::ask_ai::{Hit, Pane};
@@ -88,7 +89,7 @@ pub fn pane<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y:
     if !ai.log.is_empty() {
         for (user, text) in ai.log.iter().rev() {
             let who = if *user { "You" } else { "AI" };
-            k.p.text(Face::Semibold, 12.5, x, y + 8.0, who, k.t.t2, w);
+            k.p.theme_text(Face::Semibold, 12.5, x, y + 8.0, who, k.t.t2, w);
             y += 18.0 + k.para_whole(Face::Ui, 12.5, x, y + 18.0, w, text, k.t.t1) + 10.0;
         }
     } else if ai.status.is_none() {

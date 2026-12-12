@@ -25,6 +25,7 @@
 //!                                              a chip's menu, the saved searches' menu, the
 //!                                              "Search in" menu, and the history they show)
 //!             [--about | --shortcuts | --coverage] [--settings <section> [--group <n>] [--find <text>]]
+//!             [--look <copied theme>]          (applies its appearance to the offscreen run)
 //!             [--put-back ask|refused|result|long]  (Settings > Cleaning's registry Put back)
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!             [--advisor <step>...]            (with --tab 2: see AdvisorPage::picture_steps)
@@ -121,6 +122,7 @@ mod kit;
 mod help;
 pub(crate) mod listing;
 pub(crate) mod look;
+mod theme_style;
 mod map;
 mod map_draw;
 mod map_bench;
@@ -5343,6 +5345,7 @@ impl Next {
     }
 
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let _theme = self.page.theme_style().scope();
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
@@ -6011,6 +6014,21 @@ impl App for Next {
         }
         let (w, h) = cx.size();
         let active = cx.focused();
+        let style = self.page.theme_style();
+        let _theme = style.scope();
+        let pal = self.page.pal;
+        let material = mdshared_ui::theme::Palette { pane: pal.page, bar: pal.page, ..pal };
+        cx.set_backdrop(style.backdrop, &material);
+        cx.anim().set_policy(if self.page.looks.name("motion") == "none" {
+            mdshared_ui::anim::Policy::Never
+        } else {
+            mdshared_ui::anim::Policy::System
+        });
+        if cx.frosted() {
+            let window = Rect::new(0.0, 0.0, w, h);
+            p.fill(window, self.page.pal.page);
+            cx.frost(p, window);
+        }
         self.activity_poll(cx.now());
         self.watch_sync();
         let l = self.page.lay(w, h);
@@ -6021,7 +6039,7 @@ impl App for Next {
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
-            settings_host::paint(&self.page, sp, p, &view);
+            settings_host::paint(&self.page, sp, p, &view, Some(cx.anim()));
             let ime = sp.ime_rect();
             let modal = self.page.paint_settings_file_operation(p, &view, cx.now());
             cx.set_ime_focus(if modal { None } else { ime });
@@ -6033,7 +6051,7 @@ impl App for Next {
         // frame of it under an open menu is a change of what is under the menu
         self.page.place_menus(p, &view);
         let map = self.map_frame(cx, p, &view);
-        let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
+        let sliding = style.motion != mdshared_ui::controls::surface::MotionStyle::None && self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
         // menus are told first, and take a new copy. The copy is read from the frame, which
@@ -6057,6 +6075,12 @@ impl App for Next {
             None => (self.under, self.under_asked) = (None, false),
         }
         self.map_paint(cx, p, &view, map);
+        if cx.anim().animating() && style.tab_style() != mdshared_ui::segments::TabStyle::default() {
+            cx.animating(mdshared_ui::segments::styled_tabs_damage(l.tabs, style.tab_style()));
+            cx.animating(header::cards(l.cards).select.inset(-12.0));
+            if self.page.on_search() { cx.animating(l.rows); }
+            if let Some(reach) = reach { cx.animating(reach.inset(-20.0)); }
+        }
         self.publish_mcp();
         if let Some(wizard) = &mut self.setup_wizard {
             if !self.page.deleting.overwrite_report_pending() {
@@ -6974,17 +6998,17 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     let mut p = Painter::new(&mut bmp, gfx, a.scale);
     // drawn once so every part knows its place, then the picture
     for _ in 0..2 {
-        settings_host::paint(page, &mut sp, &mut p, &view);
+        settings_host::paint(page, &mut sp, &mut p, &view, None);
     }
     if let Some(key) = &a.open {
         if !sp.open_dropdown(key) {
             return Err(format!("no dropdown {key} on the page shown"));
         }
-        settings_host::paint(page, &mut sp, &mut p, &view);
+        settings_host::paint(page, &mut sp, &mut p, &view, None);
     }
     if let Some(step) = &a.put_back {
         settings_put_back_step(&mut sp, step)?;
-        settings_host::paint(page, &mut sp, &mut p, &view);
+        settings_host::paint(page, &mut sp, &mut p, &view, None);
     }
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }

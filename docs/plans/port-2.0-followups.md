@@ -142,7 +142,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
   - A per-user copy that has `sprawl.exe` but no bootstrap DLL stops the other Sprawl windows before `recovery::prepare` finds the DLL missing and refuses: check the folder first.
   - The VC++ runtime: the port is built without `crt-static`; check on the clean-VM hand check that it starts without the redistributable, or link it statically.
   - `tools/fetch-pkg.ps1` reuses an extracted package folder that is already there, even a damaged one: check it (or its hash) before reusing.
-  - The Restore test pins the 14 Theme options that return in 2.1; once they are live, drop them from `settings_theme::UNAVAILABLE` and Restore resets them again.
+  - The 14 Theme options are live. Restore preference defaults resets them on Save, per the owner's decision on 2026-12-12.
 - PR 53 round 3, for 2.1 (release tool):
   - A private publication snapshot: copy `dist\v<version>` somewhere only the tool writes, check that copy, and upload from it, so the uploaded bytes are the checked bytes even if `dist` changes during `publish`.
   - A lock on `build` and `publish`, and a staging folder unique to each build (`target\release-staging\v<version>` is shared by two runs at once).

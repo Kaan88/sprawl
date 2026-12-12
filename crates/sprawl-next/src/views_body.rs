@@ -600,7 +600,8 @@ impl<V: Listing> ViewBody<V> {
         let scan = self.view.scan()?.clone();
         let address = |n| RowAddress::of(&scan.tree, n);
         let scroll = self.view.grid().scroll;
-        let top = self.view.node_at((scroll / listing::ROW_H) as usize).map(address);
+        let row_height = self.view.grid().row_height;
+        let top = self.view.node_at((scroll / row_height) as usize).map(address);
         let expanded = self.view.expanded().map(|nodes| nodes.into_iter().map(address).collect());
         let picks = self.view.picks();
         Some(Navigation {
@@ -624,7 +625,8 @@ impl<V: Listing> ViewBody<V> {
             picks.mark(n);
         }
         let top = nav.top.and_then(|p| p.in_tree(tree)).and_then(|n| self.view.row_of(n));
-        self.view.grid_mut().scroll = top.map_or(nav.scroll, |row| row as f32 * listing::ROW_H + nav.scroll % listing::ROW_H);
+        let grid = self.view.grid_mut();
+        grid.scroll = top.map_or(nav.scroll, |row| row as f32 * grid.row_height + nav.scroll % grid.row_height);
     }
 
     /// The view shows the tree on screen: its scan is taken when it is there, else the worker
@@ -863,6 +865,15 @@ impl<V: Listing> ViewBody<V> {
 }
 
 impl<V: Listing> Body for ViewBody<V> {
+    fn set_table_row_height(&mut self, height: f32) {
+        let grid = self.view.grid_mut();
+        grid.scroll *= height / grid.row_height;
+        grid.row_height = height;
+        let types = self.view.types_mut();
+        types.scroll *= height / types.row_height;
+        types.row_height = height;
+    }
+
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.ensure(f.tree);
         self.fit_type_sort(pane);

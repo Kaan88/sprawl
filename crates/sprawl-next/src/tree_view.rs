@@ -18,6 +18,7 @@
 //! TODO(port): the Owner column's data (`State::owner_of` in the WinUI front end's `advisor.rs`,
 //! which needs the Advisor's analysis: until a host gives [`TreeView::owner`] the column is empty).
 
+use crate::theme_style::DrawTheme;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -597,7 +598,7 @@ impl TreeView {
             let label = self.label(n);
             let tx = x0 + 40.0;
             let fg = if hidden { faint } else if skin.high_contrast { text } else { ink.text0 };
-            p.text(Face::Ui, 12.0, tx, cy, &label, fg, (cell.right() - tx - table::CELL_PAD).max(0.0));
+            p.theme_text(Face::Ui, 12.0, tx, cy, &label, fg, (cell.right() - tx - table::CELL_PAD).max(0.0));
             p.restore(old);
         }
         if let Some(c) = c_pct {
@@ -621,7 +622,7 @@ impl TreeView {
             if let Some((name, inherited)) = owner(n) {
                 let cell = self.grid.table.cell(r, c);
                 let old = p.clip(cell);
-                p.text(Face::Ui, 12.0, cell.x + 12.0, cell.cy(), &name, if inherited { faint } else { quiet }, (cell.w - 12.0 - 6.0).max(0.0));
+                p.theme_text(Face::Ui, 12.0, cell.x + 12.0, cell.cy(), &name, if inherited { faint } else { quiet }, (cell.w - 12.0 - 6.0).max(0.0));
                 p.restore(old);
             }
         }

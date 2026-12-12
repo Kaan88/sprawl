@@ -6,8 +6,9 @@
 //! and their words, every item, the totals, what is held back and why, the privacy parts, the
 //! warnings, the boxes and the red button's words). Each page maps [`FlowHit`] into its own hits.
 
+use crate::theme_style::DrawTheme;
 use mdshared_ui::controls::button::Kind;
-use mdshared_ui::controls::checkbox::{self, State as TickState};
+use crate::theme_style::checkbox::{self, State as TickState};
 use mdshared_ui::controls::stackbar::{self, Part as BarPart, StackLook};
 use mdshared_ui::gfx::{mix, Face, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -78,14 +79,14 @@ pub fn steps<H: Clone + PartialEq>(k: &mut Kit<H>, mut x: f32, cy: f32, now: usi
         } else if i == now {
             let (accent, on) = (k.pal.accent, k.pal.on_accent);
             k.p.rbox(circle, 10.0, accent);
-            k.p.text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), on);
+            k.p.theme_text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), on);
         } else {
             k.p.outline(circle, 10.0, t.t3);
-            k.p.text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), t.t3);
+            k.p.theme_text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), t.t3);
         }
         x = circle.right() + 7.0;
         if i == now || names {
-            let tw = k.p.text(if i == now { Face::Semibold } else { Face::Ui }, 12.5, x, cy, name, if i == now { t.t0 } else { t.t3 }, 80.0);
+            let tw = k.p.theme_text(if i == now { Face::Semibold } else { Face::Ui }, 12.5, x, cy, name, if i == now { t.t0 } else { t.t3 }, 80.0);
             x += tw + 7.0;
         }
         if i < 2 {
@@ -103,7 +104,7 @@ pub fn steps_w<H: Clone + PartialEq>(k: &mut Kit<H>, now: usize, names: bool) ->
     for (i, name) in labels.iter().enumerate() {
         w += 27.0;
         if i == now || names {
-            w += k.p.measure(if i == now { Face::Semibold } else { Face::Ui }, 12.5, name) + 7.0;
+            w += k.p.theme_measure(if i == now { Face::Semibold } else { Face::Ui }, 12.5, name) + 7.0;
         }
         if i < 2 {
             w += 23.0;
@@ -161,7 +162,7 @@ pub fn run_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, 
         right = r.x - 16.0;
     }
     let room = (right - x).max(0.0);
-    k.p.text(Face::Semibold, 14.0, x, cy - 9.0, &run.headline, t.t0, room);
+    k.p.theme_text(Face::Semibold, 14.0, x, cy - 9.0, &run.headline, t.t0, room);
     let current = items.iter().find(|it| it.mark == Mark::Running).map(|it| format!("{}: {}", it.title, it.state));
     let mut sub = format!("{done} of {} done", items.len());
     if let Some(c) = current {
@@ -169,7 +170,7 @@ pub fn run_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, 
     }
     sub += " \u{b7} you can keep using Sprawl meanwhile";
     let sub = crate::kit::whole_sentences(k.p, &sub, room);
-    k.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, t.t3, room);
+    k.p.theme_text(Face::Ui, 12.0, x, cy + 10.0, &sub, t.t3, room);
 }
 
 /// The result in the bar's place (1.0.16's result card's first lines): the headline, what
@@ -202,12 +203,12 @@ pub fn done_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect,
     }
     let room = (right - 8.0 - x).max(0.0);
     let head = d.headline(&size);
-    k.p.text(Face::Semibold, 14.0, x, cy - 9.0, &head, t.t0, room);
+    k.p.theme_text(Face::Semibold, 14.0, x, cy - 9.0, &head, t.t0, room);
     // 1.0.16's words
     let free = free_after.map_or(String::new(), |f| format!(" The disk now has {} free.", size(f)));
     let line = format!("{} The tree, the map and the findings are updated.{free}", sprawl_shell::cleanup_logic::done_words(d));
     let line = crate::kit::whole_sentences(k.p, &line, room);
-    k.p.text(Face::Ui, 12.0, x, cy + 10.0, &line, t.t2, room);
+    k.p.theme_text(Face::Ui, 12.0, x, cy + 10.0, &line, t.t2, room);
 }
 
 // ---- the pane while it runs, and its result ------------------------------------------------
@@ -233,10 +234,10 @@ fn item_row<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title:
         Mark::Good => t.good,
         Mark::Warn => t.warn,
     };
-    let sw = k.p.measure(Face::Ui, 12.0, state).min(w * 0.55);
+    let sw = k.p.theme_measure(Face::Ui, 12.0, state).min(w * 0.55);
     let state = k.p.elide(Face::Ui, 12.0, state, sw + 1.0);
-    k.p.text_right(Face::Ui, 12.0, x + w, cy, &state, colour);
-    k.p.text(Face::Ui, 13.0, x + 26.0, cy, title, t.t0, (w - 26.0 - sw - 12.0).max(0.0));
+    k.p.theme_text_right(Face::Ui, 12.0, x + w, cy, &state, colour);
+    k.p.theme_text(Face::Ui, 13.0, x + 26.0, cy, title, t.t0, (w - 26.0 - sw - 12.0).max(0.0));
     k.hline(x, y + 38.0, w);
     y + 38.0
 }
@@ -260,11 +261,11 @@ pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView,
     let (x, w) = (area.x + 14.0, area.w - 28.0);
     let y0 = area.y + 12.0 - scroll;
     let mut y = said_line(k, x, y0, w, said);
-    k.p.text(Face::Semibold, 15.0, x, y + 9.0, "Cleaning up", t.t0, w);
+    k.p.theme_text(Face::Semibold, 15.0, x, y + 9.0, "Cleaning up", t.t0, w);
     y += 22.0;
     let n = run.items.len();
     let when = started.map_or(String::new(), |s| format!(" \u{b7} started {}", clock(s)));
-    k.p.text(Face::Ui, 12.5, x, y + 8.0, &format!("{} {}{when}", n, if n == 1 { "item" } else { "items" }), t.t3, w);
+    k.p.theme_text(Face::Ui, 12.5, x, y + 8.0, &format!("{} {}{when}", n, if n == 1 { "item" } else { "items" }), t.t3, w);
     y += 26.0;
     for l in &run.items {
         y = item_row(k, x, y, w, &l.title, l.mark, &l.state);
@@ -296,14 +297,14 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
     let t = k.t;
     let (x, w) = (area.x + 14.0, area.w - 28.0);
     let mut y = said_line(k, x, y0, w, said);
-    k.p.text(Face::Semibold, 15.0, x, y + 9.0, "What was removed", t.t0, w);
+    k.p.theme_text(Face::Semibold, 15.0, x, y + 9.0, "What was removed", t.t0, w);
     y += 22.0;
     if let Some(e) = ended {
         let took = started.and_then(|s| e.duration_since(s).ok()).map_or(String::new(), |d| {
             let s = d.as_secs();
             if s >= 60 { format!(" \u{b7} {} min {} s", s / 60, s % 60) } else { format!(" \u{b7} {s} s") }
         });
-        k.p.text(Face::Ui, 12.5, x, y + 8.0, &format!("Finished {}{took}", clock(e)), t.t3, w);
+        k.p.theme_text(Face::Ui, 12.5, x, y + 8.0, &format!("Finished {}{took}", clock(e)), t.t3, w);
         y += 26.0;
     }
     // by what happened to the items: the review's own groups
@@ -325,10 +326,10 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
     }
     for (name, value, warn) in &rows {
         let c = if *warn { t.warn } else { t.t1 };
-        k.p.text(Face::Ui, 12.5, x, y + 9.0, name, c, w * 0.5);
-        let vw = k.p.measure(Face::Ui, 12.5, value).min(w * 0.5);
+        k.p.theme_text(Face::Ui, 12.5, x, y + 9.0, name, c, w * 0.5);
+        let vw = k.p.theme_measure(Face::Ui, 12.5, value).min(w * 0.5);
         let value = k.p.elide(Face::Ui, 12.5, value, vw + 1.0);
-        k.p.text_right(Face::Ui, 12.5, x + w, y + 9.0, &value, if *warn { t.warn } else { t.t1 });
+        k.p.theme_text_right(Face::Ui, 12.5, x + w, y + 9.0, &value, if *warn { t.warn } else { t.t1 });
         y += 21.0;
     }
     if rows.is_empty() {
@@ -375,15 +376,15 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
                 // put back: the row stays, its button replaced by a plain line of the button's
                 // width that takes no press, so nothing moves under the pointer
                 let bw = k.button_w("Put back", None, Kind::Secondary);
-                let lw = k.p.measure(Face::Ui, 12.0, "Put back");
-                k.p.text_right(Face::Ui, 12.0, right - (bw - lw) / 2.0, cy, "Put back", t.t2);
+                let lw = k.p.theme_measure(Face::Ui, 12.0, "Put back");
+                k.p.theme_text_right(Face::Ui, 12.0, right - (bw - lw) / 2.0, cy, "Put back", t.t2);
                 right -= bw + 8.0;
             } else {
                 k.button_left_of(&mut right, cy, 28.0, "Put back", None, Kind::Secondary, H::from(FlowHit::RegBack(crate::clean_flow::reg_id(r))), false);
             }
             let n = if r.removed == 1 { "1 value".to_string() } else { format!("{} values", r.removed) };
-            let nw = k.p.measure(Face::Ui, 12.0, &n);
-            k.p.text_right(Face::Ui, 12.0, right, cy, &n, t.t2);
+            let nw = k.p.theme_measure(Face::Ui, 12.0, &n);
+            k.p.theme_text_right(Face::Ui, 12.0, right, cy, &n, t.t2);
             // the part's title names what Put back writes: wrapped, never cut
             let th = k.fitted(Face::Ui, 12.0, x, y + 6.0, (right - nw - 10.0 - x).max(0.0), 18.0, &r.title, t.t1);
             y += (th + 16.0).max(34.0);
@@ -562,7 +563,7 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
     let card = sheet_card(area);
     k.p.shadow_with(card, 10.0, pal.dark, 0.35);
-    k.p.frame(card, 10.0, if pal.dark { mix(pal.pane, mdshared_ui::gfx::rgb(0xFFFFFF), 0.04) } else { pal.pane }, t.edge);
+    k.p.theme_frame(card, 10.0, if pal.dark { mix(pal.pane, mdshared_ui::gfx::rgb(0xFFFFFF), 0.04) } else { pal.pane }, t.edge);
     // a press anywhere on the page is the sheet's; nothing reaches the page under it
     k.hits.push((area, H::from(FlowHit::Card)));
     let old = k.p.clip(card);
@@ -571,13 +572,13 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     let y = card.y + 16.0;
     let sw = steps_w(k, 1, true);
     steps(k, card.right() - 22.0 - sw, y + 12.0, 1, true);
-    k.p.text(Face::Semibold, 17.0, x, y + 12.0, &r.title, t.t0, (w - sw - 16.0).max(0.0));
+    k.p.theme_text(Face::Semibold, 17.0, x, y + 12.0, &r.title, t.t0, (w - sw - 16.0).max(0.0));
     let top = y + 24.0 + 10.0;
     // the buttons, and what the last press said over them, stay; the rest scrolls between. A
     // longer message (a refusal naming every item held back) goes at the end of what scrolls,
     // so it never takes the room the review needs
     let (said, long_said) = match said {
-        Some(s) if k.p.measure(Face::Ui, 12.0, s) > w => (None, Some(s)),
+        Some(s) if k.p.theme_measure(Face::Ui, 12.0, s) > w => (None, Some(s)),
         s => (s, None),
     };
     let said_h = said.map_or(0.0, |s| k.p.paragraph_height(Face::Ui, 12.0, w, s) + 6.0);
@@ -603,9 +604,9 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
         };
         let cy = y + 8.0;
         let mut lx = x;
-        lx += k.p.text(Face::Ui, 12.0, lx, cy, &now_t, t.t2, w);
-        lx += k.p.text(Face::Semibold, 12.0, lx, cy, &now_v, t.t0, w) + 12.0;
-        let aw = k.p.measure(Face::Ui, 12.0, &after);
+        lx += k.p.theme_text(Face::Ui, 12.0, lx, cy, &now_t, t.t2, w);
+        lx += k.p.theme_text(Face::Semibold, 12.0, lx, cy, &now_v, t.t0, w) + 12.0;
+        let aw = k.p.theme_measure(Face::Ui, 12.0, &after);
         let bar_w = (x + w - aw - 12.0 - lx).max(0.0);
         if bar_w > 60.0 && total > 0 {
             let used = total.saturating_sub(free_now);
@@ -613,7 +614,7 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
             stackbar::draw_with(k.p, &pal, Rect::new(lx, cy - 5.0, bar_w, 10.0), &parts, &StackLook::default().high_contrast(k.hc).track(t.line).whole(total as f32));
             lx += bar_w + 12.0;
         }
-        k.p.text(Face::Ui, 12.0, lx, cy, &after, t.t2, (x + w - lx).max(0.0));
+        k.p.theme_text(Face::Ui, 12.0, lx, cy, &after, t.t2, (x + w - lx).max(0.0));
         y += 22.0;
     }
     // 1.0.16's lead line (what is deleted without the Recycle Bin) and how the run goes about it
@@ -667,9 +668,9 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     let kind = if r.danger { Kind::Destructive } else { Kind::Primary };
     geo.run = k.button_left_of(&mut right, fy, 36.0, &r.button, None, kind, H::from(FlowHit::Run), !r.can_run);
     let promise = "Nothing has been removed yet.";
-    let pw = k.p.measure(Face::Ui, 12.0, promise);
+    let pw = k.p.theme_measure(Face::Ui, 12.0, promise);
     if right - 8.0 - pw > left {
-        k.p.text(Face::Ui, 12.0, right - 4.0 - pw, fy, promise, t.t3, pw + 1.0);
+        k.p.theme_text(Face::Ui, 12.0, right - 4.0 - pw, fy, promise, t.t3, pw + 1.0);
     }
     k.p.restore(old);
     // what this sheet shows of each database edit is what a yes runs, now that it is drawn:
@@ -692,9 +693,9 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             let ground = if *gone { mix(k.pal.pane, t.fail, 0.14) } else { t.rowopen };
             k.p.fill(row, ground);
             let cy = row.cy();
-            let nw = k.p.text(Face::Semibold, 12.5, x + 12.0, cy, name, if *gone { t.fail } else { t.t0 }, w * 0.7);
-            k.p.text(Face::Ui, 12.5, x + 12.0 + nw + 8.0, cy, count, t.t2, w * 0.3);
-            k.p.text_right(Face::Semibold, 12.5, x + w - 14.0, cy, total, t.t0);
+            let nw = k.p.theme_text(Face::Semibold, 12.5, x + 12.0, cy, name, if *gone { t.fail } else { t.t0 }, w * 0.7);
+            k.p.theme_text(Face::Ui, 12.5, x + 12.0 + nw + 8.0, cy, count, t.t2, w * 0.3);
+            k.p.theme_text_right(Face::Semibold, 12.5, x + w - 14.0, cy, total, t.t0);
             y + GROUP_H
         }
         Line::Item(i) => {
@@ -702,7 +703,7 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             let (words, right) = crate::clean_flow::review_row(c, f, bin_on);
             let words = shown(&words);
             let title = shown(&f.title);
-            let rw = k.p.measure(Face::Ui, 13.0, &right);
+            let rw = k.p.theme_measure(Face::Ui, 13.0, &right);
             let tw = (w - 12.0 - 22.0 - rw - 26.0).max(40.0);
             // the title and the path under it name what goes: wrapped when long, never cut
             let title_h = k.fitted_h(Face::Ui, 13.0, tw, 18.0, &title);
@@ -717,19 +718,19 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             } else {
                 k.fitted(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, 16.0, &words, t.t3);
             }
-            k.p.text_right(Face::Ui, 13.0, x + w - 14.0, cy, &right, t.t0);
+            k.p.theme_text_right(Face::Ui, 13.0, x + w - 14.0, cy, &right, t.t0);
             k.hline(x, y + h - 1.0, w);
             y + h
         }
         Line::HeldHead(text) | Line::KeptHead(text) => {
             let row = Rect::new(x, y, w, GROUP_H);
             k.p.fill(row, t.rowopen);
-            k.p.text(Face::Semibold, 12.5, x + 12.0, row.cy(), text, t.t3, w - 24.0);
+            k.p.theme_text(Face::Semibold, 12.5, x + 12.0, row.cy(), text, t.t3, w - 24.0);
             y + GROUP_H
         }
         Line::Held(i) => {
             let (f, why) = &r.held[*i];
-            let rw = k.p.measure(Face::Ui, 13.0, "not run");
+            let rw = k.p.theme_measure(Face::Ui, 13.0, "not run");
             let tw = (w - 12.0 - 22.0 - rw - 26.0).max(40.0);
             let why = shown(&format!("Held back: {why}"));
             let title = shown(&f.title);
@@ -740,7 +741,7 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             let tx = x + 12.0 + 22.0;
             k.fitted(Face::Ui, 13.0, tx, y + 5.0, tw, 18.0, &title, t.t3);
             k.para(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, &why, t.warn);
-            k.p.text_right(Face::Ui, 13.0, x + w - 14.0, y + h / 2.0, "not run", t.t3);
+            k.p.theme_text_right(Face::Ui, 13.0, x + w - 14.0, y + h / 2.0, "not run", t.t3);
             k.hline(x, y + h - 1.0, w);
             y + h
         }
@@ -904,7 +905,7 @@ mod tests {
         assert_eq!(whole, k.p.paragraph_height_wrapped(Face::Ui, 12.0, w, &words, mdshared_ui::gfx::Wrap::Anywhere));
         // what the words-only wrap would take: the path on one line, its end past the row
         assert!(k.p.paragraph_height(Face::Ui, 12.0, w, &words) < whole);
-        assert!(k.p.measure(Face::Ui, 12.0, &long) > w);
+        assert!(k.p.theme_measure(Face::Ui, 12.0, &long) > w);
     }
 
     /// A registry part whose values the review couldn't read says its values couldn't be read,
