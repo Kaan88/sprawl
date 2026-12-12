@@ -30,8 +30,7 @@
 //! the Advisor; Preview counts what the ticks would remove without removing anything. The
 //! memory and the ticks here are the ones the Advisor uses too (`advisor_page` holds this page).
 //!
-//! Deliberately not here: a wipe, and anything that writes a rule. The AI's pane, the community
-//! fetch and the approval of the AI's cleaners are not wired either.
+//! The AI's pane and rule approvals are separate from the downloaded community catalogue.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,6 +49,7 @@ use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use sprawl_advisor::cleaners::{Class, Presence, GROUPS};
+use sprawl_advisor::community::{self, Pack};
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
@@ -60,6 +60,7 @@ use sprawl_shell::cleanup_logic::{key, safe_tick_candidate, untickable_in, Clean
 use sprawl_shell::settings::Settings;
 
 use crate::clean_flow::{self, Active, FlowState, Origin};
+use crate::community_downloads::{self as downloads, Downloads, Preferences};
 use crate::flow_draw::FlowHit;
 use crate::tabs::{Body, Frame, Picture, Took};
 
@@ -155,6 +156,10 @@ pub enum Hit {
     Files,
     Explorer,
     LeftOut,
+    FetchCommunity,
+    CommunityPack(Pack),
+    CommunityDefinition(String),
+    CommunityUse(String),
     /// The list's scroll bar, the details pane's and the rail's.
     ListBar,
     SideBar,
@@ -242,20 +247,17 @@ fn fixture_tool_held(f: &Finding, owner_tools: bool) -> bool {
 }
 
 /// What a read's report shows that is worked out once with it: the folders no cleaner knows,
-/// what the AI's proposed cleaners match now, and the community cleaners'
-/// fetch.
+/// what the AI's proposed cleaners match now.
 #[derive(Clone, Debug, Default)]
 pub struct Derived {
     pub unclaimed: Vec<(PathBuf, u64)>,
     /// By the proposed cleaner's id: how many parts and bytes it matches now (None: it can't be
     /// matched against this read).
     pub proposals: HashMap<String, Option<(usize, u64)>>,
-    pub community: sprawl_advisor::community::Status,
 }
 
 impl Derived {
-    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the
-    /// community's status come from the live profile only.
+    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals.
     pub fn of(tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], memory: &Memory, fixture: Option<&sprawl_advisor::privacy::Places>) -> Derived {
         let mut unclaimed = match fixture {
             Some(places) => {
@@ -266,8 +268,7 @@ impl Derived {
         };
         unclaimed.truncate(UNCLAIMED_MAX);
         let proposals = memory.cleaner_proposals.iter().map(|p| (p.cleaner.id.clone(), sprawl_advisor::cleaners::match_now(tree, &p.cleaner).ok())).collect();
-        let community = if fixture.is_none() { sprawl_advisor::community::status() } else { Default::default() };
-        Derived { unclaimed, proposals, community }
+        Derived { unclaimed, proposals }
     }
 }
 
@@ -282,8 +283,10 @@ pub struct Answer {
 /// What a read is asked for.
 pub struct Job {
     pub roots: Vec<PathBuf>,
+    pub covered_scan: Option<(Arc<Tree>, SystemTime)>,
     /// The memory the page has (None: not read yet, the read reads it).
     pub memory: Option<Memory>,
+    pub community_choice: Option<bool>,
     pub privacy_on: bool,
     pub gen: u64,
     pub progress: Arc<Progress>,
@@ -300,6 +303,25 @@ pub type Load = fn() -> Result<Memory, String>;
 /// What lists the programs running (None: Windows couldn't say).
 pub type Procs = Arc<dyn Fn() -> Option<HashSet<String>> + Send + Sync>;
 type ProcessLook = (Instant, Option<HashSet<String>>);
+
+struct CatalogueRead {
+    answer: Receiver<Vec<sprawl_advisor::cleaners::CleanerDef>>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+fn copy_community_choices(target: &mut Memory, from: &Memory) {
+    target.community_off = from.community_off;
+    target.community_on.clone_from(&from.community_on);
+    target.community_packs_off.clone_from(&from.community_packs_off);
+}
+
+#[cfg(test)]
+impl Drop for CatalogueRead {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
 
 /// What this run of Sprawl lets the page do: write the Advisor's memory (`persist`), and read
 /// the user's own (`profile`: the memory, the folders the cleaners look at, the AI's config,
@@ -478,6 +500,13 @@ pub struct CleanersPage {
     /// A picture of the read as it goes: its answer is not taken.
     frozen: bool,
     pub memory: Memory,
+    pub community_prefs: Preferences,
+    pub downloads: Downloads,
+    pub community_defs: Option<Vec<sprawl_advisor::cleaners::CleanerDef>>,
+    community_loading: Option<CatalogueRead>,
+    pub community_definition: Option<String>,
+    pub community_error: Option<String>,
+    report_refresh: bool,
     memory_base: Option<Memory>,
     /// How the memory is read when it is needed before a read read it (a test's in a test).
     pub load_memory: Load,
@@ -497,6 +526,7 @@ pub struct CleanersPage {
     own_count: u64,
     /// The folders the cleaners look at, and the large ones the quick read leaves out.
     roots: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+    covered_scan: Option<(Arc<Tree>, SystemTime)>,
     /// The applications and parts of the report on show, in order.
     pub rows: Vec<ClRow>,
     pub cleanup: Cleanup,
@@ -599,6 +629,13 @@ impl CleanersPage {
             procs_reader,
             frozen: false,
             memory: Memory::fresh(),
+            community_prefs: Preferences::read(&Settings::default()),
+            downloads: Downloads::new(policy.profile && policy.persist),
+            community_defs: None,
+            community_loading: None,
+            community_definition: None,
+            community_error: None,
+            report_refresh: false,
             memory_base: None,
             load_memory: || Memory::load_app().map_err(|e| e.to_string()),
             // a sealed run has nothing to read: its memory is a new one, from the start
@@ -613,6 +650,7 @@ impl CleanersPage {
             own_failed: None,
             own_count: 0,
             roots: None,
+            covered_scan: None,
             rows: Vec::new(),
             cleanup: Cleanup::default(),
             flow: FlowState::default(),
@@ -680,6 +718,7 @@ impl CleanersPage {
     /// preview's count, and a clean-up (of the tab whose report it is for).
     pub fn jobs_of(&self, r: &mut sprawl_shell::jobs::Running) {
         r.cleaners_read |= self.reading.is_some();
+        r.fetch |= self.downloads.running();
         r.preview |= matches!(self.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Counting(_)));
         if self.cleanup.running().is_some() {
             r.cleanup = Some(if self.flow.origin == Some(Origin::Cleaners) { "TabCleaners" } else { "TabAdvisor" });
@@ -730,7 +769,8 @@ impl CleanersPage {
         #[cfg(test)]
         assert!(!self.policy.profile, "a Cleaners test tried live root or exclusion discovery");
         self.own_failed = None;
-        let mut roots = self.roots_all().0;
+        let covered_scan = self.covered_scan.clone();
+        let mut roots = if covered_scan.is_some() { Vec::new() } else { self.roots_all().0 };
         self.own_count += 1;
         let gen = OWN_GEN + self.own_count;
         let memory = self.memory_loaded.then(|| self.memory.clone());
@@ -740,7 +780,7 @@ impl CleanersPage {
         if self.policy.profile {
             roots.retain(|p| !progress.excludes(&sprawl_core::canonical_root(p)));
         }
-        let job = Job { roots, memory, privacy_on: self.privacy_on, gen, progress: progress.clone() };
+        let job = Job { roots, covered_scan, memory, community_choice: self.community_prefs.choice, privacy_on: self.privacy_on, gen, progress: progress.clone() };
         let (tx, rx) = channel();
         let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
@@ -886,6 +926,22 @@ impl CleanersPage {
         self.start_read();
     }
 
+    fn select_read_source(&mut self, tree: Option<&Arc<Tree>>, began: Option<SystemTime>, filtered: bool, scanning: bool) {
+        if scanning || self.frozen().is_some() { return; }
+        let scan = (!filtered && crate::advisor_page::scan_covers_cleaners(tree, || self.roots_all().0))
+            .then(|| (tree.unwrap().clone(), began.unwrap_or_else(SystemTime::now)));
+        let changed = match (&self.covered_scan, &scan) {
+            (Some((previous, _)), Some((current, _))) => !Arc::ptr_eq(previous, current),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.covered_scan = scan;
+            self.report_refresh = true;
+            self.refresh_report();
+        }
+    }
+
     /// A read's result on show, or its failure: either way the rows change, so a press held
     /// over the old ones is let go and their places forgotten.
     fn install(&mut self, got: Result<Own, OwnFailed>) {
@@ -1029,10 +1085,13 @@ impl CleanersPage {
     }
 
     fn finish_save(&mut self, got: Result<(), String>) {
-        let Some((mine, _)) = self.saves.going.take() else { return };
+        let Some((mut mine, _)) = self.saves.going.take() else { return };
         let previous_error = self.saves.error.take();
         match got {
             Ok(()) => {
+                // A profile refresh can take another window's choices during this save.
+                // Keep that baseline so the next save doesn't write them back as a local edit.
+                if let Some(base) = &self.memory_base { copy_community_choices(&mut mine, base); }
                 self.memory_base = Some(mine);
                 self.saves.error = None;
             }
@@ -1347,6 +1406,7 @@ impl CleanersPage {
             crate::advisor_page::keep_awake_while_running();
         }
         if out.again && self.reading.is_none() && !self.picture {
+            self.refresh_community_profile();
             self.start_read();
         }
     }
@@ -1903,7 +1963,174 @@ impl CleanersPage {
     pub fn community_on(&self, c: &ClRow) -> bool {
         let Some(r) = self.report() else { return false };
         let Some(d) = c.def.map(|k| &r.catalogue[k]) else { return false };
-        self.memory.community_on.get(&d.id).is_some_and(|f| *f == sprawl_advisor::community::fingerprint(&d.text))
+        self.community_uses(d)
+    }
+
+    pub fn community_uses(&self, def: &sprawl_advisor::cleaners::CleanerDef) -> bool {
+        self.memory.community_on.get(&def.id).is_some_and(|f| *f == community::fingerprint(&def.text))
+    }
+
+    pub fn community_enabled(&self) -> bool {
+        self.community_prefs.enabled(self.memory.community_off)
+    }
+
+    pub fn community_fetch_blocked(&self) -> Option<&'static str> {
+        if !self.policy.profile || !self.policy.persist || self.picture {
+            Some(downloads::UNAVAILABLE)
+        } else if self.community_prefs.offline || sprawl_advisor::offline() {
+            Some(downloads::OFFLINE)
+        } else if !self.memory_loaded && self.community_prefs.choice.is_none() {
+            Some(downloads::MEMORY)
+        } else if !self.community_enabled() {
+            Some(downloads::OFF)
+        } else if self.downloads.running() {
+            Some(downloads::FETCHING)
+        } else {
+            None
+        }
+    }
+
+    pub fn community_visit(&mut self) {
+        if self.downloads.refresh_due() {
+            self.refresh_community_profile();
+        }
+        if self.downloads.ready_for_auto() {
+            self.community_fetch(true);
+        }
+    }
+
+    fn refresh_community_profile(&mut self) {
+        let changes = self.downloads.refresh_disk();
+        if changes.packs { self.community_packs_changed(); }
+        if changes.status { self.community_error = None; }
+        let Some((prefs, memory)) = self.downloads.profile_changes() else { return };
+        let before = self.community_enabled();
+        let choices_changed = if self.memory_loaded {
+            memory.ok().is_some_and(|saved| {
+                let different = self.memory.community_off != saved.community_off
+                    || self.memory.community_packs_off != saved.community_packs_off
+                    || self.memory.community_on != saved.community_on;
+                if different {
+                    copy_community_choices(&mut self.memory, &saved);
+                    if let Some(base) = &mut self.memory_base { copy_community_choices(base, &saved); }
+                }
+                different
+            })
+        } else {
+            self.take_memory(Some(memory));
+            false
+        };
+        self.community_prefs = prefs;
+        if prefs.offline || !self.community_enabled() { self.downloads.cancel(); }
+        if choices_changed || before != self.community_enabled() { self.community_changed(); }
+    }
+
+    fn community_fetch(&mut self, automatic: bool) {
+        self.refresh_community_profile();
+        if let Some(why) = self.community_fetch_blocked() {
+            if !automatic {
+                self.note = Some(why.into());
+            }
+            return;
+        }
+        if self.downloads.start(automatic, self.community_prefs.days) {
+            self.community_error = None;
+            self.touch();
+        }
+    }
+
+    pub fn community_poll(&mut self) -> bool {
+        let Some((changed, error)) = self.downloads.poll() else { return false };
+        if changed { self.community_packs_changed(); }
+        self.community_error = error;
+        self.invalidate_hits();
+        self.touch();
+        true
+    }
+
+    pub fn community_settings(&mut self) -> Option<(bool, String)> {
+        if !self.policy.profile { return None; }
+        self.refresh_community_profile();
+        let legacy_on = self.memory_ready() && !self.memory.community_off;
+        let status = if self.downloads.running() {
+            downloads::FETCHING.into()
+        } else {
+            let mut summary = downloads::status_line(self.downloads.status());
+            if let Some(error) = &self.community_error {
+                summary.push(' ');
+                summary.push_str(error);
+            }
+            summary
+        };
+        Some((legacy_on, status))
+    }
+
+    fn community_packs_changed(&mut self) {
+        self.community_defs = None;
+        self.community_loading = None;
+        self.community_definition = None;
+        if self.community_enabled() { self.community_changed(); }
+    }
+
+    fn community_catalogue(&mut self) {
+        if self.community_defs.is_some() || !self.community_enabled() || self.entry != Entry::Community { return; }
+        if let Some(loading) = &self.community_loading {
+            match loading.answer.try_recv() {
+                Ok(defs) => { self.community_defs = Some(defs); self.community_loading = None; }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.community_error = Some("Couldn’t read the community catalogue.".into());
+                    self.community_defs = Some(Vec::new());
+                    self.community_loading = None;
+                }
+            }
+        } else if let Some(read) = self.downloads.catalogue_job() {
+            let (tx, rx) = channel();
+            let _worker = std::thread::spawn(move || {
+                let _ = tx.send(read());
+                crate::views_body::wake();
+            });
+            self.community_loading = Some(CatalogueRead { answer: rx, #[cfg(test)] worker: Some(_worker) });
+        }
+    }
+
+    pub fn community_pack_enabled(&self, id: &str) -> bool {
+        !self.memory.community_packs_off.iter().any(|pack| pack.owns(id))
+    }
+
+    fn community_changed(&mut self) {
+        self.report_refresh = true;
+        self.flow.remake_advisor = true;
+        self.refresh_report();
+    }
+
+    fn refresh_report(&mut self) {
+        if !self.report_refresh || self.frozen().is_some() { return; }
+        self.report_refresh = false;
+        let had_read = self.own.take().is_some() || self.reading.is_some();
+        self.rows.clear();
+        self.preview = None;
+        self.invalidate_hits();
+        if self.sheet_open() {
+            self.cleanup.bind(None);
+        }
+        if (had_read || self.visible) && !self.picture {
+            self.read_again();
+        }
+    }
+
+    fn community_edit(&mut self, edit: impl FnOnce(&mut Memory)) {
+        if !self.policy.persist || !self.community_enabled() || !self.memory_ready() {
+            self.note = Some("Community cleaner preferences are unavailable here.".into());
+            return;
+        }
+        let before = self.memory.clone();
+        edit(&mut self.memory);
+        if self.save_keep_edit(before) {
+            self.community_changed();
+        } else {
+            self.note = Some("Couldn’t save the community cleaner preference.".into());
+        }
     }
 
     /// The part's "keep the last N days".
@@ -2040,9 +2267,10 @@ impl CleanersPage {
         r.catalogue.iter().filter(|d| d.builtin && !sprawl_advisor::rules::reserved_id(&d.id)).collect()
     }
 
-    /// The community cleaners listed (those with something here).
-    pub fn community_listed(&self) -> usize {
-        self.rows.iter().filter(|c| sprawl_advisor::community::is_community(&c.id)).count()
+    pub fn community_rail_status(&self) -> (String, &'static str) {
+        if !self.community_enabled() { return (String::new(), "Off"); }
+        let Some(defs) = &self.community_defs else { return (String::new(), ""); };
+        (defs.iter().filter(|def| self.community_pack_enabled(&def.id)).count().to_string(), "listed")
     }
 
     // ---- what a press does ---------------------------------------------------------------
@@ -2083,7 +2311,7 @@ impl CleanersPage {
         }
         // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
         // choices or the read
-        let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview);
+        let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview | Hit::CommunityPack(_) | Hit::CommunityUse(_));
         if let Some(why) = self.frozen().filter(|_| changes) {
             self.note = Some(why.into());
             self.touch();
@@ -2095,6 +2323,30 @@ impl CleanersPage {
             None
         };
         match hit.clone() {
+            Hit::FetchCommunity => self.community_fetch(false),
+            Hit::CommunityPack(pack) => self.community_edit(|memory| {
+                if memory.community_packs_off.contains(&pack) {
+                    memory.community_packs_off.retain(|&p| p != pack);
+                } else {
+                    memory.community_packs_off.push(pack);
+                }
+            }),
+            Hit::CommunityDefinition(id) => {
+                self.community_definition = (self.community_definition.as_ref() != Some(&id)).then_some(id);
+            }
+            Hit::CommunityUse(id) => {
+                self.refresh_community_profile();
+                if self.community_definition.as_ref() != Some(&id) || !self.community_pack_enabled(&id) { return false; }
+                let Some(def) = self.community_defs.as_ref().and_then(|defs| defs.iter().find(|def| def.id == id)) else { return false };
+                let hash = community::fingerprint(&def.text);
+                self.community_edit(|memory| {
+                    if memory.community_on.get(&id) == Some(&hash) {
+                        memory.community_on.remove(&id);
+                    } else {
+                        memory.community_on.insert(id, hash);
+                    }
+                });
+            }
             Hit::Rail(e) => {
                 if self.entry != e {
                     self.entry = e;
@@ -2584,14 +2836,23 @@ pub fn biggest_files(tree: &Tree, nodes: impl Iterator<Item = usize>, n: usize) 
 /// that may read the user's own: the memory is read first when it has not been, and the
 /// running programs after.
 fn read(job: Job) -> Answer {
-    let (loaded, memory) = match job.memory {
+    let (loaded, mut memory) = match job.memory {
         Some(m) => (None, m),
         None => match Memory::load_app() {
             Ok(m) => (Some(Ok(m.clone())), m),
             Err(e) => (Some(Err(e.to_string())), Memory::fresh()),
         },
     };
-    let own = read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, None);
+    if let Some(on) = job.community_choice {
+        memory.community_off = !on;
+    }
+    let own = match job.covered_scan {
+        Some((tree, began)) => {
+            let roots = sprawl_shell::search_places::current_roots(Some(&tree)).len();
+            report_for_read(tree, began, (roots, Vec::new()), &memory, job.privacy_on, job.gen, &job.progress, None)
+        }
+        None => read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, None),
+    };
     let at = Instant::now();
     Answer { memory: loaded, procs: Some((at, sprawl_advisor::procs::running())), own }
 }
@@ -2725,6 +2986,11 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
         return Err(OwnFailed::Unreadable);
     }
     let tree = Arc::new(sprawl_core::scan_many_inventory(&roots, progress).map_err(|_| OwnFailed::Unreadable)?);
+    report_for_read(tree, began, (roots.len(), unread), memory, privacy_on, gen, progress, fixture)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_for_read(tree: Arc<Tree>, began: SystemTime, (roots, unread): (usize, Vec<(PathBuf, String)>), memory: &Memory, privacy_on: bool, gen: u64, progress: &Arc<Progress>, fixture: Option<&FixtureAnalysis>) -> Result<Own, OwnFailed> {
     if progress.is_cancelled() {
         return Err(OwnFailed::Unreadable);
     }
@@ -2739,7 +3005,7 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
     }
     let derived = Derived::of(&tree, &report.catalogue, memory, fixture.map(|f| &f.places));
     let eligibility = TickEligibility::for_report(&report, fixture);
-    Ok(Own { tree, report, began, roots: roots.len(), unread, derived, eligibility })
+    Ok(Own { tree, report, began, roots, unread, derived, eligibility })
 }
 
 /// "just now", "a minute ago", "5 minutes ago", "3 hours ago" (1.0.16's `cl_status`).
@@ -2774,6 +3040,14 @@ impl CleanersPage {
     /// privacy cleaners on or off reads the folders again (their profiles are read only while
     /// they are on), and its ticks go (1.0.16's `privacy_settings_changed`).
     pub fn settings(&mut self, settings: &Settings) {
+        let was_on = self.community_enabled();
+        self.community_prefs = Preferences::read(settings);
+        if self.community_prefs.offline || !self.community_enabled() {
+            self.downloads.cancel();
+        }
+        if was_on != self.community_enabled() {
+            self.community_changed();
+        }
         let privacy = settings.bool(sprawl_advisor::privacy::SETTING) == Some(true);
         self.usual_ticks = settings.bool(USUAL_TICKS_KEY) != Some(false);
         self.recycle_on = settings.bool("recycleOwn") != Some(false);
@@ -2945,7 +3219,12 @@ impl Body for CleanersPage {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.scanning = f.scanning;
         self.flow.window_scan = f.scan_id;
+        if self.policy.profile && !self.picture { self.select_read_source(f.whole, f.began, f.filtered, f.scanning); }
         self.shown();
+        self.community_poll();
+        self.refresh_report();
+        self.community_visit();
+        self.community_catalogue();
         self.poll();
         self.preview_poll();
         self.sync_flow();
@@ -2959,6 +3238,7 @@ impl Body for CleanersPage {
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
         self.scanning = f.scanning;
         self.flow.window_scan = f.scan_id;
+        if self.policy.profile && !self.picture { self.select_read_source(f.whole, f.began, f.filtered, f.scanning); }
         if self.poll() | self.preview_poll() | self.poll_flow() {
             cx.request_redraw_all();
         }

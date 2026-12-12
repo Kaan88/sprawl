@@ -80,8 +80,9 @@ pub struct Env {
     pub menu: MenuIo,
     /// The task registration result shared with startup and the Settings writer.
     pub(crate) alert_task: crate::alert_task::Task,
-    /// Community cleaners are fetched.
+    /// The legacy memory preference, used when settings.ini has no community choice.
     pub community: Option<bool>,
+    pub community_status: String,
     /// The AI provider as saved.
     pub ai: AiConfig,
     /// A key is saved for the provider.
@@ -136,6 +137,7 @@ impl Env {
             menu: MenuIo::NONE,
             alert_task: crate::alert_task::Task::default(),
             community: Some(false),
+            community_status: String::new(),
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
             has_key: false,
         }
@@ -550,7 +552,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
             settings.search_drive_lists(&fixed).0.into_iter().collect::<Vec<_>>().join(",")
         }
         "searchColumns" => settings.get("searchColsHidden").unwrap_or("").to_string(),
-        "communityFetch" => on(env.community == Some(true)),
+        crate::community_downloads::SETTING => on(crate::community_downloads::Preferences::read(settings).choice.or(env.community) == Some(true)),
         "oExplorer" => on(env.explorer),
         // the five live in a store only an administrator can write: as it was read
         k if is_admin(k) => on(env.admin.iter().any(|(a, v)| *a == k && *v)),
@@ -579,7 +581,7 @@ pub fn is_admin(key: &str) -> bool {
 ///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "uninstaller")
+        || matches!(key, "aiWebLookup" | "ai" | "uninstaller")
         || key == "searchColumns"
 }
 
@@ -595,7 +597,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
         k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
         "aiWebLookup" => sprawl_shell::later::AI,
-        "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
         "ai" => sprawl_shell::later::AI,
         _ => RETURNS_IN_2_1,
@@ -765,6 +766,12 @@ impl Draft {
         for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
+            if p.key == crate::community_downloads::SETTING {
+                // The WinUI Settings writer puts this in Advisor memory. The port and its
+                // first-run setup use settings.ini, including an explicit off for upgrades.
+                staged.stage(p.key, v);
+                continue;
+            }
             if p.key == "searchDrivesOn" {
                 let fixed = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
                 staged.stage_search_drives(&self.orig[p.key], v, fixed);
@@ -986,12 +993,9 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: community
-    /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
-    /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
-    /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
-    /// remembers, and every key of the settings file this page does not know. The AI provider
-    /// stays too: its rows return in 2.1, and Save does not write it.
+    /// Sprawl's own with the available options ([`Draft::restore_theme`]). Save applies the
+    /// staged preferences. Scan history, saved searches, the Keep list and Advisor memory are
+    /// independent of this reset.
     pub fn restore_all(&mut self) {
         let keys: Vec<&'static str> = PREFS.iter().map(|p| p.key).collect();
         self.reset(&keys);
@@ -1261,7 +1265,7 @@ pub(crate) mod tests {
         let d = draft(Store::Never);
         for p in PREFS.iter().filter(|p| p.sec != Sec::Theme || p.key == "theme") {
             if let Some(want) = p.default_value() {
-                if matches!(p.key, "aiWebLookup" | "communityFetch") {
+                if p.key == "aiWebLookup" {
                     continue;
                 }
                 assert_eq!(d.get(p.key), want, "{}", p.key);
@@ -1281,6 +1285,29 @@ pub(crate) mod tests {
         d.cancel();
         assert!(!d.dirty());
         assert_eq!(d.get("decimal"), "0");
+    }
+
+    #[test]
+    fn community_download_preferences_use_the_setup_key_and_override_legacy_memory() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-settings").unwrap();
+        let folder = dir.path().join("Sprawl");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let mut settings = Settings::default();
+        settings.set_bool("communityFetch", true);
+        settings.save_unstamped_to(&path).unwrap();
+        let env = Env { community: Some(false), ..Env::default() };
+        let mut draft = Draft::new(Settings::load_from(&path), env, Store::File(path.clone()));
+        assert!(draft.on("communityFetch"), "read the first-run setup choice");
+        draft.set("communityFetch", "0");
+        draft.set("tuneCommunityDays", "21");
+        assert!(draft.save().is_ok());
+        let saved = Settings::load_from(&path);
+        assert_eq!(saved.bool("communityFetch"), Some(false));
+        assert_eq!(saved.num("tuneCommunityDays"), Some(21.0));
+        let env = Env { community: Some(true), ..Env::default() };
+        assert!(!Draft::new(saved, env.clone(), Store::Never).on("communityFetch"));
+        assert!(Draft::new(Settings::default(), env, Store::Never).on("communityFetch"));
     }
 
     #[test]
