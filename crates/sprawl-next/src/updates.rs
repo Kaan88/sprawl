@@ -157,7 +157,7 @@ const FAILS_KEY: &str = "update_fails";
 impl Next {
     /// Whether Work offline, or a sealed profile, keeps every request in.
     fn update_offline(&self) -> bool {
-        self.page.settings.offline() || sprawl_advisor::offline()
+        (self.ai_io.is_none() && self.page.settings.offline()) || sprawl_advisor::offline()
     }
 
     /// The automatic look may go out: the switch is on, not offline, and not a timing run. 2.0

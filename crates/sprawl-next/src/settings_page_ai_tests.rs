@@ -1,7 +1,7 @@
 use super::*;
 use crate::settings_ai::{Field, Io};
 use mdshared_ui::settings::Row;
-use sprawl_advisor::config::{AiConfig, CredentialTarget, CustomAi, Detected, Provider};
+use sprawl_advisor::config::{AiConfig, CredentialTarget, CustomAi, Detected, KeyFailures, Provider};
 use sprawl_shell::settings::Settings;
 use std::{cell::RefCell, sync::{Arc, mpsc}, time::Duration};
 
@@ -14,7 +14,10 @@ struct Fixture {
     corrupt: bool,
     refuse_save: bool,
     refuse_key: bool,
+    refuse_forget: Option<CredentialTarget>,
     saves: usize,
+    puts: usize,
+    forgotten: Vec<CredentialTarget>,
     present: Vec<(CredentialTarget, String)>,
 }
 
@@ -26,23 +29,38 @@ const IO: Io = Io {
     load: || FIXTURE.with_borrow(|f| {
         if f.corrupt { Err(std::io::Error::other("fixture corrupt")) } else { Ok(f.disk.clone()) }
     }),
-    save: |edited, base, key, forget| FIXTURE.with_borrow_mut(|f| {
-        assert_eq!(&f.disk.clone().unwrap_or_default(), base);
+    save: |store, edited, base, from_wizard, key, forget, _| FIXTURE.with_borrow_mut(|f| {
+        let Store::File(file) = store else { panic!("expected an owned settings profile"); };
+        let root = file.parent().unwrap().parent().unwrap();
         if f.refuse_save { return Err(std::io::Error::other("fixture save refused")); }
-        f.saves += 1;
-        f.disk = Some(edited.clone());
-        if f.refuse_key && key.is_some() { return Ok((edited.clone(), vec!["couldn't store the API key"])); }
-        if let Some(target) = forget { f.present.retain(|(c, _)| c != target); }
-        if let Some(key) = key {
-            let target = CredentialTarget::for_provider(edited.provider, &edited.base_url).unwrap();
-            f.present.retain(|(c, _)| *c != target);
-            f.present.push((target, key.to_string()));
-        }
-        Ok((edited.clone(), Vec::new()))
+        edited.save_provider_fixture(root, base, from_wizard, key.is_some(), |saved| {
+            f.saves += 1;
+            f.disk = Some(saved.clone());
+            let mut failures = KeyFailures::default();
+            let put = key.map(|_| CredentialTarget::for_provider(saved.provider, &saved.base_url).unwrap());
+            if let Some((key, target)) = key.zip(put.as_ref()) {
+                f.puts += 1;
+                if f.refuse_key {
+                    failures.put = true;
+                } else {
+                    f.present.retain(|(c, _)| c != target);
+                    f.present.push((target.clone(), key.to_string()));
+                }
+            }
+            for target in forget.iter().filter(|target| Some(*target) != put.as_ref()) {
+                f.forgotten.push(target.clone());
+                if f.refuse_forget.as_ref() == Some(target) {
+                    failures.forget.push(target.clone());
+                } else {
+                    f.present.retain(|(c, _)| c != target);
+                }
+            }
+            (saved.clone(), failures)
+        }).map(|(_, result)| result)
     }),
     key_saved: |provider, url| FIXTURE.with_borrow(|f| {
         let target = CredentialTarget::for_provider(provider, url);
-        f.present.iter().any(|(c, _)| Some(c) == target.as_ref())
+        Ok(f.present.iter().any(|(c, _)| Some(c) == target.as_ref()))
     }),
     probe: || Detected { ollama: true, codex: Some("fixture-codex.exe".into()), ..Detected::default() },
     list: |provider, url, key| {
@@ -54,6 +72,7 @@ const IO: Io = Io {
         Provider::Codex => vec!["fixture-codex".into()],
         _ => Vec::new(),
     },
+    codex_cache: sprawl_advisor::llm::codex::ModelCache::default,
     test_cli: |ai, _| {
         assert_eq!(ai.provider, Provider::ClaudeCode);
         assert_eq!(ai.model, "claude-opus-5-5");
@@ -69,7 +88,6 @@ struct TestPage {
 
 impl TestPage {
     fn new(settings: &str, fixture: Fixture, io: Io) -> Self {
-        FIXTURE.with_borrow_mut(|f| *f = fixture);
         let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         std::fs::create_dir_all(&target).unwrap();
         let root = sprawl_core::local::OwnedDir::create_in(&target, "sprawl-ai-settings").unwrap();
@@ -77,6 +95,10 @@ impl TestPage {
         std::fs::create_dir(&profile).unwrap();
         let file = profile.join("settings.ini");
         std::fs::write(&file, format!("settingsSchema=1\r\n{settings}")).unwrap();
+        if let Some(cfg) = &fixture.disk {
+            cfg.save_provider_fixture(root.path(), &AiConfig::default(), false, false, |_| ()).unwrap();
+        }
+        FIXTURE.with_borrow_mut(|f| *f = fixture);
         let page = SettingsPage::new(Settings::load_from(&file), Env { ai_io: Some(io), ..Env::default() }, Store::File(file), crate::settings_host::section_index(Sec::Ai));
         Self { page, root }
     }
@@ -84,10 +106,14 @@ impl TestPage {
     fn file(&self) -> std::path::PathBuf { self.root.path().join("Sprawl").join("settings.ini") }
 
     fn draw(&mut self) {
+        self.draw_at(1360, 1000);
+    }
+
+    fn draw_at(&mut self, width: u32, height: u32) {
         let mut gfx = Gfx::new();
-        let mut bmp = mdshared_text::Bitmap::new(1360, 1000);
+        let mut bmp = mdshared_text::Bitmap::new(width, height);
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
-        self.page.draw(&mut painter, Rect::new(0.0, 32.0, 1360.0, 968.0), false);
+        self.page.draw(&mut painter, Rect::new(0.0, 32.0, width as f32, height as f32 - 32.0), false);
     }
 
     fn edit(&mut self, field: Field, value: Value) {
@@ -111,10 +137,239 @@ impl TestPage {
     }
 
     fn chosen(&self) -> &AiConfig { &self.page.draft.ai.config }
+
+    fn publish(&self, edited: &AiConfig, base: &AiConfig, wizard: bool) {
+        edited.save_provider_fixture(self.root.path(), base, wizard, false, |saved| {
+            FIXTURE.with_borrow_mut(|f| f.disk = Some(saved.clone()));
+        }).unwrap();
+    }
 }
 
 fn saved(provider: Provider) -> AiConfig {
     AiConfig { provider, model: provider.default_model().into(), ..AiConfig::default() }
+}
+
+fn provider(name: &str) -> CustomAi {
+    CustomAi { name: name.into(), base_url: URL.into(), model: "fixture-model".into() }
+}
+
+#[test]
+fn credential_retry_keeps_concurrent_providers_and_retries_only_the_failed_put() {
+    let old_url = "https://old.example.test/v1";
+    let old = CredentialTarget::for_provider(Provider::OpenAi, old_url).unwrap();
+    let base = AiConfig { provider: Provider::OpenAi, base_url: old_url.into(), ..AiConfig::default() };
+    let mut r = TestPage::new("", Fixture {
+        disk: Some(base.clone()), present: vec![(old.clone(), "old-key".into())], refuse_key: true, ..Fixture::default()
+    }, IO);
+    r.act(AiAction::Forget);
+    r.input(Field::Address, URL);
+    r.input(Field::Key, TEST_KEY);
+    r.publish(&AiConfig { customs: vec![provider("First concurrent addition")], web_lookup: true, ..base.clone() }, &base, false);
+
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+    assert!(r.page.note().unwrap().1);
+    assert!(r.page.draft.on("aiWebLookup"));
+    let shown_after_partial_save = r.chosen().customs.clone();
+    assert_eq!(r.page.draft.ai.typed(), TEST_KEY);
+    let published = FIXTURE.with_borrow(|f| f.disk.clone().unwrap());
+    let mut newer = published.clone();
+    newer.customs.push(provider("Second concurrent addition"));
+    r.publish(&newer, &published, false);
+    FIXTURE.with_borrow_mut(|f| f.refuse_key = false);
+
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+    assert!(!r.page.draft.dirty());
+    assert_eq!(r.chosen().customs, newer.customs);
+    assert_eq!(shown_after_partial_save, [provider("First concurrent addition")]);
+    FIXTURE.with_borrow(|f| {
+        assert_eq!(f.forgotten, [old]);
+        assert_eq!(f.puts, 2);
+        assert_eq!(f.disk.as_ref().unwrap(), &newer);
+    });
+}
+
+#[test]
+fn credential_retry_does_not_rewrite_a_successful_put_when_forget_failed() {
+    let old_url = "https://old.example.test/v1";
+    let old = CredentialTarget::for_provider(Provider::OpenAi, old_url).unwrap();
+    let mut r = TestPage::new("", Fixture {
+        disk: Some(AiConfig { provider: Provider::OpenAi, base_url: old_url.into(), ..AiConfig::default() }),
+        present: vec![(old.clone(), "old-key".into())], refuse_forget: Some(old.clone()), ..Fixture::default()
+    }, IO);
+    r.act(AiAction::Forget);
+    r.input(Field::Address, URL);
+    r.input(Field::Key, TEST_KEY);
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+    assert!(r.page.note().unwrap().1);
+    assert!(r.page.draft.ai.typed().is_empty());
+    FIXTURE.with_borrow_mut(|f| f.refuse_forget = None);
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+    FIXTURE.with_borrow(|f| {
+        assert_eq!(f.forgotten, [old.clone(), old]);
+        assert_eq!(f.puts, 1);
+    });
+}
+
+#[test]
+fn a_pending_rename_keeps_the_original_provider_selected_for_remove() {
+    let mut cfg = saved(Provider::OpenAi);
+    cfg.customs = vec![provider("A"), provider("B")];
+    assert!(cfg.use_custom("A"));
+    let mut r = TestPage::new("", Fixture { disk: Some(cfg), ..Fixture::default() }, IO);
+    r.input(Field::Name, "B");
+    r.page.remake_ai();
+    r.draw();
+    let pick = r.page.find_shown(|b| b.form.value(b.id_of(Field::Saved.key())?));
+    assert_eq!(pick, Some(Value::Choice(1)));
+    r.act(AiAction::Remove);
+    assert_eq!(r.chosen().customs, [provider("B")]);
+}
+
+#[test]
+fn the_wizard_seed_is_the_base_for_an_explicit_off_choice_against_a_first_save() {
+    let mut r = TestPage::new("wizardAiProvider=open-ai\r\n", Fixture::default(), IO);
+    let seed = r.chosen().clone();
+    r.edit(Field::Provider, Value::Choice(0));
+    r.publish(&AiConfig { customs: vec![provider("Other window")], ..seed.clone() }, &seed, true);
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+    assert_eq!(r.chosen().provider, Provider::Off);
+    assert_eq!(r.chosen().customs, [provider("Other window")]);
+}
+
+#[test]
+fn each_pending_forget_keeps_its_own_credential_target() {
+    let other_url = "https://models.example.test:8443/v1";
+    let first = CredentialTarget::for_provider(Provider::OpenAi, URL).unwrap();
+    let other = CredentialTarget::for_provider(Provider::OpenAi, other_url).unwrap();
+    let mut r = TestPage::new("", Fixture {
+        disk: Some(AiConfig { provider: Provider::OpenAi, base_url: URL.into(), ..AiConfig::default() }),
+        present: vec![(first, "first-key".into()), (other, "other-key".into())], ..Fixture::default()
+    }, IO);
+    r.act(AiAction::Forget);
+    r.input(Field::Address, other_url);
+    r.act(AiAction::Forget);
+    r.input(Field::Address, URL);
+    assert!(r.page.draft.ai.forgetting());
+    assert_eq!(r.page.save(), Outcome::Saved(vec!["ai"]));
+    assert!(FIXTURE.with_borrow(|f| f.present.is_empty()));
+}
+
+#[test]
+fn models_with_identical_effort_levels_show_their_own_saved_selection() {
+    let mut cfg = saved(Provider::Anthropic);
+    cfg.efforts.insert("claude-opus-5-5".into(), "low".into());
+    cfg.efforts.insert("claude-sonnet-5-5".into(), "high".into());
+    let mut r = TestPage::new("", Fixture { disk: Some(cfg), ..Fixture::default() }, IO);
+    r.draw();
+    let effort = |page: &mut SettingsPage| page.find_shown(|b| b.form.value(b.id_of(Field::Effort.key())?));
+    assert_eq!(effort(&mut r.page), Some(Value::Choice(1)));
+    r.input(Field::Model, "claude-sonnet-5-5");
+    assert_eq!(effort(&mut r.page), Some(Value::Choice(3)));
+}
+
+#[test]
+fn typing_through_an_effort_row_change_keeps_the_caret_and_selection() {
+    let mut r = TestPage::new("", Fixture { disk: Some(saved(Provider::Anthropic)), ..Fixture::default() }, IO);
+    r.draw();
+    r.page.find_shown(|b| b.id_of(Field::Model.key()).map(|id| assert!(b.form.focus_row(id)))).unwrap();
+    assert_eq!(r.page.key(&KeyName::Home, Mods::default(), None), Outcome::Redraw);
+    r.page.key(&KeyName::Char('\0'), Mods::default(), Some("X"));
+    r.draw();
+    assert_eq!(r.chosen().model, "Xclaude-opus-5-5");
+    r.page.key(&KeyName::Right, Mods { shift: true, ..Mods::default() }, None);
+    r.page.update_ai_rows();
+    r.draw();
+    r.page.key(&KeyName::Char('\0'), Mods::default(), Some("Y"));
+    assert_eq!(r.chosen().model, "XYlaude-opus-5-5");
+}
+
+#[test]
+fn bringing_an_old_settings_window_forward_reloads_the_offline_switch() {
+    let mut r = TestPage::new("offline=1\r\n", Fixture::default(), IO);
+    r.act(AiAction::Detect);
+    assert_eq!(r.page.note(), Some((sprawl_advisor::OFFLINE_MSG, true)));
+    std::fs::write(r.file(), "settingsSchema=1\r\noffline=0\r\n").unwrap();
+    r.page.refresh_ai_offline();
+    assert!(!r.page.draft.on("offline"));
+    r.run(AiAction::Detect);
+    assert!(r.page.draft.ai.detected.is_some());
+    r.page.changed(Some(&Slot::Pref("offline")), Value::Bool(true));
+    r.page.refresh_ai_offline();
+    assert!(r.page.draft.on("offline"), "a staged switch survives a refresh");
+}
+
+#[test]
+fn the_codex_catalog_is_loaded_once_on_a_worker_and_serves_model_edits() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use sprawl_advisor::llm::codex::ModelCache;
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let mut r = TestPage::new("", Fixture { disk: Some(saved(Provider::Codex)), ..Fixture::default() }, Io {
+        local_models: |_| panic!("the window must not read the Codex files"),
+        codex_cache: || {
+            assert!(FIXTURE.with_borrow(|f| f.disk.is_none()), "expected a worker thread");
+            READS.fetch_add(1, Relaxed);
+            ModelCache::fixture(r#"{"models":[{"slug":"codex-a","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]},{"slug":"codex-b","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#)
+        },
+        ..IO
+    });
+    assert_eq!(READS.load(Relaxed), 0);
+    let (tx, rx) = mpsc::channel();
+    r.page.ai_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+    r.draw();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    r.page.ai_poll();
+    assert_eq!(r.page.draft.ai.model_choices(), ["codex-a", "codex-b"]);
+    r.input(Field::Model, "codex-a");
+    assert_eq!(r.page.draft.ai.effort_levels(), ["high"]);
+    r.input(Field::Model, "codex-b");
+    assert_eq!(r.page.draft.ai.effort_levels(), ["low"]);
+    r.draw();
+    assert_eq!(READS.load(Relaxed), 1);
+}
+
+#[test]
+fn a_failed_repeat_connection_test_clears_the_old_model_list() {
+    let cfg = AiConfig { provider: Provider::OpenAi, base_url: URL.into(), ..AiConfig::default() };
+    let mut r = TestPage::new("", Fixture { disk: Some(cfg), ..Fixture::default() }, IO);
+    r.input(Field::Key, TEST_KEY);
+    r.run(AiAction::Test);
+    assert!(!r.page.draft.ai.model_choices().is_empty());
+    r.page.draft.ai.io = Some(Io { list: |_, _, _| Err("the key was refused".into()), ..IO });
+    r.run(AiAction::Test);
+    assert_eq!(r.page.note(), Some(("the key was refused", true)));
+    assert!(r.page.draft.ai.model_choices().is_empty());
+}
+
+#[test]
+fn a_panicking_worker_wakes_settings_and_allows_another_check() {
+    let mut r = TestPage::new("", Fixture::default(), Io { probe: || panic!("fixture worker failure"), ..IO });
+    r.run(AiAction::Detect);
+    assert_eq!(r.page.note(), Some(("The check didn't finish. Try again.", true)));
+    assert!(!r.page.draft.ai.running());
+    r.page.draft.ai.io = Some(IO);
+    r.run(AiAction::Detect);
+    assert!(r.page.draft.ai.detected.is_some());
+}
+
+#[test]
+fn reset_is_available_for_the_network_group_and_leaves_the_provider_alone() {
+    let mut r = TestPage::new("offline=1\r\n", Fixture { disk: Some(saved(Provider::Anthropic)), ..Fixture::default() }, IO);
+    r.draw_at(900, 560);
+    assert_eq!(r.page.shown, Shown::One(0));
+    assert_eq!(r.page.button_rect("reset").w, 0.0, "WinUI hides Reset on the provider group");
+    r.page.pick_group(2);
+    r.draw_at(900, 560);
+    assert!(r.page.button_rect("reset").w > 0.0);
+    assert_eq!(r.page.hit_done(Hit::Reset), Outcome::Redraw);
+    assert!(!r.page.draft.on("offline"));
+    assert_eq!(r.chosen().provider, Provider::Anthropic);
+    r.page.cancel();
+    r.draw_at(1360, 1300);
+    assert_eq!(r.page.shown, Shown::All);
+    assert!(r.page.button_rect("reset").w > 0.0);
+    assert_eq!(r.page.hit_done(Hit::Reset), Outcome::Redraw);
+    assert!(!r.page.draft.on("offline"));
+    assert_eq!(r.chosen().provider, Provider::Anthropic);
 }
 
 #[test]
@@ -308,7 +563,7 @@ fn connection_failure_and_an_unreadable_settings_file_have_clear_feedback() {
     r.run(AiAction::Test);
     assert_eq!(r.page.note(), Some(("the key was refused", true)));
     std::fs::write(r.file(), "a line that is not a setting").unwrap();
-    r.page.draft.settings = Settings::load_from(&r.file());
+    r.page.refresh_ai_offline();
     r.act(AiAction::Test);
     assert_eq!(r.page.note(), Some((sprawl_advisor::OFFLINE_MSG, true)));
 }
@@ -346,7 +601,7 @@ fn failed_saves_keep_pending_ai_edits_and_a_mixed_close_stays_open_for_a_retry()
     r.page.draft.writer = None;
     FIXTURE.with_borrow_mut(|f| f.refuse_key = true);
     assert_eq!(r.page.ask_close(), Outcome::Redraw);
-    assert_eq!(r.page.hit_done(Hit::CloseSave), Outcome::Saved(vec!["offline"]));
+    assert_eq!(r.page.hit_done(Hit::CloseSave), Outcome::Saved(vec!["offline", "ai"]));
     assert!(r.page.note().unwrap().0.contains("couldn't store the API key"));
     assert!(r.page.draft.dirty());
     assert_eq!(r.page.draft.ai.typed(), TEST_KEY);

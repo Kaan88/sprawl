@@ -511,6 +511,9 @@ impl SettingsPage {
     /// Makes the form of section `sec` (or of one group of it) when it has none yet.
     fn ensure(&mut self, sec: usize, only: Option<usize>) {
         let edits = self.edits;
+        if Sec::ALL[sec] == Sec::Ai {
+            self.draft.ai.load_codex_cache(self.ai_wake.clone());
+        }
         if Sec::ALL[sec] == Sec::Theme {
             if self.theme.is_none() {
                 let mut t = ThemeUi::new(&self.draft);
@@ -579,9 +582,43 @@ impl SettingsPage {
     }
 
     pub(crate) fn ai_poll(&mut self) {
-        if let Some(note) = self.draft.ai.poll() {
-            self.note = Some(note);
-            self.remake_ai();
+        let note = self.draft.ai.poll();
+        let cache_changed = self.draft.ai.poll_codex_cache();
+        if note.is_some() || cache_changed {
+            if let Some(note) = note { self.note = Some(note); }
+            self.update_ai_rows();
+        }
+    }
+
+    fn update_ai_rows(&mut self) {
+        let sec = crate::settings_host::section_index(Sec::Ai);
+        let draft = &self.draft;
+        let update = |old: &mut Built| {
+            let mut fresh = settings_rows::build(draft, Sec::Ai, old.only, self.list_page);
+            std::mem::swap(old, &mut fresh);
+            old.keep_form(draft, fresh.form);
+        };
+        if let Some(built) = self.built[sec].as_mut() { update(built); }
+        for ((section, _), built) in &mut self.one {
+            if *section == sec { update(built); }
+        }
+    }
+
+    fn carry_ai_text(&mut self, previous: Shown) {
+        if self.section_of() != Sec::Ai || self.focus != Focus::Page { return; }
+        let to_wide = match (previous, self.shown) {
+            (Shown::One(0), Shown::All) => true,
+            (Shown::All, Shown::One(0)) => false,
+            _ => return,
+        };
+        let (Some(wide), Some(narrow)) = (self.built[self.sec].as_mut(), self.one.get_mut(&(self.sec, 0))) else { return; };
+        let (old, new) = if to_wide { (narrow, wide) } else { (wide, narrow) };
+        let focused = old.form.focus_id().and_then(|id| old.slot(id));
+        if matches!(focused, Some(Slot::Ai(crate::settings_ai::Field::Address | crate::settings_ai::Field::Name | crate::settings_ai::Field::Key | crate::settings_ai::Field::Model))) {
+            let mut fresh = settings_rows::build(&self.draft, Sec::Ai, old.only, self.list_page);
+            fresh.refresh(&self.draft, true);
+            let form = std::mem::replace(&mut old.form, fresh.form);
+            new.keep_form(&self.draft, form);
         }
     }
 
@@ -662,6 +699,7 @@ impl SettingsPage {
         self.geo = Geometry { area, body, ..Geometry::default() };
 
         // the groups first, so that the header and the rail know what is shown
+        let previous = self.shown;
         self.ensure(self.sec, None);
         let sec = self.sec;
         if self.is_theme() {
@@ -682,6 +720,7 @@ impl SettingsPage {
             }
         }
         self.sync_shown();
+        self.carry_ai_text(previous);
         if let Some(key) = self.reveal.take() {
             // a row shown fixed takes no keyboard: the bar says why it is fixed
             if let Some(why) = self.reveal_in_shown(key) {
@@ -787,6 +826,9 @@ impl SettingsPage {
         if self.is_theme() {
             return "Back to Sprawl's own";
         }
+        if self.section_of() == Sec::Ai && self.shown == Shown::All {
+            return "Reset offline and downloads…";
+        }
         if matches!(self.shown, Shown::One(_)) { "Reset this group\u{2026}" } else { "Reset this section\u{2026}" }
     }
 
@@ -803,7 +845,7 @@ impl SettingsPage {
         let x = icon.right() + 12.0;
         // Reset sits at the right; the lines at the left may use the room up to it
         let label = self.reset_label();
-        let reset = if matches!(sec, Sec::Ai | Sec::Data) {
+        let reset = if sec == Sec::Data || (sec == Sec::Ai && self.shown == Shown::One(0)) {
             Rect::default()
         } else {
             let w = button::width(p, label, Kind::Secondary);
@@ -1791,9 +1833,14 @@ impl SettingsPage {
         self.note = None;
         self.disarm();
         if let Slot::Ai(field) = slot {
+            let typing = matches!(value, Value::Text(_));
             if self.draft.ai.change(*field, value) {
-                self.remake_ai();
-                self.reveal = Some(field.key());
+                if typing {
+                    self.update_ai_rows();
+                } else {
+                    self.remake_ai();
+                    self.reveal = Some(field.key());
+                }
             } else {
                 self.forget_other_ai_forms();
                 self.refresh_shown();
@@ -1921,11 +1968,12 @@ impl SettingsPage {
     }
 
     fn ai_action(&mut self, action: AiAction) -> Outcome {
+        let request = matches!(action, AiAction::Detect | AiAction::Test | AiAction::UseDetected);
+        if request && self.draft.store == Store::Real { self.refresh_ai_offline(); }
         let draft = &mut self.draft;
         let offline = draft.on("offline");
-        let request = matches!(action, AiAction::Detect | AiAction::Test | AiAction::UseDetected);
         let refused = if request {
-            draft.ai.request_refusal(&draft.store, &draft.settings, offline)
+            draft.ai.request_refusal(&draft.store, draft.ai_saved_offline, offline)
         } else {
             draft.ai.unavailable(&draft.store)
         };
@@ -1934,7 +1982,7 @@ impl SettingsPage {
             return Outcome::Redraw;
         }
         self.note = match action {
-            AiAction::Detect | AiAction::Test => Some(match draft.ai.start(action, &draft.store, &draft.settings, offline, self.ai_wake.clone()) {
+            AiAction::Detect | AiAction::Test => Some(match draft.ai.start(action, &draft.store, &draft.settings, self.ai_wake.clone()) {
                 Ok(note) => (note.into(), false),
                 Err(why) => (why, true),
             }),
@@ -1944,6 +1992,14 @@ impl SettingsPage {
         };
         self.remake_ai();
         Outcome::Redraw
+    }
+
+    pub(crate) fn refresh_ai_offline(&mut self) {
+        if self.draft.ai.io.is_some() {
+            self.draft.refresh_ai_offline();
+            self.edits += 1;
+            self.refresh_shown();
+        }
     }
 
     // ---- the bar and the header ------------------------------------------------------------
@@ -2027,6 +2083,7 @@ impl SettingsPage {
         let sec = self.section_of();
         let only = match self.shown {
             Shown::One(g) => self.built[self.sec].as_ref().and_then(|b| b.headings.get(g).cloned()),
+            Shown::All if sec == Sec::Ai => Some("Offline and downloads".into()),
             _ => None,
         };
         let keys = settings_rows::reset_keys(sec, only.as_deref());

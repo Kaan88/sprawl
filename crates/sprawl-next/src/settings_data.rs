@@ -348,6 +348,7 @@ pub struct Draft {
     pub env: Env,
     pub store: Store,
     pub(crate) ai: crate::settings_ai::Editor,
+    pub(crate) ai_saved_offline: bool,
     /// The window's settings writer, which Save writes through. The user's own file
     /// ([`Store::Real`]) is written through it only; a test's file is written directly without one.
     pub writer: Option<Writer>,
@@ -603,13 +604,14 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, mut env: Env, store: Store) -> Draft {
         let ai = crate::settings_ai::Editor::new(&settings, &env.ai, env.ai_io.filter(|_| store != Store::Never));
+        let ai_saved_offline = settings.offline();
         env.ai = ai.config.clone();
         let values = Self::read(&settings, &env);
         let looks = Picks::from_settings(|k| settings.get(k));
         let custom = read_custom(&settings);
         let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
-            settings, env, store, ai, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
+            settings, env, store, ai, ai_saved_offline, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(), alert_warning: None,
             history,
         }
@@ -617,6 +619,20 @@ impl Draft {
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
         PREFS.iter().filter_map(|p| Some((p.key, initial(settings, env, p)?))).collect()
+    }
+
+    /// Update the persisted network gate without discarding an offline switch that is
+    /// staged in this window or a write that is awaiting the settings worker.
+    pub(crate) fn refresh_ai_offline(&mut self) {
+        let fresh = snapshot(&self.store, &self.settings);
+        self.ai_saved_offline = fresh.offline();
+        if fresh.unreadable().is_some() { return; }
+        let key = "offline";
+        let current = on(fresh.bool(key) == Some(true));
+        if self.values.get(key) == self.orig.get(key) && !self.outstanding.contains_key(key) {
+            self.values.insert(key, current.clone());
+        }
+        self.orig.insert(key, current);
     }
 
     pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
@@ -762,22 +778,24 @@ impl Draft {
         if let Some(edit) = ai {
             // Regular settings are written first, as in WinUI. The checked AI save
             // runs credential operations only after its file is saved under the lock.
-            let problem = match self.ai.save(&edit) {
+            let problem = match self.ai.save(&self.store, &edit) {
                 Ok((config, issues)) => {
                     self.env.ai = config;
                     self.orig.insert("aiWebLookup", on(self.env.ai.web_lookup));
+                    self.values.insert("aiWebLookup", on(self.env.ai.web_lookup));
+                    saved.push("ai");
                     if issues.is_empty() {
-                        self.values.insert("aiWebLookup", on(self.env.ai.web_lookup));
-                        saved.push("ai");
                         None
                     } else {
                         Some(issues.join("; "))
                     }
                 }
-                Err(why) => Some(why),
+                Err(why) => {
+                    self.values.insert("aiWebLookup", on(web));
+                    Some(why)
+                }
             };
             if let Some(problem) = problem {
-                self.values.insert("aiWebLookup", on(web));
                 if saved.is_empty() {
                     return Err(problem);
                 }
@@ -860,6 +878,7 @@ impl Draft {
         };
         self.apply_admin_results(written.admin, self.sequence, true);
         self.settings = written.settings;
+        self.ai_saved_offline = self.settings.offline();
         self.alert_warning = written.alert_warning;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
@@ -969,6 +988,7 @@ impl Draft {
                     None => self.settings.forget(stored),
                 }
             }
+            if key == "offline" { self.ai_saved_offline = written.offline(); }
             if key == LOOK_KEY {
                 // the Theme page's picks: the settings now hold what was submitted, which is the
                 // baseline; what was picked since stays an edit

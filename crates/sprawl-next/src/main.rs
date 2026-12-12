@@ -4957,7 +4957,6 @@ impl Next {
 
     fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, startup_scan: Option<Source>) {
         if self.ai_io.is_some() {
-            sprawl_advisor::OFFLINE.store(settings.offline(), Ordering::Relaxed);
             sprawl_advisor::ELEVATED_CLAUDE_CODE.store((self.admin_io.get)(settings_ai::CLI_ADMIN_KEY), Ordering::Relaxed);
         }
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
@@ -6912,6 +6911,7 @@ fn main() {
     // the one window that may restart elevated and write the administrator permissions (a timed
     // run keeps the seams that do nothing)
     if policy.profile {
+        sprawl_advisor::use_offline_check(|| Settings::load().offline());
         sprawl_advisor::config::record_key_host();
         app.ai_io = Some(settings_ai::Io::SYSTEM);
         if let Ok(exe) = std::env::current_exe() {

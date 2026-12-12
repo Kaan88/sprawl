@@ -105,6 +105,11 @@ pub struct CustomAi {
 }
 
 impl AiConfig {
+    pub fn model_for_request(&self) -> &str {
+        let model = self.model.trim();
+        if model.is_empty() { self.provider.default_model() } else { model }
+    }
+
     /// Keep the custom AI in use (`custom`, with this address and model) in `customs`: a new
     /// entry, or the one named `was` (renamed) or `custom` brought up to date. `false`, and
     /// nothing changed: a new one, or a renamed one, takes the name of another that is on the
@@ -169,6 +174,7 @@ impl AiConfig {
         toml::from_str(text.trim_start_matches('\u{feff}')).map(Some).map_err(std::io::Error::other)
     }
 
+    #[cfg(test)]
     fn read_at(root: &std::path::Path) -> std::io::Result<Self> {
         Ok(Self::read_existing(root)?.unwrap_or_default())
     }
@@ -180,18 +186,40 @@ impl AiConfig {
         self.save_edited_at(&config_root()?, base, putting_key, credentials)
     }
 
+    /// Save an editor whose opening baseline may have come from the setup wizard.
+    pub fn save_provider_edit<T>(&self, base: &Self, from_wizard: bool, putting_key: bool, credentials: impl FnOnce(&Self) -> T) -> std::io::Result<(bool, T)> {
+        crate::require_write()?;
+        self.save_provider_at(&config_root()?, base, from_wizard, putting_key, credentials)
+    }
+
     fn save_edited_at<T>(&self, root: &std::path::Path, base: &Self, putting_key: bool, credentials: impl FnOnce(&Self) -> T) -> std::io::Result<(bool, T)> {
+        self.save_provider_at(root, base, false, putting_key, credentials)
+    }
+
+    fn save_provider_at<T>(&self, root: &std::path::Path, base: &Self, from_wizard: bool, putting_key: bool, credentials: impl FnOnce(&Self) -> T) -> std::io::Result<(bool, T)> {
         use std::io::Write;
         let dir = crate::store::ensure_dir(&root.join("Sprawl").join("advisor"))?;
         let _lock = crate::store::lock(&dir.path)?;
-        let disk = Self::read_at(root)?;
-        let merged = self.merge_edit(base, &disk)?;
+        let disk = Self::read_existing(root)?;
+        let merged = self.merge_provider_edit(base, disk.as_ref(), from_wizard, putting_key)?;
+        let text = toml::to_string(&merged).map_err(std::io::Error::other)?;
+        crate::store::write_atomic(&dir.path, "ai.toml", true, |f| f.write_all(text.as_bytes()))?;
+        Ok((disk.as_ref() != Some(&merged), credentials(&merged)))
+    }
+
+    fn merge_provider_edit(&self, base: &Self, disk: Option<&Self>, from_wizard: bool, putting_key: bool) -> std::io::Result<Self> {
+        let empty = Self::default();
+        let disk = disk.unwrap_or(if from_wizard { base } else { &empty });
+        let merged = self.merge_edit(base, disk)?;
         if putting_key && (merged.provider != self.provider || merged.base_url != self.base_url) {
             return Err(std::io::Error::other("the selected provider or server changed in another window; reopen AI settings before storing a key"));
         }
-        let text = toml::to_string(&merged).map_err(std::io::Error::other)?;
-        crate::store::write_atomic(&dir.path, "ai.toml", true, |f| f.write_all(text.as_bytes()))?;
-        Ok((merged != disk, credentials(&merged)))
+        Ok(merged)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn save_provider_fixture<T>(&self, root: &std::path::Path, base: &Self, from_wizard: bool, putting_key: bool, credentials: impl FnOnce(&Self) -> T) -> std::io::Result<(bool, T)> {
+        self.save_provider_at(root, base, from_wizard, putting_key, credentials)
     }
 
     fn merge_edit(&self, base: &Self, disk: &Self) -> std::io::Result<Self> {
@@ -292,19 +320,14 @@ mod edit_tests {
         let config = AiConfig { provider: Provider::OpenAi, base_url: "https://EXAMPLE.invalid:443/new/path/".into(), ..AiConfig::default() };
         let old = CredentialTarget::for_provider(Provider::OpenAi, "https://example.invalid/v1").unwrap();
         let other = CredentialTarget::for_provider(Provider::OpenAi, "https://example.invalid:8443/v1").unwrap();
-        let mut calls = Vec::new();
-        let failed = key_changes(&config, Some("fixture"), Some(&old), |target, key, _| {
-            calls.push((target.name.clone(), !key.is_empty()));
-            false
-        });
-        assert_eq!(calls, [(old.name.clone(), true)]);
-        assert_eq!(failed, ["couldn't store the API key"]);
-        calls.clear();
-        assert!(key_changes(&config, Some("fixture"), Some(&other), |target, key, _| {
-            calls.push((target.name.clone(), !key.is_empty()));
-            true
-        }).is_empty());
-        assert_eq!(calls, [(old.name, true), (other.name, false)]);
+        let store = TestCredentials::default();
+        store.write_blocked.replace(Some(old.name.clone()));
+        let failed = key_changes(&config, Some("fixture"), std::slice::from_ref(&old), &[], &store);
+        assert_eq!(failed.messages(), ["couldn't store the API key"]);
+        assert!(store.deleted.borrow().is_empty());
+        store.write_blocked.replace(None);
+        assert!(key_changes(&config, Some("fixture"), std::slice::from_ref(&other), &[], &store).messages().is_empty());
+        assert_eq!(&*store.deleted.borrow(), &[other.name]);
         assert_eq!(CredentialTarget::for_provider(Provider::OpenAi, ""), CredentialTarget::for_provider(Provider::OpenAi, "https://api.openai.com:443/v1"));
         assert_eq!(CredentialTarget::for_provider(Provider::Anthropic, ""), CredentialTarget::for_provider(Provider::Anthropic, "https://api.anthropic.com"));
     }
@@ -314,7 +337,7 @@ mod edit_tests {
 
 #[cfg(windows)]
 mod cred {
-    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
     use windows_sys::Win32::Security::Credentials::{CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
 
     fn wide(s: &str) -> Vec<u16> {
@@ -342,19 +365,29 @@ mod cred {
         unsafe { CredWriteW(&c, 0) != 0 }
     }
 
-    pub fn read(target: &str) -> Option<String> {
+    fn missing(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_NOT_FOUND as i32)
+    }
+
+    pub fn read_checked(target: &str) -> std::io::Result<Option<String>> {
         let t = wide(target);
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe {
-            if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 || p.is_null() {
-                return None;
+            if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 {
+                let error = std::io::Error::last_os_error();
+                return if missing(&error) { Ok(None) } else { Err(error) };
+            }
+            if p.is_null() {
+                return Err(std::io::Error::other("Credential Manager returned no record"));
             }
             let c = &*p;
-            // an empty credential may come back with a null blob
-            let out = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
-                None
+            let out = if c.CredentialBlobSize == 0 {
+                Ok(None)
+            } else if c.CredentialBlob.is_null() {
+                Err(std::io::Error::other("Credential Manager returned no data"))
             } else {
-                String::from_utf8(std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()).ok()
+                String::from_utf8(std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec())
+                    .map(Some).map_err(|_| std::io::Error::other("Credential Manager returned invalid data"))
             };
             CredFree(p as *const _);
             out
@@ -363,7 +396,8 @@ mod cred {
 
     pub fn delete(target: &str) -> bool {
         let t = wide(target);
-        unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 }
+        (unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 })
+            || missing(&std::io::Error::last_os_error())
     }
 }
 
@@ -385,62 +419,116 @@ impl CredentialTarget {
     }
 }
 
-/// The new key replaces a pending Forget for the same credential. Even a failed write
-/// must not turn that replacement attempt into a deletion of the old key.
+/// An unfinished operation after the key itself was successfully stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyRepair {
+    AnthropicHost(String),
+    OpenAiLegacy(CredentialTarget),
+}
+
+#[derive(Default)]
+pub struct KeyFailures {
+    pub put: bool,
+    pub forget: Vec<CredentialTarget>,
+    pub repairs: Vec<KeyRepair>,
+}
+
+impl KeyFailures {
+    pub fn messages(&self) -> Vec<&'static str> {
+        let mut issues = Vec::new();
+        if self.put { issues.push("couldn't store the API key"); }
+        if !self.forget.is_empty() { issues.push("couldn't remove a saved API key"); }
+        if !self.repairs.is_empty() { issues.push("saved the API key but couldn't finish updating its credential records"); }
+        issues
+    }
+}
+
+pub fn apply_key_changes(config: &AiConfig, typed: Option<&str>, forget: &[CredentialTarget], repairs: &[KeyRepair]) -> KeyFailures {
+    key_changes(config, typed, forget, repairs, &SystemCredentials)
+}
+
+/// WinUI presents these errors as a single note.
 pub fn save_key_changes(config: &AiConfig, typed: Option<&str>, forget: Option<&CredentialTarget>) -> Vec<&'static str> {
-    key_changes(config, typed, forget, set_key)
+    apply_key_changes(config, typed, forget.map_or(&[], std::slice::from_ref), &[]).messages()
 }
 
-fn key_changes(config: &AiConfig, typed: Option<&str>, forget: Option<&CredentialTarget>,
-    mut set: impl FnMut(&CredentialTarget, &str, &str) -> bool) -> Vec<&'static str> {
-    let mut problems = Vec::new();
-    let mut put = None;
-    if let Some(key) = typed.map(str::trim).filter(|s| !s.is_empty()) {
-        put = CredentialTarget::for_provider(config.provider, &config.base_url);
-        let Some(target) = &put else { return vec!["couldn't identify where to store the API key"]; };
-        if !set(target, key, &config.base_url) { problems.push("couldn't store the API key"); }
+trait Credentials {
+    fn read(&self, name: &str) -> std::io::Result<Option<String>>;
+    fn write(&self, name: &str, value: &str) -> bool;
+    /// Success includes a record already absent. A denied delete is an error.
+    fn delete(&self, name: &str) -> bool;
+}
+
+struct SystemCredentials;
+
+impl Credentials for SystemCredentials {
+    fn read(&self, name: &str) -> std::io::Result<Option<String>> { cred::read_checked(name) }
+    fn write(&self, name: &str, value: &str) -> bool { !crate::read_only() && cred::write(name, value) }
+    fn delete(&self, name: &str) -> bool { !crate::read_only() && cred::delete(name) }
+}
+
+fn key_changes(config: &AiConfig, typed: Option<&str>, forget: &[CredentialTarget], repairs: &[KeyRepair], store: &impl Credentials) -> KeyFailures {
+    let typed = typed.map(str::trim).filter(|s| !s.is_empty());
+    let put = typed.and_then(|_| CredentialTarget::for_provider(config.provider, &config.base_url));
+    let repair = match (&put, typed) {
+        (Some(target), Some(key)) if store.write(&target.name, key) => Some(match &target.host {
+            Some(_) => KeyRepair::OpenAiLegacy(target.clone()),
+            None => KeyRepair::AnthropicHost(crate::llm::agent::host_of(&config.base_url).unwrap_or_default()),
+        }),
+        _ => None,
+    };
+    // A typed replacement also supersedes Forget for the same target if putting it fails.
+    let forget: Vec<_> = forget.iter().filter(|target| put.as_ref() != Some(*target)).collect();
+    let mut failures = KeyFailures { put: typed.is_some() && repair.is_none(), ..KeyFailures::default() };
+    for pending in repairs.iter().filter(|old| !repair.as_ref().is_some_and(|new| same_repair(old, new))).chain(repair.iter()) {
+        if !repair_key(store, pending) {
+            failures.repairs.push(pending.clone());
+        }
     }
-    if let Some(target) = forget.filter(|target| !put.as_ref().is_some_and(|put| put.name == target.name)) {
-        if !set(target, "", "") { problems.push("couldn't remove the saved API key"); }
+    for target in forget {
+        let removed = if target.host.is_some() {
+            remove_bound_legacy(store, target) && store.delete(&target.name)
+        } else {
+            remove_single(store, target.provider)
+        };
+        if !removed {
+            failures.forget.push(target.clone());
+        } else {
+            failures.repairs.retain(|repair| match repair {
+                KeyRepair::AnthropicHost(_) => target.provider != Provider::Anthropic,
+                KeyRepair::OpenAiLegacy(old) => old != target,
+            });
+        }
     }
-    problems
+    failures
 }
 
-fn set_key(target: &CredentialTarget, key: &str, base_url: &str) -> bool {
-    if crate::read_only() { return false; }
-    set_key_in(target, key, base_url, cred::read, cred::write, cred::delete)
+fn same_repair(a: &KeyRepair, b: &KeyRepair) -> bool {
+    match (a, b) {
+        (KeyRepair::AnthropicHost(_), KeyRepair::AnthropicHost(_)) => true,
+        _ => a == b,
+    }
 }
 
-fn set_key_in(target: &CredentialTarget, key: &str, base_url: &str,
-    read: impl Fn(&str) -> Option<String>, write: impl Fn(&str, &str) -> bool, delete: impl Fn(&str) -> bool,
-) -> bool {
+fn remove_single(store: &impl Credentials, p: Provider) -> bool {
+    // A key under the old app name would otherwise become active again.
+    store.delete(p.old_credential()) && store.delete(p.credential())
+        && store.delete(&format!("{}/host", p.credential()))
+}
+
+fn remove_bound_legacy(store: &impl Credentials, target: &CredentialTarget) -> bool {
     let p = target.provider;
     let host_target = format!("{}/host", p.credential());
-    let remove = |name| delete(name) || read(name).is_none();
-    let remove_single = || {
-        // A key under the old app name would otherwise become active again.
-        let removed = remove(p.credential()) & remove(p.old_credential());
-        if removed { delete(&host_target); }
-        removed
-    };
-    if let Some(host) = &target.host {
-        let bound_here = read(&host_target).is_some_and(|h| h.eq_ignore_ascii_case(host));
-        if key.is_empty() {
-            // and the older single key, when it was this host's: it would be sent in its place
-            let removed_single = !bound_here || remove_single();
-            return remove(&target.name) && removed_single;
-        }
-        if !write(&target.name, key) {
-            return false;
-        }
-        // the older single key, when it was this host's, is replaced by this one
-        return !bound_here || remove_single();
+    let Ok(bound) = store.read(&host_target) else { return false; };
+    let bound_here = target.host.as_ref().zip(bound).is_some_and(|(host, bound)| bound.eq_ignore_ascii_case(host));
+    !bound_here || remove_single(store, p)
+}
+
+fn repair_key(store: &impl Credentials, repair: &KeyRepair) -> bool {
+    match repair {
+        KeyRepair::AnthropicHost(host) => store.write(&format!("{}/host", Provider::Anthropic.credential()), host),
+        KeyRepair::OpenAiLegacy(target) => remove_bound_legacy(store, target),
     }
-    if key.is_empty() {
-        return remove_single();
-    }
-    let host = crate::llm::agent::host_of(base_url).unwrap_or_default();
-    write(&target.name, key) && write(&host_target, &host)
 }
 
 /// Where an OpenAI-compatible server's key is kept: its host is in the name.
@@ -450,8 +538,7 @@ fn host_credential(host: &str) -> String {
 
 /// The key saved for the OpenAI-compatible server at `host`.
 pub fn key_for_host(host: &str) -> Option<String> {
-    if crate::read_only() { return None; }
-    cred::read(&host_credential(host)).filter(|k| !k.trim().is_empty())
+    read_key_for_host(host).ok().flatten()
 }
 
 /// A key saved before hosts were recorded (before 0.3.0) followed whatever address `ai.toml`
@@ -467,37 +554,34 @@ pub fn record_key_host() {
     let p = Provider::OpenAi;
     let Ok(Some(cfg)) = AiConfig::load_existing() else { return; };
     let servers: Vec<String> = std::iter::once(cfg.base_url.as_str()).chain(cfg.customs.iter().map(|c| c.base_url.as_str())).filter_map(crate::llm::agent::host_of).collect();
-    let mut moved = Vec::new();
-    for s in &servers {
-        let bare = bare_host(s);
-        // A saved address that is the bare host itself owns the key under it: that key is in
-        // use where it is, not one from before 1.0.6, and is never copied to another port of
-        // the host (it was, at every start, and a forgotten key came back that way).
-        if bare == *s || key_for_host(s).is_some() || servers.iter().any(|other| *other == bare) {
-            continue;
-        }
-        if let Some(k) = key_for_host(&bare) {
-            if cred::write(&host_credential(s), &k) {
-                moved.push(bare);
-            }
-        }
+    migrate_ports(&servers, &SystemCredentials);
+    let Some(now) = crate::llm::agent::host_of(&cfg.base_url) else { return; };
+    let marker = format!("{}/host", p.credential());
+    match read_key_host(p) {
+        Ok(Some(host)) if host != now && bare_host(&now) == host => { cred::write(&marker, &now); }
+        Ok(None) if read_key(p).ok().flatten().is_some() => { cred::write(&marker, &now); }
+        _ => {}
     }
-    for bare in moved {
-        if !servers.iter().any(|s| *s == bare) {
-            cred::delete(&host_credential(&bare));
+}
+
+fn migrate_ports(servers: &[String], store: &impl Credentials) {
+    let bare_hosts: std::collections::BTreeSet<_> = servers.iter().map(|s| bare_host(s)).collect();
+    for bare in bare_hosts {
+        // An address using the bare host owns that credential.
+        if servers.contains(&bare) { continue; }
+        let source = host_credential(&bare);
+        let Ok(Some(key)) = store.read(&source) else { continue; };
+        if key.trim().is_empty() { continue; }
+        let mut complete = true;
+        for server in servers.iter().filter(|s| bare_host(s) == bare) {
+            let destination = host_credential(server);
+            complete &= match store.read(&destination) {
+                Ok(Some(saved)) if !saved.trim().is_empty() => true,
+                Ok(_) => store.write(&destination, &key),
+                Err(_) => false,
+            };
         }
-    }
-    if key_host(p).is_some() || !has_key(p) {
-        // the single key's host, when it was the bare host of the address in use, gets its port
-        if let (Some(h), Some(now)) = (key_host(p), crate::llm::agent::host_of(&cfg.base_url)) {
-            if h != now && bare_host(&now) == h {
-                cred::write(&format!("{}/host", p.credential()), &now);
-            }
-        }
-        return;
-    }
-    if let Some(host) = crate::llm::agent::host_of(&cfg.base_url) {
-        cred::write(&format!("{}/host", p.credential()), &host);
+        if complete { store.delete(&source); }
     }
 }
 
@@ -514,21 +598,36 @@ fn bare_host(server: &str) -> String {
 
 /// The host a provider's key was saved for, when that was recorded.
 pub fn key_host(p: Provider) -> Option<String> {
-    if crate::read_only() { return None; }
-    cred::read(&format!("{}/host", p.credential())).filter(|h| !h.is_empty())
+    read_key_host(p).ok().flatten()
 }
 
 pub fn key(p: Provider) -> Option<String> {
-    if crate::read_only() { return None; }
-    if let Some(k) = cred::read(p.credential()) {
-        return Some(k);
+    read_key(p).ok().flatten()
+}
+
+pub(crate) fn read_key_host(p: Provider) -> std::io::Result<Option<String>> {
+    if crate::read_only() { return Ok(None); }
+    Ok(cred::read_checked(&format!("{}/host", p.credential()))?.filter(|h| !h.is_empty()))
+}
+
+pub(crate) fn read_key_for_host(host: &str) -> std::io::Result<Option<String>> {
+    if crate::read_only() { return Ok(None); }
+    Ok(cred::read_checked(&host_credential(host))?.filter(|k| !k.trim().is_empty()))
+}
+
+pub(crate) fn read_key(p: Provider) -> std::io::Result<Option<String>> {
+    if crate::read_only() { return Ok(None); }
+    if let Some(k) = cred::read_checked(p.credential())? {
+        return Ok(Some(k));
     }
     // a key saved under the app's old name moves over to the new one
-    let k = cred::read(p.old_credential())?;
-    if cred::write(p.credential(), &k) {
-        cred::delete(p.old_credential());
+    let k = cred::read_checked(p.old_credential())?;
+    if let Some(key) = &k {
+        if cred::write(p.credential(), key) {
+            cred::delete(p.old_credential());
+        }
     }
-    Some(k)
+    Ok(k)
 }
 
 /// The app was called DiskTree before 0.1.0: move its settings, advisor config and scan history
@@ -562,38 +661,30 @@ pub fn has_key(p: Provider) -> bool {
 /// `wizard_key_hint`: `saved_key_for` for that server, else `has_key`). It only reads the
 /// Credential Manager: unlike [`key`] and [`has_key`], a key kept under the app's old name is
 /// not moved to the new one, and nothing is ever written or deleted.
-pub fn key_saved(p: Provider, base_url: &str) -> bool {
+pub fn key_presence(p: Provider, base_url: &str) -> std::io::Result<bool> {
     if crate::read_only() {
-        return false;
+        return Ok(false);
     }
-    key_saved_in(p, base_url, cred::read)
+    key_presence_in(p, base_url, cred::read_checked)
 }
 
-/// [`key_saved`] over a reader of the Credential Manager's entries by name: given no way to
+/// [`key_presence`] over a reader of the Credential Manager's entries by name: given no way to
 /// write, it cannot. A provider that uses no key reads nothing at all.
-fn key_saved_in(p: Provider, base_url: &str, read: impl Fn(&str) -> Option<String>) -> bool {
-    if !p.needs_key() {
-        return false;
+fn key_presence_in(p: Provider, base_url: &str, read: impl Fn(&str) -> std::io::Result<Option<String>>) -> std::io::Result<bool> {
+    if !p.needs_key() { return Ok(false); }
+    if p == Provider::OpenAi {
+        let Some(host) = crate::llm::agent::host_of(base_url) else { return Ok(false); };
+        if read(&host_credential(&host))?.is_some_and(|k| !k.trim().is_empty()) {
+            return Ok(true);
+        }
+        if !read(&format!("{}/host", p.credential()))?.is_some_and(|bound| bound.eq_ignore_ascii_case(&host)) {
+            return Ok(false);
+        }
     }
-    // `has_key`: the key under the app's name, else (when there is none) under its old name
-    let single = match read(p.credential()) {
-        Some(k) => !k.is_empty(),
-        None => read(p.old_credential()).is_some_and(|k| !k.is_empty()),
-    };
-    if p != Provider::OpenAi {
-        return single;
-    }
-    // `saved_key_for`: the server's own key, or the single key when it was not saved for
-    // another server (`key_elsewhere`)
-    let host = crate::llm::agent::host_of(base_url);
-    if host.as_deref().and_then(|h| read(&host_credential(h))).is_some_and(|k| !k.trim().is_empty()) {
-        return true;
-    }
-    let bound = read(&format!("{}/host", p.credential())).filter(|h| !h.is_empty());
-    single && match (bound, host) {
-        (Some(bound), Some(host)) => bound.eq_ignore_ascii_case(&host),
-        _ => true,
-    }
+    Ok(match read(p.credential())? {
+        Some(k) => !k.trim().is_empty(),
+        None => read(p.old_credential())?.is_some_and(|k| !k.trim().is_empty()),
+    })
 }
 
 // ------------------------------------------------------------------ detection
@@ -714,6 +805,41 @@ impl Detected {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct TestCredentials {
+    data: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    read_blocked: std::cell::RefCell<Option<String>>,
+    write_blocked: std::cell::RefCell<Option<String>>,
+    delete_blocked: std::cell::RefCell<Option<String>>,
+    written: std::cell::RefCell<Vec<String>>,
+    deleted: std::cell::RefCell<Vec<String>>,
+}
+
+#[cfg(test)]
+impl Credentials for TestCredentials {
+    fn read(&self, name: &str) -> std::io::Result<Option<String>> {
+        if self.read_blocked.borrow().as_deref() == Some(name) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(self.data.borrow().get(name).cloned())
+    }
+
+    fn write(&self, name: &str, value: &str) -> bool {
+        if self.write_blocked.borrow().as_deref() == Some(name) { return false; }
+        self.written.borrow_mut().push(name.into());
+        self.data.borrow_mut().insert(name.into(), value.into());
+        true
+    }
+
+    fn delete(&self, name: &str) -> bool {
+        if self.delete_blocked.borrow().as_deref() == Some(name) { return false; }
+        self.deleted.borrow_mut().push(name.into());
+        self.data.borrow_mut().remove(name);
+        true
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -730,29 +856,77 @@ mod tests {
 
     #[test]
     fn credentials_keep_the_winui_names_and_forget_the_bound_key_and_its_fallback() {
-        use std::{cell::RefCell, collections::HashMap};
-        let store = RefCell::new(HashMap::from([
-            ("Sprawl/openai-compatible".to_string(), "old-single".to_string()),
-            ("Sprawl/openai-compatible/host".to_string(), "localhost:11434".to_string()),
-            ("Sprawl/openai-compatible@localhost:1234".to_string(), "another-provider".to_string()),
-            ("DiskTree/anthropic".to_string(), "legacy-anthropic".to_string()),
-        ]));
-        let read = |name: &str| store.borrow().get(name).cloned();
-        let write = |name: &str, value: &str| { store.borrow_mut().insert(name.into(), value.into()); true };
-        let delete = |name: &str| store.borrow_mut().remove(name).is_some();
-        let change = |p, url, key| set_key_in(&CredentialTarget::for_provider(p, url).unwrap(), key, url, read, write, delete);
+        let store = TestCredentials::default();
+        store.write("Sprawl/openai-compatible", "old-single");
+        store.write("Sprawl/openai-compatible/host", "localhost:11434");
+        store.write("Sprawl/openai-compatible@localhost:1234", "another-provider");
+        store.write("DiskTree/anthropic", "legacy-anthropic");
+        let read = |name: &str| store.read(name);
+        let change = |p, url: &str, key: &str| {
+            let config = AiConfig { provider: p, base_url: url.into(), ..AiConfig::default() };
+            let target = CredentialTarget::for_provider(p, url).unwrap();
+            let failed = if key.is_empty() {
+                key_changes(&config, None, &[target], &[], &store)
+            } else {
+                key_changes(&config, Some(key), &[], &[], &store)
+            };
+            assert!(failed.messages().is_empty());
+        };
 
         let url = "http://LOCALHOST:11434/v1";
-        assert!(change(Provider::OpenAi, url, "replacement"));
-        assert_eq!(read("Sprawl/openai-compatible@localhost:11434").as_deref(), Some("replacement"));
-        assert!(read("Sprawl/openai-compatible").is_none());
-        assert!(change(Provider::OpenAi, url, ""));
-        assert!(!key_saved_in(Provider::OpenAi, url, read));
-        assert!(key_saved_in(Provider::OpenAi, "http://localhost:1234/v1", read));
-        assert!(change(Provider::Anthropic, "", "new-anthropic"));
-        assert_eq!(read("Sprawl/anthropic").as_deref(), Some("new-anthropic"));
-        assert!(change(Provider::Anthropic, "", ""));
-        assert!(!key_saved_in(Provider::Anthropic, "", read));
+        change(Provider::OpenAi, url, "replacement");
+        assert_eq!(read("Sprawl/openai-compatible@localhost:11434").unwrap().as_deref(), Some("replacement"));
+        assert!(read("Sprawl/openai-compatible").unwrap().is_none());
+        change(Provider::OpenAi, url, "");
+        assert!(!key_presence_in(Provider::OpenAi, url, read).unwrap());
+        assert!(key_presence_in(Provider::OpenAi, "http://localhost:1234/v1", read).unwrap());
+        change(Provider::Anthropic, "", "new-anthropic");
+        assert_eq!(read("Sprawl/anthropic").unwrap().as_deref(), Some("new-anthropic"));
+        change(Provider::Anthropic, "", "");
+        assert!(!key_presence_in(Provider::Anthropic, "", read).unwrap());
+    }
+
+    #[test]
+    fn denied_reads_and_deletes_are_errors_and_a_marker_retry_does_not_rewrite_the_key() {
+        let store = TestCredentials::default();
+        let cfg = AiConfig { provider: Provider::Anthropic, ..AiConfig::default() };
+        let marker = "Sprawl/anthropic/host";
+        store.write_blocked.replace(Some(marker.into()));
+        let incomplete = key_changes(&cfg, Some("test-key"), &[], &[], &store);
+        assert!(!incomplete.put);
+        assert_eq!(incomplete.repairs.len(), 1);
+        assert_eq!(&*store.written.borrow(), &["Sprawl/anthropic"]);
+        store.write_blocked.replace(None);
+        assert!(key_changes(&cfg, None, &[], &incomplete.repairs, &store).messages().is_empty());
+        assert_eq!(&*store.written.borrow(), &["Sprawl/anthropic", marker]);
+
+        store.read_blocked.replace(Some("Sprawl/anthropic".into()));
+        assert!(key_presence_in(cfg.provider, "", |name| store.read(name)).is_err());
+        store.delete_blocked.replace(Some("Sprawl/anthropic".into()));
+        let target = CredentialTarget::for_provider(cfg.provider, "").unwrap();
+        let incomplete = key_changes(&cfg, None, std::slice::from_ref(&target), &[], &store);
+        assert_eq!(incomplete.forget, [target]);
+    }
+
+    #[test]
+    fn legacy_port_migration_keeps_the_source_until_every_destination_is_covered() {
+        let store = TestCredentials::default();
+        let source = "Sprawl/openai-compatible@example.test";
+        let first = format!("{source}:8000");
+        let second = format!("{source}:8001");
+        let servers = ["example.test:8000".into(), "example.test:8001".into()];
+        store.write(source, "legacy");
+        store.write_blocked.replace(Some(second.clone()));
+        migrate_ports(&servers, &store);
+        assert_eq!(store.read(source).unwrap().as_deref(), Some("legacy"));
+        assert_eq!(store.read(&first).unwrap().as_deref(), Some("legacy"));
+        assert_eq!(store.read(&second).unwrap(), None);
+        store.write(&first, "already-rotated");
+        store.write_blocked.replace(None);
+        migrate_ports(&servers, &store);
+        assert_eq!(store.read(source).unwrap(), None);
+        assert_eq!(store.read(&first).unwrap().as_deref(), Some("already-rotated"));
+        assert_eq!(store.read(&second).unwrap().as_deref(), Some("legacy"));
     }
 
     /// The Settings page's presence check reads, as `has_key` and `saved_key_for` decide, and
@@ -761,7 +935,7 @@ mod tests {
     fn a_saved_key_is_found_by_reading_only() {
         use std::collections::HashMap;
         let store = |pairs: &[(&str, &str)]| -> HashMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
-        let check = |s: &HashMap<String, String>, p: Provider, url: &str| key_saved_in(p, url, |name| s.get(name).cloned());
+        let check = |s: &HashMap<String, String>, p: Provider, url: &str| key_presence_in(p, url, |name| Ok(s.get(name).cloned())).unwrap();
         let none = store(&[]);
         for p in Provider::ALL {
             assert!(!check(&none, p, ""), "{p:?}");
@@ -774,17 +948,17 @@ mod tests {
         // a provider with no key never has one, and no entry is read for it
         assert!(!check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::ClaudeCode, ""));
         for p in Provider::ALL.into_iter().filter(|p| !p.needs_key()) {
-            assert!(!key_saved_in(p, "", |name| panic!("{p:?} read {name}")), "{p:?}");
+            assert!(!key_presence_in(p, "", |name| panic!("{p:?} read {name}")).unwrap(), "{p:?}");
         }
         // OpenAI-compatible: the server's own key
         let own = store(&[("Sprawl/openai-compatible@api.example.com", "sk")]);
         assert!(check(&own, Provider::OpenAi, "https://api.example.com/v1"));
         assert!(!check(&own, Provider::OpenAi, "https://other.example.com/v1"));
-        // the single key of before: for the server it was saved for, or any when none was said
+        // A single legacy key can only be used when its server is known.
         let bound = store(&[("Sprawl/openai-compatible", "sk"), ("Sprawl/openai-compatible/host", "api.example.com")]);
         assert!(check(&bound, Provider::OpenAi, "https://api.example.com/v1"));
         assert!(!check(&bound, Provider::OpenAi, "https://other.example.com/v1"), "saved for another server");
-        assert!(check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::OpenAi, "https://other.example.com/v1"));
+        assert!(!check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::OpenAi, "https://other.example.com/v1"));
         // an empty key is none
         assert!(!check(&store(&[("Sprawl/openai-compatible@api.example.com", " ")]), Provider::OpenAi, "https://api.example.com/v1"));
     }

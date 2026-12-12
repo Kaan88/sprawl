@@ -44,7 +44,7 @@ pub(crate) fn args(model: &str, mcp: Option<&Path>, effort: Option<&str>) -> Vec
         a.push("--allowedTools".into());
         a.push("mcp__sprawl".into());
     }
-    if !model.is_empty() && !model.starts_with('-') && model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+    if valid_model(model) {
         a.push("--model".into());
         a.push(model.into());
     }
@@ -53,6 +53,10 @@ pub(crate) fn args(model: &str, mcp: Option<&Path>, effort: Option<&str>) -> Vec
         a.push(e.into());
     }
     a
+}
+
+pub(super) fn valid_model(model: &str) -> bool {
+    !model.is_empty() && !model.starts_with('-') && model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 /// A new, empty folder to run it in, so no CLAUDE.md or settings are picked up: an

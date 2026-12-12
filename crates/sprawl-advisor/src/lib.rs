@@ -103,6 +103,7 @@ pub mod live {
 /// "Work offline" (Settings > Network): while set, nothing leaves this PC. Every HTTP request
 /// (update check, community cleaners, AI providers, web lookups) and Claude Code are refused.
 pub static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OFFLINE_CHECK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
 
 /// What a refused request says while working offline.
 pub const OFFLINE_MSG: &str = "Sprawl is working offline (Settings > AI and connections).";
@@ -129,8 +130,26 @@ pub static ELEVATED_CLAUDE_CODE: std::sync::atomic::AtomicBool = std::sync::atom
 /// The same for built-in tool commands whose program sits in a folder the account can change.
 pub static ELEVATED_USER_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A front end with independently running windows can consult the shared preference at
+/// request time. The WinUI front end continues to use its in-process switch.
+pub fn use_offline_check(check: fn() -> bool) {
+    let _ = OFFLINE_CHECK.set(check);
+}
+
 pub fn offline() -> bool {
-    read_only() || OFFLINE.load(std::sync::atomic::Ordering::Relaxed)
+    offline_with(read_only(), OFFLINE_CHECK.get().copied(), || OFFLINE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn offline_with(sealed: bool, check: Option<fn() -> bool>, fallback: impl FnOnce() -> bool) -> bool {
+    sealed || check.map_or_else(fallback, |check| check())
+}
+
+#[cfg(test)]
+#[test]
+fn the_live_offline_preference_has_precedence_over_a_stale_process_switch() {
+    assert!(!offline_with(false, Some(|| false), || true));
+    assert!(offline_with(false, Some(|| true), || false));
+    assert!(offline_with(true, Some(|| panic!("sealed run read preferences")), || false));
 }
 #[cfg(windows)]
 pub(crate) mod reg;

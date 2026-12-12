@@ -134,7 +134,7 @@ pub fn chat(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, fou
         events(ChatEvent::Failed("AI is off. Choose a provider with Set up AI.".into()));
         return;
     }
-    let model = if cfg.model.trim().is_empty() { cfg.provider.default_model().to_string() } else { cfg.model.trim().to_string() };
+    let model = cfg.model_for_request().to_string();
     events(ChatEvent::Progress("Reading the scan...".into()));
     let mut facts = Facts::gather();
     facts.attach_usage(tree);
@@ -759,13 +759,23 @@ fn server(host: &str, secure: bool, port: u16) -> String {
 /// recorded: the host of the saved address); no key ever goes over plain http to another machine.
 pub(crate) fn openai_key(base_url: &str) -> Result<Option<String>, String> {
     let host = host_of(base_url);
-    let (saved, bound) = match host.as_deref().and_then(config::key_for_host) {
+    let unreadable = |_| "Couldn't read the saved API key from Windows Credential Manager.";
+    let host_key = host.as_deref().map(config::read_key_for_host).transpose().map_err(unreadable)?.flatten();
+    let (saved, bound) = match host_key {
         // the key saved for this server
         Some(k) => (Some(k), host),
         // the single key of before, for the host it was saved for
         // (a key from before hosts were recorded had its host written once at start:
         // `config::record_key_host`; with none, it goes nowhere)
-        None => (config::key(Provider::OpenAi).filter(|k| !k.trim().is_empty()), config::key_host(Provider::OpenAi)),
+        None => {
+            let bound = config::read_key_host(Provider::OpenAi).map_err(unreadable)?;
+            let saved = if bound.as_deref().zip(host.as_deref()).is_some_and(|(bound, host)| bound.eq_ignore_ascii_case(host)) {
+                config::read_key(Provider::OpenAi).map_err(unreadable)?.filter(|k| !k.trim().is_empty())
+            } else {
+                None
+            };
+            (saved, bound)
+        }
     };
     key_for(base_url, saved, bound, std::env::var("OPENAI_API_KEY").ok())
 }
@@ -819,7 +829,7 @@ pub fn run(tree: &Tree, scan_before: std::time::SystemTime, cfg: &AiConfig, alre
     if tree.method == sprawl_core::ScanMethod::Csv {
         return Err("This view came from a CSV file. Scan the folder to get advice.".into());
     }
-    let model = if cfg.model.trim().is_empty() { cfg.provider.default_model().to_string() } else { cfg.model.trim().to_string() };
+    let model = cfg.model_for_request().to_string();
     progress("Gathering what Windows knows about your apps".into());
     let mut facts = Facts::gather();
     facts.attach_usage(tree);

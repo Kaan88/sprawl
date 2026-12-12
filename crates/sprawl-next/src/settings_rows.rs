@@ -20,6 +20,8 @@ pub const NOT_READ: &str = "This run reads none of your data.";
 
 /// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
 pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
+const AI_ACTION_SLOT: usize = AiField::Effort as usize + 1;
+const AI_RISK_SLOT: usize = AI_ACTION_SLOT + AiAction::Remove as usize + 1;
 
 /// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
 /// nothing yet: the page says which function of the WinUI front end each one is waiting for.
@@ -225,6 +227,11 @@ impl<'a> Rows<'a> {
     fn add(&mut self, slot: Slot, make: impl FnOnce(u32) -> Row) -> u32 {
         let id = self.slots.len() as u32 + 1;
         self.slots.push(slot);
+        self.push_row(id, make);
+        id
+    }
+
+    fn push_row(&mut self, id: u32, make: impl FnOnce(u32) -> Row) {
         self.rows.push(make(id));
         if std::mem::take(&mut self.fresh) {
             self.first.push(id);
@@ -232,7 +239,6 @@ impl<'a> Rows<'a> {
         if let Some(key) = self.key.take() {
             self.keys.push((key, id));
         }
-        id
     }
 
     fn mark(&mut self, id: u32, m: Mark) {
@@ -268,50 +274,73 @@ impl<'a> Rows<'a> {
         id
     }
 
-    fn ai_choice(&mut self, field: AiField, label: &str, labels: &[&str], at: usize) {
+    // Reserve ids for optional AI rows so changing their visibility preserves the
+    // identity of the other controls, including text fields with active selections.
+    fn ai_row(&mut self, base: usize, slot: Slot, make: impl FnOnce(u32) -> Row) -> u32 {
+        let offset = match slot {
+            Slot::Ai(field) => field as usize,
+            Slot::Act(Act::Ai(action)) => AI_ACTION_SLOT + action as usize,
+            Slot::Plain => AI_RISK_SLOT,
+            _ => unreachable!("provider editor slot"),
+        };
+        self.slots[base + offset] = slot;
+        let id = (base + offset + 1) as u32;
+        self.push_row(id, make);
+        id
+    }
+
+    fn ai_choice(&mut self, base: usize, field: AiField, label: &str, labels: &[&str], at: usize) {
         self.key = Some(field.key());
-        let id = self.add(Slot::Ai(field), |id| Row::choice(id, label, labels, at));
+        let id = self.ai_row(base, Slot::Ai(field), |id| Row::choice(id, label, labels, at));
         self.mark(id, Mark::Dropdown);
     }
 
-    fn ai_text(&mut self, field: AiField, label: &str, value: &str, hint: &str) {
+    fn ai_text(&mut self, base: usize, field: AiField, label: &str, value: &str, hint: &str) {
         self.key = Some(field.key());
-        self.add(Slot::Ai(field), |id| {
+        self.ai_row(base, Slot::Ai(field), |id| {
             let row = Row::text(id, label, value).placeholder(hint);
             if field == AiField::Key { row.secret() } else { row }
         });
     }
 
+    fn ai_action(&mut self, base: usize, action: AiAction, label: &str, button: &str, hint: &str) {
+        let id = self.ai_row(base, Slot::Act(Act::Ai(action)), |id| Row::action(id, label, button));
+        if !hint.is_empty() { self.mark(id, Mark::Describe(hint.into())); }
+    }
+
     fn ai(&mut self) {
+        let base = self.slots.len();
+        self.slots.resize(base + AI_RISK_SLOT + 1, Slot::Plain);
         let editor = &self.d.ai;
         let ai = &editor.config;
         let fields = wizard_logic::provider_fields(ai.provider);
         let labels: Vec<_> = Provider::ALL.iter().map(|p| p.label()).collect();
         let at = Provider::ALL.iter().position(|p| *p == ai.provider).unwrap_or(0);
-        self.ai_choice(AiField::Provider, "Provider", &labels, at);
+        self.ai_choice(base, AiField::Provider, "Provider", &labels, at);
         if !ai.customs.is_empty() {
             let mut names = vec!["Choose a saved provider…"];
             names.extend(ai.customs.iter().map(|entry| entry.name.as_str()));
-            let at = names.iter().position(|name| name.eq_ignore_ascii_case(&ai.custom)).unwrap_or(0);
-            self.ai_choice(AiField::Saved, "Saved providers", &names, at);
+            let at = editor.saved_provider_pick();
+            self.ai_choice(base, AiField::Saved, "Saved providers", &names, at);
         }
         if fields.url {
             let presets = models::preset_names();
             let names: Vec<_> = presets.iter().map(String::as_str).collect();
-            self.ai_choice(AiField::Service, "Service", &names, models::preset_index(&ai.base_url));
-            self.ai_text(AiField::Address, "Server address", &ai.base_url, "https://api.openai.com/v1");
-            self.ai_text(AiField::Name, "Name for this provider", &ai.custom, "Optional");
+            self.ai_choice(base, AiField::Service, "Service", &names, models::preset_index(&ai.base_url));
+            self.ai_text(base, AiField::Address, "Server address", &ai.base_url, "https://api.openai.com/v1");
+            self.ai_text(base, AiField::Name, "Name for this provider", &ai.custom, "Optional");
         }
         if fields.key {
-            self.ai_text(AiField::Key, "API key", editor.typed(), wizard_logic::key_hint(editor.forgetting(), editor.has_key));
+            let hint = if editor.key_read_failed { "Couldn't check the saved API key" } else { wizard_logic::key_hint(editor.forgetting(), editor.has_key) };
+            self.ai_text(base, AiField::Key, "API key", editor.typed(), hint);
         }
         if fields.model {
-            self.ai_text(AiField::Model, "Model", &ai.model, "Provider default");
+            self.ai_text(base, AiField::Model, "Model", &ai.model, "Provider default");
             let choices = editor.model_choices();
             if !choices.is_empty() {
                 let mut labels = vec!["Choose a model…"];
                 labels.extend(choices.iter().map(String::as_str));
-                self.ai_choice(AiField::ModelList, "Available models", &labels, editor.model_pick());
+                self.ai_choice(base, AiField::ModelList, "Available models", &labels, editor.model_pick());
             }
             let levels = editor.effort_levels();
             if !levels.is_empty() {
@@ -319,25 +348,26 @@ impl<'a> Rows<'a> {
                 let mut labels = vec![default.as_str()];
                 labels.extend(levels.iter().map(String::as_str));
                 let at = wizard_logic::effort_pick(&levels, ai.efforts.get(ai.model.trim()));
-                self.ai_choice(AiField::Effort, "Reasoning effort", &labels, at);
+                self.ai_choice(base, AiField::Effort, "Reasoning effort", &labels, at);
             }
         }
         if fields.codex_risk {
-            self.paragraph(sprawl_advisor::llm::codex::RISK);
+            let id = self.ai_row(base, Slot::Plain, |id| Row::toggle(id, sprawl_advisor::llm::codex::RISK, false));
+            self.mark(id, Mark::Paragraph);
         }
         if fields.model {
             let help = if fields.load_models { "Checks the server and loads its list of models." } else { "Sends a short test message using your sign-in." };
-            self.action(Act::Ai(AiAction::Test), "Check the AI connection", "Test connection", help);
+            self.ai_action(base, AiAction::Test, "Check the AI connection", "Test connection", help);
         }
         if fields.key && editor.has_key && !editor.forgetting() {
-            self.action(Act::Ai(AiAction::Forget), "Forget the saved API key", "Forget key", "The key is removed when you save.");
+            self.ai_action(base, AiAction::Forget, "Forget the saved API key", "Forget key", "The key is removed when you save.");
         }
         if fields.url && editor.has_saved_provider() {
-            self.action(Act::Ai(AiAction::Remove), "Remove this saved provider", "Remove", "The provider is removed when you save.");
+            self.ai_action(base, AiAction::Remove, "Remove this saved provider", "Remove", "The provider is removed when you save.");
         }
-        self.action(Act::Ai(AiAction::Detect), "Find providers on this PC", "Detect local providers", "");
+        self.ai_action(base, AiAction::Detect, "Find providers on this PC", "Detect local providers", "");
         if editor.detected.as_ref().is_some_and(|found| found.suggest().provider != Provider::Off) {
-            self.action(Act::Ai(AiAction::UseDetected), "Use the suggested provider", "Use detected provider", "");
+            self.ai_action(base, AiAction::UseDetected, "Use the suggested provider", "Use detected provider", "");
         }
     }
 
@@ -691,6 +721,13 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn keep_form(&mut self, draft: &Draft, mut before: Form) {
+        before.set_rows(self.form.rows().to_vec());
+        self.form = before;
+        self.apply();
+        self.refresh(draft, true);
+    }
+
     pub(crate) fn set_alert_status(&mut self, status: &str) {
         for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
             status.clone_into(text);
@@ -755,7 +792,8 @@ impl Built {
     pub fn refresh(&mut self, d: &Draft, values: bool) {
         let offline = d.on("offline");
         let ai_fixed = d.ai.unavailable(&d.store);
-        let ai_refusal = d.ai.request_refusal(&d.store, &d.settings, offline);
+        let ai_refusal = d.ai.request_refusal(&d.store, d.ai_saved_offline, offline);
+        if let Some(id) = self.id_of("offline") { self.form.set_value(id, Value::Bool(offline)); }
         for (i, slot) in self.slots.clone().iter().enumerate() {
             let id = i as u32 + 1;
             if let Slot::Look(key) = slot {
@@ -769,6 +807,11 @@ impl Built {
                 let reason = match slot {
                     Slot::Ai(AiField::ModelList) => {
                         self.form.set_value(id, Value::Choice(d.ai.model_pick()));
+                        ai_fixed
+                    }
+                    Slot::Ai(AiField::Effort) => {
+                        let saved = d.ai.config.efforts.get(d.ai.config.model.trim());
+                        self.form.set_value(id, Value::Choice(wizard_logic::effort_pick(&d.ai.effort_levels(), saved)));
                         ai_fixed
                     }
                     Slot::Ai(_) | Slot::Act(Act::Ai(AiAction::Forget | AiAction::Remove)) => ai_fixed,

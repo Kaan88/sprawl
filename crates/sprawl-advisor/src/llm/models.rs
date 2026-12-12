@@ -54,7 +54,10 @@ pub fn list(provider: Provider, base_url: &str, typed: Option<&str>) -> Result<V
     let typed = typed.map(str::trim).filter(|k| !k.is_empty()).map(str::to_string);
     let (url, headers, sort) = match provider {
         Provider::Anthropic => {
-            let key = typed.or_else(|| config::key(provider)).or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            let key = match typed {
+                Some(_) => typed,
+                None => config::read_key(provider).map_err(|_| "Couldn't read the saved API key from Windows Credential Manager.")?,
+            }.or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
                 .filter(|k| !k.trim().is_empty()).ok_or("enter an API key first")?;
             ("https://api.anthropic.com/v1/models?limit=1000".to_string(), vec![("x-api-key", key), ("anthropic-version", super::anthropic::VERSION.to_string())], false)
         }
@@ -130,6 +133,7 @@ pub fn test_cli(config: &AiConfig, stop: super::Stop) -> Result<(), String> {
         return Err(crate::OFFLINE_MSG.into());
     }
     let provider = config.provider;
+    let model = cli_model(config)?;
     let (name, refusal) = match provider {
         Provider::ClaudeCode => ("Claude Code", super::claude_code::elevated_refusal as fn(bool, bool) -> Option<&'static str>),
         Provider::Codex => ("Codex", super::codex::elevated_refusal as fn(bool, bool) -> Option<&'static str>),
@@ -140,14 +144,24 @@ pub fn test_cli(config: &AiConfig, stop: super::Stop) -> Result<(), String> {
     }
     let exe = Detected::cli(provider).ok_or_else(|| format!("{name} wasn't found on this PC."))?;
     let prompt = "This is a connection test. Reply with OK.";
-    let effort = super::effort::pick(config, &config.model);
+    let effort = super::effort::pick(config, model);
     let answer = match provider {
-        Provider::ClaudeCode => super::claude_code::ClaudeCode::new(&exe, &config.model, "", prompt)
+        Provider::ClaudeCode => super::claude_code::ClaudeCode::new(&exe, model, "", prompt)
             .with_effort(effort).with_stop(stop).turn(),
-        _ => super::codex::Codex::new(&exe, &config.model, "", prompt)
+        _ => super::codex::Codex::new(&exe, model, "", prompt)
             .with_effort(effort).with_stop(stop).turn(),
     };
     answer.map(|_| ()).map_err(|_| format!("{name} couldn't complete the test. Check its sign-in and model, then try again."))
+}
+
+fn cli_model(config: &AiConfig) -> Result<&str, String> {
+    let model = config.model_for_request();
+    let valid = match config.provider {
+        Provider::ClaudeCode => super::claude_code::valid_model(model),
+        Provider::Codex => model.is_empty() || super::codex::valid_model(model),
+        _ => false,
+    };
+    if valid { Ok(model) } else { Err("Enter a model name the command-line provider accepts.".into()) }
 }
 
 /// The key the model list would carry to `base_url` (see [`super::agent::key_for`]).
@@ -174,6 +188,20 @@ fn parse(body: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{Provider, fetch, http::Response, parse};
+
+    #[test]
+    fn cli_checks_use_the_advisors_model_and_refuse_names_the_cli_would_ignore() {
+        let mut cfg = crate::config::AiConfig { provider: Provider::ClaudeCode, model: " ".into(), ..Default::default() };
+        assert_eq!(super::cli_model(&cfg).unwrap(), Provider::ClaudeCode.default_model());
+        cfg.model = "claude_custom".into();
+        assert!(super::cli_model(&cfg).is_err());
+        cfg.provider = Provider::Codex;
+        assert_eq!(super::cli_model(&cfg).unwrap(), "claude_custom");
+        cfg.model = "--model".into();
+        assert!(super::cli_model(&cfg).is_err());
+        cfg.model.clear();
+        assert_eq!(super::cli_model(&cfg).unwrap(), "");
+    }
 
     #[test]
     fn the_connection_check_uses_the_injected_transport_and_keeps_credentials_out_of_its_results() {

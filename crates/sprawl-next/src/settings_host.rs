@@ -646,9 +646,6 @@ impl Next {
             return None;
         }
         let saved = with_saved(&self.page.settings, written, keys);
-        if self.ai_io.is_some() && keys.contains(&"offline") {
-            sprawl_advisor::OFFLINE.store(saved.offline(), std::sync::atomic::Ordering::Relaxed);
-        }
         let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
         if stored.contains(&"decimal") {
             sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
@@ -725,6 +722,7 @@ impl Next {
             Event::Focus(true) => {
                 if let Some(sp) = self.settings_open.as_mut() {
                     sp.refresh_alert_status();
+                    sp.refresh_ai_offline();
                 }
                 return false;
             }
