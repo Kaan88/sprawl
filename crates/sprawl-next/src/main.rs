@@ -67,6 +67,17 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 #[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod wording_tests;
 mod activity;
 #[cfg(test)]
@@ -12366,16 +12377,5 @@ mod tests {
         // it keeps its own reading
         assert_eq!(ran(&mut n, 6), 30);
         assert_eq!(ran(&mut n, 0), 30, "nor into no scan");
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
-
-#[cfg(test)]
-impl Drop for TestCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
