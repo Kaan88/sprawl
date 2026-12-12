@@ -101,6 +101,8 @@ pub enum Cmd {
     /// File, Delete (to Recycle Bin) (Delete) and Delete (No undelete possible) (Shift+Delete,
     /// `true`): the rows picked in Tree View, File View or Search, through the manual Delete.
     Delete(bool),
+    /// File, Wipe Free Space on the Selected Drive: asks about the reviewed volume.
+    WipeFree,
 }
 
 /// The results table's column ids, shared with the page.
@@ -179,8 +181,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         // the manual Delete of the rows picked in Tree View, File View or Search (deleting.rs)
         on(Cmd::Delete(false), "Delete (to Recycle Bin)", "Delete").sep(),
         on(Cmd::Delete(true), "Delete (No undelete possible)", "Shift+Delete"),
-        // overwrites a drive's free space: wired to nothing in the window step
-        off("Wipe Free Space on the Selected Drive...", ""),
+        on(Cmd::WipeFree, "Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
         on(Cmd::View(ViewCmd::CopyInfo), "Copy file and size info to clipboard", "Ctrl+Shift+C"),
         on(Cmd::ExportTypes, "Export File Types to CSV file...", "Ctrl+Shift+X"),
@@ -365,6 +366,14 @@ mod tests {
         let menus = [file(), options(&s, Ticks::from(&s, false)), help(&s)];
         assert_eq!(menus.iter().map(|m| m.title()).collect::<Vec<_>>(), ["&File", "&Options", "&Help"]);
         assert!(menus.iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn free_space_wipe_is_a_file_command_without_a_shortcut() {
+        let menu = file_nodes();
+        let wipe = menu.iter().map(|node| &node.item).find(|item| item.id == Cmd::WipeFree).unwrap();
+        assert_eq!(wipe.label, "Wipe Free Space on the Selected Drive...");
+        assert!(wipe.enabled && wipe.hint.is_empty());
     }
 
     #[test]

@@ -61,7 +61,7 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
+//! Deliberately not here, until 2.1: Overwrite and delete, the setup
 //! wizard, the AI and MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -126,6 +126,7 @@ pub(crate) mod settings_rows;
 pub(crate) mod settings_theme;
 mod welcome;
 mod winicon;
+mod wiping;
 
 use std::path::{Path, PathBuf};
 use sprawl_shell::search_logic::{MAX_EXPLORE_PICKS, MAX_OPEN};
@@ -1736,7 +1737,7 @@ impl Next {
     }
 
     fn file_operation_running(&self) -> bool {
-        self.export.as_ref().is_some_and(|export| !export.is_finished())
+        self.page.deleting.wipe.is_some() || self.export.as_ref().is_some_and(|export| !export.is_finished())
     }
 
     /// The answer on screen is not the one to act on from now: a newer search is to come (the
@@ -2445,7 +2446,7 @@ impl Next {
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
-        self.page.slots.iter().any(|s| s.file_op_running()).then_some(why)
+        (self.page.deleting.wipe.is_some() || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
     }
 
     /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
@@ -3458,7 +3459,7 @@ impl Next {
         let coverage = self.page.header.coverage.as_ref().map(|(c, _)| &c.roots[..]);
         let roots = sprawl_shell::elevate::restart_roots(coverage, self.page.tree.as_deref());
         // a Delete of the window's own (Tree View, File View, the Advisor's direct one)
-        if self.page.deleting.run.is_some() {
+        if self.page.deleting.is_running() {
             if let Some(why) = sprawl_shell::elevate::admin_restart_refusal(false, true, false, false) {
                 self.refuse(why);
                 return false;
@@ -3657,6 +3658,7 @@ impl Next {
             Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
             Cmd::Delete(permanent) => self.delete_command(permanent),
+            Cmd::WipeFree => self.wipe_command(),
         }
         cx.request_redraw_all();
     }
@@ -5010,6 +5012,11 @@ impl Next {
         if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
             return;
         }
+        // The file-operation sheet stays in front of Settings and help, and the wipe's Stop
+        // remains available while using them.
+        if (self.settings_open.is_none() || self.page.deleting.wipe.is_some() || self.page.deleting.modal()) && self.delete_event(cx, &event) {
+            return;
+        }
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
             return;
@@ -5024,10 +5031,6 @@ impl Next {
                     return;
                 }
             }
-        }
-        // the manual Delete's question or message takes every event; its card, the presses on it
-        if self.delete_event(cx, &event) {
-            return;
         }
         // the update bar, when no popup is over it
         self.updater.owner = winicon::hwnd(cx.window());
@@ -5615,7 +5618,12 @@ impl App for Next {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
             settings_host::paint(&self.page, sp, p, &view);
-            cx.set_ime_focus(sp.ime_rect());
+            let modal = self.page.deleting.modal();
+            if modal || self.page.deleting.wipe.is_some() {
+                crate::delete_draw::paint(&mut self.page.deleting, &mut self.page.delete_card, &self.page.delete_bar,
+                    p, Rect::new(0.0, 0.0, w, h), &self.page.pal, &self.page.ink, self.page.high_contrast, cx.now());
+            }
+            cx.set_ime_focus(if modal { None } else { sp.ime_rect() });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;

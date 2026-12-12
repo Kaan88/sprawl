@@ -152,13 +152,17 @@ pub fn wipe_question(letter: &str, review: &overwrite::WipeReview, plan: &overwr
 /// The limits a free-space wipe can't promise, each detected: solid-state (or a drive Windows
 /// can't tell about), a copy-on-write volume. The shadow-copy line is added by the question.
 pub fn wipe_limits(root: &Path) -> Vec<String> {
+    wipe_media_limits(overwrite::solid_state(root), overwrite::filesystem(root).as_deref())
+}
+
+fn wipe_media_limits(solid_state: Option<bool>, filesystem: Option<&str>) -> Vec<String> {
     let mut limits = Vec::new();
-    match overwrite::solid_state(root) {
+    match solid_state {
         Some(true) => limits.push("This drive is solid-state: it moves writes around, so deleted files' data may stay in cells the free-space wipe never reaches. The drive maker's secure erase, or keeping the drive encrypted with BitLocker, is the stronger answer.".to_string()),
         None => limits.push("Sprawl couldn't tell whether this drive is solid-state. If it is, it moves writes around, so deleted files' data may stay in cells the free-space wipe never reaches: the drive maker's secure erase, or BitLocker, is the stronger answer.".to_string()),
         Some(false) => {}
     }
-    if overwrite::filesystem(root).is_some_and(|fs| fs.eq_ignore_ascii_case("ReFS")) {
+    if filesystem.is_some_and(|fs| fs.eq_ignore_ascii_case("ReFS")) {
         limits.push("This volume is ReFS, which copies data when it changes: writing over the free space may land in new places, leaving the old data.".to_string());
     }
     limits
@@ -277,6 +281,17 @@ pub fn in_cloud_folder(path: &Path) -> bool {
 mod tests {
     use super::*;
     use sprawl_advisor::{clean::Outcome, overwrite::Wiped};
+
+    #[test]
+    fn free_space_wipe_warns_about_ssd_unknown_media_and_refs() {
+        assert!(wipe_media_limits(Some(false), Some("NTFS")).is_empty());
+        let ssd = wipe_media_limits(Some(true), Some("refs"));
+        assert_eq!(ssd.len(), 2);
+        assert!(ssd[0].contains("This drive is solid-state") && ssd[1].contains("ReFS"));
+        let unknown = wipe_media_limits(None, None);
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("couldn't tell whether this drive is solid-state"));
+    }
 
     #[test]
     fn unconfirmed_cipher_end_takes_precedence_over_stop_and_timeout() {

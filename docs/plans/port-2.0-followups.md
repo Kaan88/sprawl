@@ -85,7 +85,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
 - Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
 - PR 52 (2.0 blockers), for 2.1:
-  - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`), Options > Setup Wizard... (`menus.rs:244`), and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
+  - Menu rows greyed with no reason said: Options > Setup Wizard... (`menus.rs:244`) and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
   - Restore preference defaults leaves the settings that return in 2.1 as saved (alerts, `communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup`, the three `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Its bar says so. Reset them too once they are wired again.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.

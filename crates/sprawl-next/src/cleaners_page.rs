@@ -30,7 +30,7 @@
 //! the Advisor; Preview counts what the ticks would remove without removing anything. The
 //! memory and the ticks here are the ones the Advisor uses too (`advisor_page` holds this page).
 //!
-//! Deliberately not here: a wipe, and anything that writes a rule. The AI's pane, the community
+//! Deliberately not here: anything that writes a rule. The AI's pane, the community
 //! fetch and the approval of the AI's cleaners are not wired either.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
