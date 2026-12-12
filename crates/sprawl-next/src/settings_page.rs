@@ -451,6 +451,7 @@ impl SettingsPage {
         self.group = 0;
         self.first_page();
         self.close_find();
+        self.refresh_alert_status();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
@@ -550,6 +551,22 @@ impl SettingsPage {
             self.remake();
         }
         changed
+    }
+
+    /// Another window may have saved alert switches since these forms were built.
+    pub(crate) fn refresh_alert_status(&mut self) {
+        if self.section_of() != Sec::History || self.built[self.sec].is_none() {
+            return;
+        }
+        let Some(status) = self.draft.env.alert_task.status() else { return };
+        if let Some(form) = self.built[self.sec].as_mut() {
+            form.set_alert_status(status);
+        }
+        for ((sec, _), form) in &mut self.one {
+            if *sec == self.sec {
+                form.set_alert_status(status);
+            }
+        }
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -1318,11 +1335,11 @@ impl SettingsPage {
             Hit::CloseSave => {
                 self.closing = false;
                 match self.save() {
-                    Outcome::Saved(keys) => {
+                    Outcome::Saved(keys) if self.draft.alert_warning.is_none() => {
                         self.saved_on_close = keys;
                         Outcome::Quit
                     }
-                    // not saved: the bar says why, and the window stays
+                    // Keep the window open for the task warning or a failed save.
                     other => other,
                 }
             }
@@ -1884,12 +1901,18 @@ impl SettingsPage {
             }
             Ok(keys) => {
                 self.remake();
-                self.note = Some(if self.draft.unapplied.is_empty() {
-                    (format!("Saved {} {}.", keys.len(), if keys.len() == 1 { "setting" } else { "settings" }), false)
+                let (mut note, mut bad) = if self.draft.unapplied.is_empty() {
+                    (format!("Saved {}.", sprawl_shell::format::plural(keys.len() as u64, "setting")), false)
                 } else {
                     // 1.0.16's words for what was saved but not applied
                     (format!("Not all settings could be applied: {}.", self.draft.unapplied.join("; ")), true)
-                });
+                };
+                if let Some(warning) = self.draft.alert_warning {
+                    note.push(' ');
+                    note.push_str(warning);
+                    bad = true;
+                }
+                self.note = Some((note, bad));
                 Outcome::Saved(keys)
             }
             Err(why) => {
@@ -1900,10 +1923,15 @@ impl SettingsPage {
     }
 
     pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings, follow_theme: bool) {
+        let alert_warning = attempt.alert_warning;
         if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;
             if latest && self.note().is_some_and(|(why, bad)| bad && why.starts_with(crate::SAVE_WAIT_TIMEOUT)) {
-                self.say("Settings saved.", false);
+                if let Some(warning) = alert_warning {
+                    self.say(&format!("Settings saved. {warning}"), true);
+                } else {
+                    self.say("Settings saved.", false);
+                }
             }
         }
     }
@@ -2536,7 +2564,7 @@ mod tests {
         assert_eq!((v("oHeader"), v("decimal"), v("tuneLaterDays"), v("theme"), v("oTreemap")), ("1".into(), "0".into(), "30".into(), "0".into(), "1".into()));
         assert_eq!(v("programFolders"), "D:\\Programs", "not a preference");
         assert_eq!(v("adminShellMenu"), "1", "not elevated: unchanged");
-        assert_eq!(v("alertLow"), "1", "returns in 2.1: as saved, as the bar says");
+        assert_eq!(v("alertLow"), "0", "restored to the alert default");
         assert_eq!(*r.page.draft.picks(), sprawl_shell::theme_options::Picks::default());
         assert!(r.page.draft.custom().is_none());
         assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal=0"), "staged, not written");
@@ -3143,8 +3171,7 @@ mod tests {
         r.size = (1360.0, 860.0);
         r.draw();
         let reason = r.page.find_shown(|b| b.id_of("alertDailyScan").map(|id| b.form.disabled_reason(id).map(str::to_string)));
-        // alerts are held until 2.1: the row stays fixed whatever the settings it depends on
-        assert_eq!(reason, Some(Some(sprawl_shell::later::ALERTS_KEPT.to_string())), "Also read my user folder says alerts return in 2.1");
+        assert_eq!(reason, Some(None), "daily scan is enabled with growth alerts and History");
     }
 
     /// Find through its box: Ctrl+F gives it the keyboard, a word that names no setting says
@@ -3317,10 +3344,8 @@ mod tests {
         assert_eq!(settings_rows::count(Sec::Search), 5);
     }
 
-    /// 2.0 has no alerts: every alert row is fixed with the note that they return in 2.1, and
-    /// what 1.0.16 saved for them is still what the rows hold.
     #[test]
-    fn the_alert_rows_say_alerts_return_in_2_1_and_keep_their_saved_values() {
+    fn the_alert_rows_are_editable_and_keep_their_saved_values() {
         let mut stored = Settings::default();
         stored.set("alertLow", "1");
         stored.set("alertGrowth", "1");
@@ -3331,14 +3356,17 @@ mod tests {
         r.page = SettingsPage::new(stored, Env::demo(), Store::Never, 0);
         open(&mut r, Sec::History);
         r.draw();
-        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb"] {
             let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
-            assert_eq!(why, Some(Some(sprawl_shell::later::ALERTS_KEPT.to_string())), "{key}");
+            assert_eq!(why, Some(None), "{key}");
         }
+        let why = r.page.find_shown(|b| b.id_of("alertDailyScan").map(|id| b.form.disabled_reason(id).map(str::to_string)));
+        assert_eq!(why, Some(Some("Needs growth alerts and scan history".into())));
         assert_eq!(r.page.draft.get("alertLow"), "1");
         assert_eq!(r.page.draft.get("alertFreeGb"), "2");
         assert_eq!(r.page.draft.get("alertGrowGb"), "3");
         assert_eq!(r.page.draft.get("alertDailyScan"), "1");
+        assert_eq!(r.page.draft.get("alertGrowth"), "1");
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 

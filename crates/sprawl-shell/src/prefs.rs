@@ -152,7 +152,7 @@ pub static PREFS: &[Pref] = &[
         "Uses existing scans in History. Turn on Keep scan history to include future scans.",
         Kind::Switch(false),
     ),
-    p("alertGrowGb", Sec::History, "Fast means it grew by more than", "", Kind::Choice(&GROW_AT, 1)),
+    p("alertGrowGb", Sec::History, "Fast means it grew by at least", "", Kind::Choice(&GROW_AT, 1)),
     p(
         "alertDailyScan",
         Sec::History,
@@ -317,6 +317,11 @@ impl Pref {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_growth_threshold_label_includes_the_selected_amount() {
+        assert_eq!(get("alertGrowGb").unwrap().label, "Fast means it grew by at least");
+    }
 
     #[test]
     fn preferences_have_one_home_and_program_folders_stay_by_exclusions() {
