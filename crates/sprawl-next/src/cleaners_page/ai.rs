@@ -104,7 +104,7 @@ impl CleanersPage {
     }
 
     pub(super) fn ai_action(&mut self, hit: Hit) {
-        if self.ai.action(&hit, &self.ai_web) {
+        if self.ai.action(&hit) {
             if matches!(hit, Hit::Stop | Hit::Clear) { self.ai_count = None; }
             self.touch();
             return;
@@ -214,7 +214,7 @@ impl CleanersPage {
             tree: own.tree.clone(), began: own.began, generation,
             findings: own.report.findings.clone(), notes: String::new(), memory: self.memory.clone(),
         };
-        self.ai.ask(cfg, context, q, extra, &self.ai_web);
+        self.ai.ask(cfg, context, q, extra);
         Ok(())
     }
 

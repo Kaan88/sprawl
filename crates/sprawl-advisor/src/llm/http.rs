@@ -231,10 +231,8 @@ fn request_raw(verb: &str, url: &str, headers: &[(&str, String)], body: Option<&
     use ffi::*;
     use std::ptr::null;
 
-    // every request passes here: while working offline, none goes out
-    if crate::offline() {
-        return Err(crate::OFFLINE_MSG.into());
-    }
+    // Every request, including a direct GET, honors Work offline and the active AI Stop flag.
+    super::request_gate()?;
 
     let (secure, host, port, path) = split_url(url)?;
     let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
@@ -278,9 +276,7 @@ fn request_raw(verb: &str, url: &str, headers: &[(&str, String)], body: Option<&
         }
         let body = body.unwrap_or(&[]);
         let len = u32::try_from(body.len()).map_err(|_| "request too big".to_string())?;
-        if crate::offline() {
-            return Err(crate::OFFLINE_MSG.into());
-        }
+        super::request_gate()?;
         if WinHttpSendRequest(request.0, null(), 0, body.as_ptr().cast(), len, len, 0) == 0 {
             return Err(last_error(&format!("sending to {host}")));
         }
@@ -377,11 +373,33 @@ mod tests {
         let p = post(&format!("http://127.0.0.1:{port}/v1/x"), &[], b"{}", Duration::from_secs(5));
         let g = get(&format!("http://127.0.0.1:{port}/"), &[], Duration::from_secs(5));
         let d = download(&format!("https://127.0.0.1:{port}/"), &["127.0.0.1"], &[], 100, Duration::from_secs(5));
+        let mut looked_up = false;
+        let lookup = super::super::tools::web_search_with("Example app cache", |_| {
+            looked_up = true;
+            Err("unexpected lookup".into())
+        });
         crate::OFFLINE.store(false, std::sync::atomic::Ordering::Relaxed);
-        for r in [p.err(), g.err(), d.err()] {
+        for r in [p.err(), g.err(), d.err(), lookup.err()] {
             assert_eq!(r.as_deref(), Some(crate::OFFLINE_MSG));
         }
+        assert!(!looked_up, "Work offline must refuse before calling the lookup transport");
         assert!(listener.accept().is_err(), "no connection was made");
+    }
+
+    #[test]
+    fn stop_refuses_web_search_and_direct_get_before_transport() {
+        use super::super::{STOPPED, Stop, tools::web_search_with, with_request_stop};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let stop = Stop::default();
+        with_request_stop(stop.clone(), || {
+            stop.store(true, Relaxed);
+            let lookup = web_search_with("Example app cache", |_| panic!("a stopped lookup reached transport"));
+            assert_eq!(lookup.unwrap_err(), STOPPED);
+            // An invalid URL guarantees the test can never connect, even if the gate regresses.
+            let direct = get("not a URL", &[], Duration::from_secs(1));
+            assert_eq!(direct.err().as_deref(), Some(STOPPED));
+        });
     }
 
     #[test]

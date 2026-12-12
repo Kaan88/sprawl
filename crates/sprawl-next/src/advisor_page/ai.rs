@@ -1,6 +1,6 @@
 use sprawl_advisor::llm::agent::{AiRun, ChatEvent};
-use sprawl_advisor::{Risk, Source};
-use sprawl_shell::cleanup_logic::key;
+use sprawl_advisor::{Finding, Risk, Source};
+use sprawl_shell::cleanup_logic::{counts_as_space, held_in_app, key, untickable};
 
 use super::{AdvisorPage, Took};
 use crate::ask_ai::{self, Hit, Message};
@@ -16,7 +16,7 @@ impl AdvisorPage {
     pub(in crate::advisor_page) fn ai_action(&mut self, hit: Hit) {
         let shared = self.cl.clone();
         let mut cl = shared.borrow_mut();
-        if self.ai.action(&hit, &cl.ai_web) {
+        if self.ai.action(&hit) {
             self.touch();
             return;
         }
@@ -38,14 +38,8 @@ impl AdvisorPage {
                     && !cl.cleanup.is_reviewing() && !cl.flow.file_op && !cl.memory.check_owed()
                 {
                     if let Some(suggestion) = self.ai.suggestion.take() {
-                        if let Some(r) = self.report.as_ref().filter(|_| hit == Hit::TickSuggested) {
-                            let keys = suggestion.parts.iter().filter_map(|s| {
-                                let i: usize = s.strip_prefix("finding/")?.trim().parse().ok()?;
-                                let path = self.ai_finding_keys.get(i)?;
-                                let current = self.finding_at(path)?;
-                                let f = r.findings.get(current)?;
-                                (f.risk <= Risk::Amber && f.forced_from.is_none() && self.tickable(current)).then(|| path.clone())
-                            }).collect::<Vec<_>>();
+                        if hit == Hit::TickSuggested {
+                            let keys = self.suggested_tick_keys(&suggestion.parts, |f| held_in_app(f).is_some());
                             cl.cleanup.tick_from_ai(keys);
                         }
                     }
@@ -67,6 +61,21 @@ impl AdvisorPage {
             _ => {}
         }
         self.touch();
+    }
+
+    pub(super) fn suggested_tick_keys(&self, parts: &[String], held: impl Fn(&Finding) -> bool) -> Vec<String> {
+        let Some(r) = &self.report else { return Vec::new(); };
+        parts.iter().filter_map(|part| {
+            let i: usize = part.strip_prefix("finding/")?.trim().parse().ok()?;
+            let path = self.ai_finding_keys.get(i)?;
+            let current = self.finding_at(path)?;
+            let f = r.findings.get(current)?;
+            let counted = *r.counted.get(current)?;
+            // Keep the port's tick rules and the original Advisor's stricter AI suggestion rules.
+            (f.risk <= Risk::Amber && f.forced_from.is_none() && counts_as_space(f)
+                && untickable(f, counted).is_none() && r.in_findings_list(current)
+                && self.tickable(current) && !held(f)).then(|| path.clone())
+        }).collect()
     }
 
     fn start_ai(&mut self, cl: &mut crate::cleaners_page::CleanersPage, hit: &Hit) -> Result<(), String> {
@@ -117,7 +126,7 @@ impl AdvisorPage {
             self.ai_finding_keys.push(key(&f.path));
             let _ = writeln!(extra, "- [id: finding/{i}] · {} · {path} · {:?} · {:?}{ticked}", f.title, f.risk, f.remedy);
         }
-        self.ai.ask(cfg, context, q, extra, &cl.ai_web);
+        self.ai.ask(cfg, context, q, extra);
         Ok(())
     }
 

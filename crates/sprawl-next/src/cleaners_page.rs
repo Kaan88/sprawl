@@ -571,7 +571,6 @@ pub struct CleanersPage {
     /// The pane's Ask the AI tab is on show.
     pub ask: bool,
     pub ai: ask_ai::Pane,
-    pub ai_web: ask_ai::ConsentSession,
     ai_out: Option<Took>,
     ai_count: Option<(u64, ask_ai::Hit)>,
     ai_matches: Option<Receiver<ai::ProposalMatches>>,
@@ -686,7 +685,6 @@ impl CleanersPage {
             side_scroll: 0.0,
             ask: false,
             ai: ask_ai::Pane::new("Ask about cleaning"),
-            ai_web: ask_ai::ConsentSession::default(),
             ai_out: None,
             ai_count: None,
             ai_matches: None,

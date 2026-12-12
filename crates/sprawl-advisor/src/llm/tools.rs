@@ -820,13 +820,18 @@ pub fn shown_query(input: &Value) -> Result<String, String> {
 /// A web search through DuckDuckGo's HTML page: the first results' titles, addresses and
 /// snippets, as text.
 pub(crate) fn web_search(q: &str) -> Result<String, String> {
+    web_search_with(q, |url| super::http::get(url, &[("Accept", "text/html".into())], std::time::Duration::from_secs(20)))
+}
+
+pub(super) fn web_search_with(q: &str, get: impl FnOnce(&str) -> Result<super::http::Response, String>) -> Result<String, String> {
+    super::request_gate()?;
     let enc: String = q
         .bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") })
         .collect();
     let url = format!("https://html.duckduckgo.com/html/?q={enc}");
     super::log_request("GET (web lookup)", &url);
-    let r = super::http::get(&url, &[("Accept", "text/html".into())], std::time::Duration::from_secs(20))?;
+    let r = get(&url)?;
     if r.status != 200 {
         return Err(format!("the search answered HTTP {}", r.status));
     }

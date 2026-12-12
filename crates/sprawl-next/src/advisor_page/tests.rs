@@ -2574,6 +2574,20 @@ fn advisor_opens_ask_and_receives_a_reply_without_a_provider() {
 }
 
 #[test]
+fn ai_suggestions_leave_out_tools_held_back_in_the_app() {
+    let mut held = finding("held-tool", Risk::Amber, Action::Tool { command: "fixture.exe".into() });
+    // Git's repository cleanup can pass the ordinary tick gate outside the current profile.
+    held.source = Source::Rule(sprawl_advisor::devgit::GIT_GC.into());
+    let mut pg = page(vec![green("safe-cache"), held]);
+    pg.ai_finding_keys = vec![k(&pg, 0), k(&pg, 1)];
+    assert!(pg.tickable(0) && pg.tickable(1), "both findings pass the ordinary tick gate");
+    let suggested = vec!["finding/0".into(), "finding/1".into()];
+    assert_eq!(pg.suggested_tick_keys(&suggested, |_| false), pg.ai_finding_keys);
+    let keys = pg.suggested_tick_keys(&suggested, |f| matches!(f.action, Some(Action::Tool { .. })));
+    assert_eq!(keys, vec![k(&pg, 0)]);
+}
+
+#[test]
 fn find_more_installs_current_model_findings_without_ticking_them() {
     use sprawl_advisor::llm::agent::AiRun;
     let mut pg = page(vec![cache()]);

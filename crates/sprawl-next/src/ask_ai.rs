@@ -52,11 +52,6 @@ pub struct Context {
     pub memory: Memory,
 }
 
-#[derive(Default)]
-pub struct ConsentSession {
-    allowed: Arc<AtomicBool>,
-}
-
 pub enum Message {
     Event(ChatEvent),
     Consent(String, mpsc::Sender<bool>),
@@ -67,11 +62,13 @@ struct Worker {
     rx: mpsc::Receiver<Message>,
     questions: Option<(AiConfig, mpsc::Sender<String>)>,
     stop: Stop,
+    web_allowed: Arc<AtomicBool>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        self.web_allowed.store(false, Relaxed);
     }
 }
 
@@ -162,7 +159,7 @@ impl Pane {
     pub(crate) fn fixture(&mut self, generation: u64) -> (mpsc::Sender<Message>, Stop) {
         let (tx, rx) = mpsc::channel();
         let stop = Stop::default();
-        self.worker = Some(Worker { rx, questions: None, stop: stop.clone() });
+        self.worker = Some(Worker { rx, questions: None, stop: stop.clone(), web_allowed: Arc::default() });
         self.generation = Some(generation);
         self.status = Some("Sending the question...".into());
         (tx, stop)
@@ -191,7 +188,7 @@ impl Pane {
         }
     }
 
-    pub fn ask(&mut self, cfg: AiConfig, context: Context, question: String, extra: String, web: &ConsentSession) {
+    pub fn ask(&mut self, cfg: AiConfig, context: Context, question: String, extra: String) {
         let q = question.trim();
         if q.is_empty() || self.status.is_some() {
             return;
@@ -204,8 +201,8 @@ impl Pane {
             let (tx, questions) = mpsc::channel();
             let (events, rx) = mpsc::channel();
             let stop = Stop::default();
-            self.worker = Some(Worker { rx, questions: Some((cfg.clone(), tx.clone())), stop: stop.clone() });
-            let allowed = web.allowed.clone();
+            let allowed = Arc::new(AtomicBool::new(false));
+            self.worker = Some(Worker { rx, questions: Some((cfg.clone(), tx.clone())), stop: stop.clone(), web_allowed: allowed.clone() });
             let _ = tx.send(sent);
             std::thread::spawn(move || {
                 let report = |event| send(&events, Message::Event(event));
@@ -240,7 +237,7 @@ impl Pane {
         let (tx, rx) = mpsc::channel();
         let stop = Stop::default();
         self.generation = Some(context.generation);
-        self.worker = Some(Worker { rx, questions: None, stop: stop.clone() });
+        self.worker = Some(Worker { rx, questions: None, stop: stop.clone(), web_allowed: Arc::default() });
         self.status = Some("Looking for more findings...".into());
         std::thread::spawn(move || {
             let result = worker_allowed(&stop).and_then(|()| {
@@ -294,7 +291,7 @@ impl Pane {
     }
 
     /// Handles actions common to both panes. Page-specific actions are returned to the caller.
-    pub fn action(&mut self, hit: &Hit, web: &ConsentSession) -> bool {
+    pub fn action(&mut self, hit: &Hit) -> bool {
         match hit {
             Hit::Stop => {
                 self.cancel();
@@ -302,11 +299,11 @@ impl Pane {
             }
             Hit::Clear => self.clear(),
             Hit::AllowOnce(id) | Hit::AllowSession(id) | Hit::Deny(id) => {
-                if self.consent.as_ref().is_some_and(|(current, ..)| current == id) {
+                if let Some(worker) = self.worker.as_ref().filter(|_| self.consent.as_ref().is_some_and(|(current, ..)| current == id)) {
                     let (_, _, reply) = self.consent.take().unwrap();
                     let allow = !matches!(hit, Hit::Deny(_));
                     if reply.send(allow).is_ok() && matches!(hit, Hit::AllowSession(_)) {
-                        web.allowed.store(true, Relaxed);
+                        worker.web_allowed.store(true, Relaxed);
                     }
                 }
             }
@@ -447,7 +444,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (_, replies) = mpsc::channel();
         let cfg = AiConfig { provider: Provider::OpenAi, model: "fixture".into(), ..AiConfig::default() };
-        let worker = Worker { rx: replies, questions: Some((cfg.clone(), tx)), stop: Stop::default() };
+        let worker = Worker { rx: replies, questions: Some((cfg.clone(), tx)), stop: Stop::default(), web_allowed: Arc::default() };
         let changed = AiConfig { web_lookup: !cfg.web_lookup, ..cfg.clone() };
         assert!(!worker.ask(&changed, "About the new configuration"));
         assert!(worker.ask(&cfg, "About the same scan"));
@@ -467,7 +464,7 @@ mod tests {
         tx.send(Message::Event(ChatEvent::Reply("Answer".into()))).unwrap();
         assert!(pane.poll(Some(7)).0);
         assert_eq!(pane.log, vec![(false, "Answer".into())]);
-        pane.action(&Hit::Clear, &ConsentSession::default());
+        pane.action(&Hit::Clear);
         assert!(stop.load(Relaxed));
         assert!(pane.log.is_empty());
     }
@@ -485,28 +482,59 @@ mod tests {
     }
 
     #[test]
-    fn consent_is_for_the_current_query_and_session_permission_is_shared() {
+    fn consent_matches_the_query_and_only_allows_its_own_pane() {
         let mut pane = Pane::new("Question");
         let (tx, stop) = pane.fixture(7);
-        let web = ConsentSession::default();
+        let web = pane.worker.as_ref().unwrap().web_allowed.clone();
+        let mut other = Pane::new("Other question");
+        let (_other_tx, _) = other.fixture(11);
         let (reply, rx) = mpsc::channel();
         tx.send(Message::Consent("A scrubbed query".into(), reply)).unwrap();
         pane.poll(Some(7));
         let id = pane.consent.as_ref().unwrap().0;
-        pane.action(&Hit::AllowOnce(id + 1), &web);
+        pane.action(&Hit::AllowOnce(id + 1));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        pane.action(&Hit::AllowOnce(id), &web);
+        pane.action(&Hit::AllowOnce(id));
         assert!(rx.try_recv().unwrap());
-        assert!(!web.allowed.load(Relaxed));
+        assert!(!web.load(Relaxed));
         let (reply, rx) = mpsc::channel();
         tx.send(Message::Consent("Another query".into(), reply)).unwrap();
         pane.poll(Some(7));
-        pane.action(&Hit::AllowSession(pane.consent.as_ref().unwrap().0), &web);
+        pane.action(&Hit::AllowSession(pane.consent.as_ref().unwrap().0));
         assert!(rx.try_recv().unwrap());
-        assert!(web.allowed.load(Relaxed));
-        assert!(ask_consent(&tx, &stop, &web.allowed, "Third query"));
-        pane.action(&Hit::Stop, &web);
-        assert!(!ask_consent(&tx, &stop, &web.allowed, "Stopped query"));
+        assert!(web.load(Relaxed));
+        assert!(!other.worker.as_ref().unwrap().web_allowed.load(Relaxed));
+        assert!(ask_consent(&tx, &stop, &web, "Third query"));
+        pane.action(&Hit::Stop);
+        assert!(!web.load(Relaxed));
+        assert!(!ask_consent(&tx, &stop, &web, "Stopped query"));
+    }
+
+    #[test]
+    fn new_chat_and_a_disconnected_worker_both_reset_lookup_consent() {
+        for clear in [true, false] {
+            let mut pane = Pane::new("Question");
+            let (tx, stop) = pane.fixture(7);
+            let web = pane.worker.as_ref().unwrap().web_allowed.clone();
+            let (reply, rx) = mpsc::channel();
+            tx.send(Message::Consent("A scrubbed query".into(), reply)).unwrap();
+            pane.poll(Some(7));
+            pane.action(&Hit::AllowSession(pane.consent.as_ref().unwrap().0));
+            assert!(rx.try_recv().unwrap());
+            assert!(web.load(Relaxed));
+
+            if clear {
+                pane.action(&Hit::Clear);
+            } else {
+                drop(tx);
+                pane.poll(Some(7));
+            }
+            assert!(pane.worker.is_none());
+            assert!(stop.load(Relaxed));
+            assert!(!web.load(Relaxed));
+            let (_next_tx, _) = pane.fixture(7);
+            assert!(!pane.worker.as_ref().unwrap().web_allowed.load(Relaxed));
+        }
     }
 
     #[test]
