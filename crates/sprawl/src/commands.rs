@@ -1184,7 +1184,8 @@ impl State {
                     self.delete_card(None);
                     self.advisor.deleting = None;
                     self.advisor.delete_stop = None;
-                    if self.advisor.close_after_delete { return self.exit_now(); }
+                    let close = std::mem::take(&mut self.advisor.close_after_delete);
+                    if close && self.advisor.delete_total.1 != DeleteVerb::Overwrite { return self.exit_now(); }
                     let took = std::mem::take(&mut self.advisor.delete_took_new);
                     let late = late_text(&std::mem::take(&mut self.advisor.delete_took_late));
                     crate::state::text(&self.root, "FootLeft", &manual_delete::foot_done(took));
@@ -1192,7 +1193,13 @@ impl State {
                     // files that took some of the overwrite are the first thing to say, and the
                     // list is never cut: each one is a file the user must know about
                     if let Some((title, body)) = manual_delete::end_message(damaged, notes, &late) {
-                        self.tell(title, &body);
+                        if close {
+                            self.tell_then(title, &body, |s| s.exit_now());
+                        } else {
+                            self.tell(title, &body);
+                        }
+                    } else if close {
+                        return self.exit_now();
                     }
                 }
             }
@@ -1201,7 +1208,17 @@ impl State {
             self.delete_card(None);
             self.advisor.deleting = None;
             self.advisor.delete_stop = None;
-            if self.advisor.close_after_delete { return self.exit_now(); }
+            let close = std::mem::take(&mut self.advisor.close_after_delete);
+            if self.advisor.delete_total.1 == DeleteVerb::Overwrite {
+                let words = "Some files may have been partly overwritten. Scan again to see what is there now.";
+                if close {
+                    self.tell_then("Overwrite stopped unexpectedly", words, |s| s.exit_now());
+                } else {
+                    self.tell("Overwrite stopped unexpectedly", words);
+                }
+                return;
+            }
+            if close { return self.exit_now(); }
             crate::state::text(&self.root, "FootLeft", manual_delete::STOPPED_UNEXPECTEDLY);
         }
     }

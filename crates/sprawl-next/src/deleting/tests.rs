@@ -541,7 +541,7 @@ impl ow::Io for OverwriteProbe {
         Ok(())
     }
 
-    fn overwrite(&self, path: &Path, spare: &sprawl_advisor::clean::Spare, _: &AtomicBool, progress: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
+    fn overwrite(&self, path: &Path, spare: &sprawl_advisor::clean::Spare, _: &AtomicBool, _: &mut sprawl_advisor::overwrite::Recheck<'_>, progress: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
         assert!(path.starts_with(&self.base) && path != self.base);
         assert!(spare.since.is_some() && spare.seen.is_some() && !spare.take_new && spare.warned.is_none());
         if let Some(tx) = &self.entered {
@@ -655,12 +655,13 @@ fn overwrite_stop_and_close_wait_for_the_current_file_and_report_all_damage() {
         assert!(!d.poll(&scene).close);
         resume.send(()).unwrap();
         let end = settle(&mut d, &scene);
-        assert_eq!(end.close, close);
+        assert!(!end.close, "the report must be acknowledged before closing");
         assert_eq!(*probe.writes.lock().unwrap(), [base.join("a.bin")]);
         assert!(end.overwrite.unwrap().uncertain, "a renamed file can escape a bounded reread at the scan root");
         assert_eq!(title_of(&d).as_deref(), Some("Some files were damaged"));
         let text = text_of(&d);
         assert_eq!(text.matches(" damage ").count(), 15);
         assert!(text.contains("b.bin: not overwritten, the run was stopped"));
+        assert_eq!(d.answer(&scene, Btn::No), close);
     }
 }

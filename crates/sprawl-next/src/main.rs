@@ -1789,7 +1789,7 @@ impl Next {
     }
 
     fn file_operation_running(&self) -> bool {
-        self.export.as_ref().is_some_and(|export| !export.is_finished())
+        self.page.deleting.running_overwrite() || self.export.as_ref().is_some_and(|export| !export.is_finished())
     }
 
     /// The answer on screen is not the one to act on from now: a newer search is to come (the
@@ -2514,7 +2514,7 @@ impl Next {
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
-        (self.page.deleting.run.as_ref().is_some_and(|run| run.verb == sprawl_shell::manual_delete::DeleteVerb::Overwrite)
+        (self.page.deleting.running_overwrite()
             || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
     }
 

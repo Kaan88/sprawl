@@ -35,6 +35,14 @@ pub(crate) fn for_external_cleanup() -> Result<Vec<PathBuf>, String> {
     Ok(if paths.is_empty() { paths } else { with_aliases_mapped(paths, &mapped_drives()) })
 }
 
+/// Read the exclusions used by Overwrite, with a refusal if they cannot be verified.
+pub fn for_overwrite() -> Result<Vec<PathBuf>, String> {
+    if !crate::live::may("scanning exclusions") {
+        return Err("the folders skipped in Settings couldn't be read".into());
+    }
+    for_external_cleanup()
+}
+
 pub(crate) fn checked_setting(key: &str) -> Result<String, String> {
     let base = std::env::var_os("APPDATA").ok_or("the Settings folder is unknown")?;
     let bytes = sprawl_core::local::read_checked(Path::new(&base), &["Sprawl"], "settings.ini", 1 << 20)

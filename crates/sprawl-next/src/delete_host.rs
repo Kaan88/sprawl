@@ -18,7 +18,7 @@ use sprawl_shell::manual_delete::{self as md, Picked};
 
 use crate::deleting::{Btn, Modal, Scene};
 use crate::page;
-use crate::rowmenu::{MapTile, SearchRows, Surface, Target};
+use crate::rowmenu::{MapTile, SearchRows, Target};
 use crate::tabs::DeleteRows;
 use crate::{search_ui, Msg, Next};
 
@@ -89,11 +89,10 @@ impl Next {
         Some((tree, rows))
     }
 
-    /// Tree and File View use the same picks as Delete. The map's menu uses only its tile,
-    /// and a tile still has to belong to the displayed scan even if its row is folded away.
+    /// The tile must belong to the displayed scan. An unmarked tile is selected alone.
     pub(crate) fn overwrite_row_menu(&mut self, target: Target) {
         self.page.said = None;
-        if target.surface == Surface::Search || !matches!(self.page.tab, page::TREE_TAB | page::FILES_TAB) {
+        if !target.surface.can_overwrite() || !matches!(self.page.tab, page::TREE_TAB | page::FILES_TAB) {
             self.refuse(sprawl_shell::search_logic::OVERWRITE_ONLY);
             return;
         }
@@ -105,12 +104,21 @@ impl Next {
                 self.refuse("The scan changed since that menu was opened, so nothing was done.");
                 return;
             }
-            (tile.tree, if tile.node == sprawl_core::ROOT { DeleteRows::Nothing } else { DeleteRows::One(tile.node) })
+            let marked = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body())
+                .and_then(|body| body.marked_tile_rows(tile.node));
+            match marked {
+                Some((tree, _)) if !Arc::ptr_eq(&tree, &tile.tree) => {
+                    self.refuse(crate::preparing_note(self.page.tab));
+                    return;
+                }
+                Some((tree, rows)) if !matches!(rows, DeleteRows::Nothing) => (tree, rows),
+                _ => (tile.tree, if tile.node == sprawl_core::ROOT { DeleteRows::Nothing } else { DeleteRows::One(tile.node) }),
+            }
         } else {
             let Some(picked) = self.view_delete_rows(self.page.tab) else { return };
             picked
         };
-        let nodes = match rows {
+        let mut nodes = match rows {
             DeleteRows::Nothing => Vec::new(),
             DeleteRows::One(n) => vec![n],
             DeleteRows::Many(nodes) => nodes,
@@ -123,6 +131,8 @@ impl Next {
             self.refuse("Pick the file or folder to overwrite and delete first.");
             return;
         }
+        // WinUI's top-most selection iterates its set by node ID, regardless of the file sort.
+        nodes.sort_unstable();
         let rows = nodes.into_iter().map(|n| (n, self.view_row_path(tree.path_of(n)))).collect();
         let scene = self.delete_scene();
         self.page.deleting.overwrite(&scene, rows);
@@ -230,16 +240,9 @@ impl Next {
             }
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
-                let overwrite = matches!(self.page.deleting.modals.front(), Some(Modal::Overwrite { .. }));
-                let scene = self.delete_scene();
-                self.page.deleting.answer(&scene, btn);
-                if overwrite && self.page.deleting.run.is_some() {
-                    if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
-                        body.clear_marks();
-                    }
+                if self.delete_answer(btn) {
+                    self.quit_window(cx);
                 }
-                self.page.delete_bar.cancel();
-                self.delete_settle();
             }
             cx.request_redraw_all();
             return true;
@@ -276,10 +279,27 @@ impl Next {
         }
     }
 
+    fn delete_answer(&mut self, btn: Btn) -> bool {
+        let overwrite = matches!(self.page.deleting.modals.front(), Some(Modal::Overwrite { .. }));
+        let scene = self.delete_scene();
+        let close = self.page.deleting.answer(&scene, btn);
+        if overwrite && self.page.deleting.running_overwrite() {
+            if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+                body.clear_marks();
+            }
+        }
+        self.page.delete_bar.cancel();
+        self.delete_settle();
+        close
+    }
+
     /// An event on the sheet: the button it answers, if any. `double_click`: the system's
     /// double-click time (a press within it of the sheet's first drawing is not counted).
     pub(crate) fn delete_sheet_event(&mut self, event: &Event, now: Instant, double_click: std::time::Duration) -> Option<Btn> {
         let m = self.page.deleting.modals.front_mut()?;
+        if matches!(m, Modal::Notice { overwrite_report: true, .. }) && is_escape(event) {
+            return None;
+        }
         let two = matches!(m, Modal::Confirm { .. } | Modal::Overwrite { .. });
         let ui = m.ui();
         // the words' scroll bar first
@@ -331,6 +351,7 @@ pub(crate) fn is_escape(event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rowmenu::Surface;
     use crate::{find, Marks, Page};
     use sprawl_shell::settings::Settings;
     use std::sync::atomic::AtomicBool;
@@ -414,9 +435,7 @@ mod tests {
         assert_eq!(n.delete_sheet_event(&Event::Press { x, y, button: Button::Left, clicks: 1 }, now, dc), None);
         let btn = n.delete_sheet_event(&Event::Release { x, y, button: Button::Left }, now, dc);
         assert_eq!(btn, Some(Btn::Yes));
-        let scene = n.delete_scene();
-        n.page.deleting.answer(&scene, Btn::Yes);
-        n.delete_settle();
+        assert!(!n.delete_answer(Btn::Yes));
     }
 
     /// While a Delete runs, the Cleaners tab's shared page is told (its ticks frozen, no
@@ -766,7 +785,7 @@ mod tests {
             Ok(())
         }
 
-        fn overwrite(&self, _: &Path, _: &sprawl_advisor::clean::Spare, _: &AtomicBool, _: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
+        fn overwrite(&self, _: &Path, _: &sprawl_advisor::clean::Spare, _: &AtomicBool, _: &mut sprawl_advisor::overwrite::Recheck<'_>, _: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
             panic!("opening the warning must not start an overwrite");
         }
     }
@@ -778,6 +797,10 @@ mod tests {
 
         fn delete_rows(&self) -> Option<(Arc<sprawl_core::Tree>, DeleteRows)> {
             Some((self.0.clone(), DeleteRows::Many(self.1.clone())))
+        }
+
+        fn marked_tile_rows(&self, node: usize) -> Option<(Arc<sprawl_core::Tree>, DeleteRows)> {
+            self.1.contains(&node).then(|| self.delete_rows()).flatten()
         }
     }
 
@@ -794,16 +817,23 @@ mod tests {
         };
         for (tab, surface, picks) in [
             (page::TREE_TAB, Surface::Tree, vec![a, d]),
-            (page::FILES_TAB, Surface::Files, vec![a, b]),
+            (page::FILES_TAB, Surface::Files, vec![b.max(a), b.min(a)]),
         ] {
             n.page.tab = tab;
             n.page.slots[tab] = crate::tabs::Slot::built(ReviewRows(tree.clone(), picks.clone()));
             let target = n.view_target(surface, vec![tree.path_of(a)], 2, true);
             n.overwrite_row_menu(target.clone());
-            assert_eq!(asked(&n), picks);
+            let mut ordered = picks;
+            ordered.sort_unstable();
+            assert_eq!(asked(&n), ordered);
             n.page.deleting.modals.clear();
 
             let mut tile = target;
+            tile.tile = Some(MapTile { tree: tree.clone(), node: a });
+            n.overwrite_row_menu(tile.clone());
+            assert_eq!(asked(&n), ordered, "right-clicking a marked tile keeps its group");
+            n.page.deleting.modals.clear();
+
             tile.tile = Some(MapTile { tree: tree.clone(), node: c });
             n.overwrite_row_menu(tile.clone());
             assert_eq!(asked(&n), [c]);
@@ -817,5 +847,163 @@ mod tests {
         n.overwrite_row_menu(n.view_target(Surface::Search, vec![tree.path_of(a)], 1, true));
         assert_eq!(n.page.said.as_deref(), Some(sprawl_shell::search_logic::OVERWRITE_ONLY));
         assert!(!n.page.deleting.modal() && !n.page.deleting.card());
+    }
+
+    #[derive(Default)]
+    struct OverwriteProfile {
+        keep: std::sync::Mutex<Vec<PathBuf>>,
+        skipped: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl md::Effects for OverwriteProfile {
+        fn exclusions(&self) -> Vec<PathBuf> {
+            self.skipped.lock().unwrap().clone()
+        }
+
+        fn refresh_keeps(&self, seen: &mut Vec<PathBuf>) -> Result<(), String> {
+            seen.extend(self.keep.lock().unwrap().iter().cloned());
+            Ok(())
+        }
+    }
+
+    struct HeldOverwrite {
+        root: PathBuf,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        damage: bool,
+    }
+
+    impl crate::overwriting::Io for HeldOverwrite {
+        fn verify(&self, row: &crate::row_action::RowPath) -> Result<(), String> {
+            assert!(row.named_path().starts_with(&self.root) && row.named_path() != self.root);
+            Ok(())
+        }
+
+        fn overwrite(&self, path: &Path, _: &sprawl_advisor::clean::Spare, stop: &AtomicBool, _: &mut sprawl_advisor::overwrite::Recheck<'_>, _: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
+            use std::sync::atomic::Ordering;
+            assert!(path.starts_with(&self.root) && path != self.root);
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert!(stop.load(Ordering::Relaxed));
+            let damaged = if self.damage { vec![format!("{} could not be deleted after the write", path.display())] } else { Vec::new() };
+            sprawl_advisor::overwrite::Outcome { stopped: true, damaged, ..Default::default() }
+        }
+    }
+
+    fn ask_folder(n: &mut Next, base: &Path) {
+        n.page.tab = page::TREE_TAB;
+        let tree = n.page.tree.clone().unwrap();
+        let node = sprawl_advisor::find_path(&tree, &base.join("d")).unwrap();
+        let mut target = n.view_target(Surface::Tree, vec![tree.path_of(node)], 1, true);
+        target.tile = Some(MapTile { tree, node });
+        n.overwrite_row_menu(target);
+        click_yes(n);
+    }
+
+    #[test]
+    fn overwrite_close_waits_for_acknowledgement_and_stop_inside_last_folder_is_reported() {
+        use std::{sync::mpsc, time::Duration};
+        for close in [false, true] {
+            let (mut n, base, _cleanup) = window("overwrite-close");
+            let (entered, reading) = mpsc::channel();
+            let (release, held) = mpsc::channel();
+            let (wake, woke) = mpsc::channel();
+            n.page.deleting = crate::deleting::Deleting::with(Arc::new(OverwriteProfile::default()), Arc::new(move || { let _ = wake.send(()); }));
+            n.page.deleting.overwrite_io = Arc::new(HeldOverwrite { root: base.clone(), entered, release: std::sync::Mutex::new(held), damage: close });
+            ask_folder(&mut n, &base);
+            reading.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let (search, dispatched) = mpsc::channel();
+            n.search_tx = Some(search);
+            let dated = "ext:bin dc:>=2000-01-01";
+            n.set_box(dated, dated.len());
+            n.search();
+            assert!(n.page.dated_wait && !n.page.date_reading);
+            assert!(dispatched.try_recv().is_err(), "dated Search must wait for Overwrite");
+
+            if close {
+                assert!(n.delete_hold_close(&mut |_, _, _| true));
+            } else {
+                n.page.deleting.stop();
+            }
+            assert!(!n.take_background().0);
+            release.send(()).unwrap();
+            loop {
+                woke.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(!n.take_background().0, "a pending report keeps the window open");
+                if n.page.deleting.modal() { break; }
+            }
+            match n.page.deleting.modals.front() {
+                Some(Modal::Notice { title, text, .. }) => {
+                    assert_eq!(title, if close { "Some files were damaged" } else { "Some items were left alone" });
+                    assert!(text.contains("the run was stopped before this item finished"));
+                }
+                _ => panic!("no overwrite result"),
+            }
+            assert_eq!(n.delete_answer(Btn::No), close);
+            if !close {
+                n.poll_search_reads();
+                assert!(dispatched.recv_timeout(Duration::from_secs(2)).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn an_overwrite_panic_wakes_the_host_after_disconnect() {
+        use std::{sync::mpsc, time::Duration};
+        let (mut n, base, _cleanup) = window("overwrite-unwind");
+        let (wake, woke) = mpsc::channel();
+        n.page.deleting = crate::deleting::Deleting::with(Arc::new(OverwriteProfile::default()), Arc::new(move || { let _ = wake.send(()); }));
+        n.page.deleting.overwrite_io = Arc::new(ReviewOnly(base.clone()));
+        ask_folder(&mut n, &base);
+        woke.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (close, change) = n.take_background();
+        assert!(!close && change.unwrap().uncertain);
+        assert!(!n.page.deleting.running_overwrite());
+        assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { title, .. }) if title == "Overwrite stopped unexpectedly"));
+    }
+
+    struct EngineWithLateProtection {
+        root: PathBuf,
+        profile: Arc<OverwriteProfile>,
+        skip: bool,
+    }
+
+    impl crate::overwriting::Io for EngineWithLateProtection {
+        fn verify(&self, row: &crate::row_action::RowPath) -> Result<(), String> {
+            assert!(row.named_path().starts_with(&self.root) && row.named_path() != self.root);
+            Ok(())
+        }
+
+        fn overwrite(&self, path: &Path, spare: &sprawl_advisor::clean::Spare, stop: &AtomicBool, check: &mut sprawl_advisor::overwrite::Recheck<'_>, progress: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
+            assert_eq!(path, self.root.join("d"));
+            sprawl_advisor::overwrite::run(path, spare, stop, check, &mut |n| {
+                // Save protections while the selected folder is still in progress.
+                let paths = vec![path.join("c.bin"), path.join("later.bin")];
+                if self.skip { *self.profile.skipped.lock().unwrap() = paths; }
+                else { *self.profile.keep.lock().unwrap() = paths; }
+                progress(n);
+            })
+        }
+    }
+
+    #[test]
+    fn overwrite_rereads_a_keep_or_exclusion_saved_during_the_selected_folder() {
+        for skip in [false, true] {
+            let (mut n, base, _cleanup) = window("overwrite-live-policy");
+            let folder = base.join("d");
+            std::fs::write(folder.join("later.bin"), b"later").unwrap();
+            n.page.began = Some(SystemTime::now());
+            n.page.tree = Some(Arc::new(sprawl_core::walk::inventory(&base, &sprawl_core::Progress::new()).unwrap()));
+            let profile = Arc::new(OverwriteProfile::default());
+            n.page.deleting = crate::deleting::Deleting::with(profile.clone(), Arc::new(|| {}));
+            n.page.deleting.overwrite_io = Arc::new(EngineWithLateProtection { root: base.clone(), profile, skip });
+            ask_folder(&mut n, &base);
+            until(&mut n, |n| !n.page.deleting.running_overwrite());
+            let remaining: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
+            assert_eq!(remaining.len(), 1, "one file gone and the later file kept");
+            let expected = if remaining[0].ends_with("c.bin") { vec![b'x'; 30] } else { b"later".to_vec() };
+            assert_eq!(std::fs::read(&remaining[0]).unwrap(), expected);
+        }
     }
 }

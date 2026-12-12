@@ -5,8 +5,8 @@
 //! - One pass of random data over each file: the parts that are on the disk (a sparse file's
 //!   holes are left out), its named streams, then its ordinary content; then each stream and the
 //!   file are flushed, set to 0 bytes, the file renamed to a random name in its own folder, and
-//!   only then deleted. A folder's own named streams are written over the same way before the
-//!   folder goes. Nothing goes to the Recycle Bin.
+//!   only then deleted. A folder with named streams is kept because the scan cannot verify
+//!   them. Nothing goes to the Recycle Bin.
 //! - Nothing here claims the data is unrecoverable. On an SSD the drive moves writes around; a
 //!   compressed, sparse, encrypted or WOF file and a copy-on-write volume may put the new data
 //!   somewhere else; a cloud-synced folder may keep older versions online; old names can stay in
@@ -104,10 +104,80 @@ fn never() -> &'static crate::safety::Never {
     N.get_or_init(crate::safety::Never::default_list)
 }
 
+/// Refresh the protections for each file pass and each directory removal. Keep everything
+/// observed during the run, including exclusions that subsequently disappear from Settings.
+pub struct Protections {
+    pub kept: Vec<PathBuf>,
+    skipped: Vec<PathBuf>,
+}
+
+impl Protections {
+    pub fn new(kept: Vec<PathBuf>, skipped: Vec<PathBuf>) -> Self {
+        Self { kept, skipped }
+    }
+
+    pub fn check(&mut self, path: &Path) -> Result<Option<PathBuf>, String> {
+        self.check_with(path, crate::exclusions::for_overwrite, crate::memory::refresh_keeps)
+    }
+
+    pub fn check_with(
+        &mut self, path: &Path,
+        exclusions: impl FnOnce() -> Result<Vec<PathBuf>, String>,
+        refresh: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), String>,
+    ) -> Result<Option<PathBuf>, String> {
+        let current = exclusions()?;
+        if crate::exclusions::unreadable(&current) {
+            return Err("the folders skipped in Settings couldn't be read".into());
+        }
+        for skip in current {
+            if !self.skipped.contains(&skip) {
+                self.skipped.push(skip);
+            }
+        }
+        if crate::exclusions::intersects(path, &self.skipped) {
+            return Err("it contains or is inside a folder skipped in Settings > Scanning".into());
+        }
+        refresh(&mut self.kept)?;
+        Ok(self.kept.iter().find(|keep| crate::finding::within(path, keep)).cloned())
+    }
+}
+
+pub type Recheck<'a> = dyn FnMut(&Path) -> Result<Option<PathBuf>, String> + 'a;
+
+fn protected_now(path: &Path, check: &mut Recheck<'_>, o: &mut Outcome) -> bool {
+    match check(path) {
+        Ok(None) => false,
+        Ok(Some(keep)) => { o.kept(&keep); true }
+        Err(why) => { o.problem(path, format!("left alone: {why}")); true }
+    }
+}
+
+fn verified_identity(info: &win::Info) -> Option<(u64, u64)> {
+    let volume = info.volume.filter(|&v| v != 0)?;
+    (info.id_exact && info.id != 0).then_some((info.id, volume))
+}
+
+fn matches_scan(path: &Path, info: &win::Info, spare: &Spare, o: &mut Outcome) -> bool {
+    use crate::clean::SeenAt;
+    let expected = match spare.seen.as_ref().map(|seen| seen(path)) {
+        Some(SeenAt::Item(id, Some(volume))) => Some((id, volume)),
+        _ => None,
+    };
+    if spare.since.is_some() && expected.is_some() && verified_identity(info) == expected {
+        return true;
+    }
+    o.problem(path, "left alone: its identity couldn't be verified against the scan");
+    false
+}
+
+fn same_identity(a: &win::Info, b: &win::Info) -> bool {
+    verified_identity(a).is_some_and(|id| verified_identity(b) == Some(id))
+}
+
 /// Overwrite and delete `path` (a file or a folder), leaving what `spare` names. `progress` gets
 /// the items' own bytes dealt with so far (the same measure as the window's total). See the
 /// module comment for what it promises.
-pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Outcome {
+pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, check: &mut Recheck<'_>, progress: &mut dyn FnMut(u64)) -> Outcome {
     let mut o = Outcome::default();
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
@@ -161,6 +231,9 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
         o.kept(keep);
         return o;
     }
+    if protected_now(path, check, &mut o) {
+        return o;
+    }
     // every folder above it a plain local folder (not a link, a reparse point, cloud or
     // offline), each held until the run ends, so none can be renamed or swapped meanwhile (as
     // a clean-up holds them)
@@ -181,7 +254,7 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
         }
     };
     if info.attrs & DIRECTORY == 0 {
-        scrub_file(path, h, info, spare, &mut o, progress);
+        scrub_file(path, h, info, spare, check, &mut o, progress);
         return o;
     }
     if spare.is_new(path, &info) {
@@ -194,6 +267,9 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
     }
     if info.attrs & NOT_LOCAL != 0 {
         o.problem(path, "left alone: a cloud or offline folder");
+        return o;
+    }
+    if !matches_scan(path, &info, spare, &mut o) {
         return o;
     }
     match win::final_path(&h) {
@@ -220,7 +296,7 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
     // `left` says something in this folder is staying there: a kept item, one in use, a link, a
     // subfolder that stayed. A folder whose stream is written over and that then stays would be
     // damaged for nothing, so a folder with anything left in it is neither scrubbed nor deleted.
-    let mut stack = vec![Frame { h, info, path: path.to_path_buf(), kids: kids.into_iter(), left: unread > 0 }];
+    let mut stack = vec![Frame { h, path: path.to_path_buf(), kids: kids.into_iter(), left: unread > 0 }];
     while let Some(top) = stack.last_mut() {
         if stop.load(Ordering::Relaxed) {
             o.stopped = true;
@@ -228,23 +304,7 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
         }
         let Some(k) = top.kids.next() else {
             let f = stack.pop().unwrap();
-            let mut stays = f.left;
-            if !stays {
-                match scrub_folder_streams(&f.path, &f.h, &f.info, &mut o) {
-                    FolderStreams::Left => stays = true,
-                    done => match win::delete(&f.h) {
-                        Ok(()) => o.folders += 1,
-                        Err(e) => {
-                            stays = true;
-                            match done {
-                                // its own streams are already written over: say so
-                                FolderStreams::Written => o.damage(&f.path, format!("its own streams were overwritten once, but the folder couldn't be deleted ({e}); it stays")),
-                                _ => o.problem(&f.path, format!("couldn't be deleted ({e})")),
-                            }
-                        }
-                    },
-                }
-            }
+            let stays = f.left || !remove_folder(&f.path, &f.h, check, &mut o);
             if stays {
                 if let Some(parent) = stack.last_mut() {
                     parent.left = true;
@@ -282,7 +342,7 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
             top.left = true;
             continue;
         }
-        if info.attrs & REPARSE != 0 && info.tag != WOF_TAG {
+        if info.attrs & REPARSE != 0 && (info.tag != WOF_TAG || info.attrs & DIRECTORY != 0) {
             // a link is never followed; a WOF file is data behind a hidden reparse point and is
             // written out like a compressed one
             o.problem(&k, "left alone: a link or junction");
@@ -291,7 +351,7 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
         }
         if info.attrs & DIRECTORY == 0 {
             let before = o.files;
-            scrub_file(&k, h, info, spare, &mut o, progress);
+            scrub_file(&k, h, info, spare, check, &mut o, progress);
             if o.files == before {
                 top.left = true;
             }
@@ -299,6 +359,10 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
         }
         if info.attrs & NOT_LOCAL != 0 {
             o.problem(&k, "left alone: a cloud or offline folder");
+            top.left = true;
+            continue;
+        }
+        if !matches_scan(&k, &info, spare, &mut o) {
             top.left = true;
             continue;
         }
@@ -321,7 +385,7 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
                 if unread > 0 {
                     o.problem(&k, unreadable(unread));
                 }
-                stack.push(Frame { h, info, path: k, kids: kids.into_iter(), left: unread > 0 });
+                stack.push(Frame { h, path: k, kids: kids.into_iter(), left: unread > 0 });
             }
             Err(e) => {
                 o.problem(&k, e);
@@ -336,7 +400,6 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
 /// it stays (so it must not have its own streams written over, and must not be deleted).
 struct Frame {
     h: win::Handle,
-    info: win::Info,
     path: PathBuf,
     kids: std::vec::IntoIter<PathBuf>,
     left: bool,
@@ -413,7 +476,7 @@ fn room_for_with(extra: u64, free_space: impl FnOnce() -> Option<u64>) -> Option
 /// own data overwritten once, flushed, set to 0 bytes, given a random name and deleted. Left as
 /// it is with the reason when anything refuses it; a failure once writing began is reported as
 /// damage, and the file stays.
-fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
+fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, check: &mut Recheck<'_>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
     if info.attrs & DIRECTORY != 0 {
         o.problem(p, "left alone: it became a folder");
         return;
@@ -432,6 +495,9 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
     }
     if info.links != 1 {
         o.problem(p, "left alone: it has another name (a hard link) elsewhere; overwriting would empty that one too");
+        return;
+    }
+    if !matches_scan(p, &info, spare, o) {
         return;
     }
     match win::final_path(&h) {
@@ -463,6 +529,9 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
     };
     let was_readonly = info.attrs & READONLY != 0;
     if was_readonly {
+        if protected_now(p, check, o) {
+            return;
+        }
         if let Err(e) = win::clear_readonly(&h, info.attrs) {
             o.problem(p, format!("left alone: its read-only mark couldn't be cleared ({e})"));
             return;
@@ -476,9 +545,9 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
             Ok((sh, si)) => {
                 // the stream is the same file's (never another's), and its own parts are
                 // planned as the file's are
-                if si.id != info.id || si.volume != info.volume {
+                if !same_identity(&si, &info) {
                     if was_readonly {
-                        let _ = win::set_readonly(&h, info.attrs);
+                        restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
                     }
                     o.problem(p, format!("left alone: its stream {name} isn't on the file Sprawl checked"));
                     return;
@@ -487,7 +556,7 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
                     Ok(plan) => plan,
                     Err(why) => {
                         if was_readonly {
-                            let _ = win::set_readonly(&h, info.attrs);
+                            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
                         }
                         o.problem(p, format!("left alone: its stream {name}: {why}"));
                         return;
@@ -498,7 +567,7 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
             }
             Err(e) => {
                 if was_readonly {
-                    let _ = win::set_readonly(&h, info.attrs);
+                    restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
                 }
                 o.problem(p, format!("left alone: its stream {name} couldn't be opened ({e})"));
                 return;
@@ -508,7 +577,7 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
     // the room the file and its streams need between them, once
     if let Some(why) = room_for(p, extra) {
         if was_readonly {
-            let _ = win::set_readonly(&h, info.attrs);
+            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
         }
         o.problem(p, format!("left alone: {why}"));
         return;
@@ -517,45 +586,72 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
         Ok(d) => d,
         Err(why) => {
             if was_readonly {
-                let _ = win::set_readonly(&h, info.attrs);
+                restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
             }
             o.problem(p, why);
             return;
         }
     };
+    if protected_now(p, check, o) {
+        if was_readonly {
+            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
+        }
+        return;
+    }
     // the reopen is refused while another program holds it for writing; one that slipped a
     // write in just before is caught by its length and last-write time
     if let Err(why) = unchanged(&data, &info) {
         if was_readonly {
-            let _ = win::set_readonly(&h, info.attrs);
+            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
         }
         o.problem(p, why);
         return;
     }
     let mut written = 0u64;
-    for (name, sh, _si, plan) in &streams {
+    let mut recheck = |at: &Path, written, o: &mut Outcome| {
+        if protected_now(p, check, o) || (at != p && protected_now(at, check, o)) {
+            o.overwritten += written;
+            o.damage(at, "it was overwritten in whole or in part before a protection stopped the run; it stays");
+            if was_readonly {
+                restore_readonly(at, o, || win::set_readonly(&h, info.attrs));
+            }
+            false
+        } else {
+            true
+        }
+    };
+    for (i, (name, sh, _si, plan)) in streams.iter().enumerate() {
+        if i > 0 && !recheck(p, written, o) {
+            return;
+        }
         if let Err(e) = wipe(sh, plan, &mut written) {
             if was_readonly {
-                let _ = win::set_readonly(&h, info.attrs);
+                restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
             }
             o.damage(p, format!("partly overwritten (its stream {name} couldn't be written: {e}); it is damaged and still takes space"));
             o.overwritten += written;
             return;
         }
         // its stream is made empty through the handle that could write it
+        if !recheck(p, written, o) {
+            return;
+        }
         if let Err(e) = win::set_end(sh, 0).and_then(|()| win::flush(sh)) {
             if was_readonly {
-                let _ = win::set_readonly(&h, info.attrs);
+                restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
             }
             o.damage(p, format!("partly overwritten (its stream {name} couldn't be set to 0 bytes: {e}); it is damaged and still takes space"));
             o.overwritten += written;
             return;
         }
     }
+    if !streams.is_empty() && !recheck(p, written, o) {
+        return;
+    }
     drop(streams);
     if let Err(e) = wipe(&data, &plan, &mut written) {
         if was_readonly {
-            let _ = win::set_readonly(&h, info.attrs);
+            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
         }
         o.damage(p, format!("partly overwritten ({written} bytes written, then the data couldn't be written: {e}); it is damaged and still takes space"));
         o.overwritten += written;
@@ -563,9 +659,12 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
     }
     // what was written is on the disk before the file is made short, so a crash can't leave the
     // old data on the disk under a file that says it is empty
+    if !recheck(p, written, o) {
+        return;
+    }
     if let Err(e) = win::set_end(&data, 0).and_then(|()| win::flush(&data)) {
         if was_readonly {
-            let _ = win::set_readonly(&h, info.attrs);
+            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
         }
         o.damage(p, format!("overwritten once, but it couldn't be set to 0 bytes and flushed ({e}); it is damaged and still takes space"));
         o.overwritten += written;
@@ -576,19 +675,25 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
         Some(to) => to,
         None => {
             if was_readonly {
-                let _ = win::set_readonly(&h, info.attrs);
+                restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
             }
             o.damage(p, "overwritten once and set to 0 bytes, but no random name could be made for it; it stays at this path");
             o.overwritten += written;
             return;
         }
     };
+    if !recheck(p, written, o) {
+        return;
+    }
     if let Err(e) = win::rename(&h, &to) {
         if was_readonly {
-            let _ = win::set_readonly(&h, info.attrs);
+            restore_readonly(p, o, || win::set_readonly(&h, info.attrs));
         }
         o.damage(p, format!("overwritten once and set to 0 bytes, but it couldn't be given a random name ({e}); it stays at this path"));
         o.overwritten += written;
+        return;
+    }
+    if !recheck(&to, written, o) {
         return;
     }
     match win::delete(&h) {
@@ -607,7 +712,7 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
         }
         Err(e) => {
             if was_readonly {
-                let _ = win::set_readonly(&h, info.attrs);
+                restore_readonly(&to, o, || win::set_readonly(&h, info.attrs));
             }
             o.overwritten += written;
             o.damage(&to, format!("overwritten once and set to 0 bytes, but it couldn't be deleted ({e}); it stays under this name"));
@@ -615,77 +720,32 @@ fn scrub_file(p: &Path, h: win::Handle, info: win::Info, spare: &Spare, o: &mut 
     }
 }
 
-/// What a folder's own named streams came to.
-enum FolderStreams {
-    /// It carried none.
-    None,
-    /// It carried some, and all of them were written over.
-    Written,
-    /// One couldn't be read, opened, planned, given room or written: the folder stays (the
-    /// reason is recorded).
-    Left,
-}
-
-/// Write over the named streams a folder itself carries, while its checked handle is held.
-fn scrub_folder_streams(path: &Path, h: &win::Handle, info: &win::Info, o: &mut Outcome) -> FolderStreams {
-    let names = match win::streams(path, h) {
-        Ok(n) => n,
+/// The scan carries no independent identity or history for directory streams. Leave the
+/// directory whenever it has any, even if all its ordinary children have gone.
+fn remove_folder(path: &Path, h: &win::Handle, check: &mut Recheck<'_>, o: &mut Outcome) -> bool {
+    if protected_now(path, check, o) {
+        return false;
+    }
+    match win::folder_has_streams(h) {
+        Ok(false) => {}
+        Ok(true) => {
+            o.problem(path, "left as it is: its named streams couldn't be verified against the scan");
+            return false;
+        }
         Err(e) => {
             o.problem(path, format!("left as it is: its named streams couldn't be read ({e})"));
-            return FolderStreams::Left;
-        }
-    };
-    let mut streams: Vec<(String, win::Handle, Plan)> = Vec::new();
-    let mut extra = 0u64;
-    for name in names {
-        let sp = stream_path(path, &name);
-        match win::open_data(&sp) {
-            Ok((sh, si)) => {
-                // the folder's own handle keeps it from being renamed or replaced while it is
-                // held; the stream must still be on the very folder that was checked
-                if si.id != info.id || si.volume != info.volume {
-                    o.problem(path, format!("left as it is: its stream {name} isn't on the folder Sprawl checked"));
-                    return FolderStreams::Left;
-                }
-                let plan = match plan_for(&sh, &si) {
-                    Ok(plan) => plan,
-                    Err(why) => {
-                        o.problem(path, format!("left as it is: its stream {name}: {why}"));
-                        return FolderStreams::Left;
-                    }
-                };
-                extra += extra_room(&sh, &plan);
-                streams.push((name, sh, plan));
-            }
-            Err(e) => {
-                o.problem(path, format!("left as it is: its stream {name} couldn't be opened ({e})"));
-                return FolderStreams::Left;
-            }
+            return false;
         }
     }
-    // the room the folder's streams need between them, checked once
-    if let Some(why) = room_for(path, extra) {
-        o.problem(path, format!("left as it is: {why}"));
-        return FolderStreams::Left;
+    match win::delete(h) {
+        Ok(()) => { o.folders += 1; true }
+        Err(e) => { o.problem(path, format!("couldn't be deleted ({e})")); false }
     }
-    let mut written = 0u64;
-    for (name, sh, plan) in &streams {
-        if let Err(e) = wipe(sh, plan, &mut written) {
-            o.overwritten += written;
-            o.damage(path, format!("partly overwritten (its stream {name} couldn't be written: {e}); the folder is left"));
-            return FolderStreams::Left;
-        }
-        if let Err(e) = win::set_end(sh, 0).and_then(|()| win::flush(sh)) {
-            o.overwritten += written;
-            o.damage(path, format!("partly overwritten (its stream {name} couldn't be set to 0 bytes: {e}); the folder is left"));
-            return FolderStreams::Left;
-        }
-    }
-    o.overwritten += written;
-    if streams.is_empty() {
-        FolderStreams::None
-    } else {
-        FolderStreams::Written
+}
+
+fn restore_readonly(path: &Path, o: &mut Outcome, restore: impl FnOnce() -> std::io::Result<()>) {
+    if let Err(e) = restore() {
+        o.damage(path, format!("its read-only mark couldn't be restored ({e})"));
     }
 }
 
@@ -709,7 +769,7 @@ fn reopen_data(p: &Path, h: &win::Handle, info: &win::Info) -> Result<win::Handl
         return Ok(d);
     }
     let (d, di) = win::open_data(p).map_err(|e| format!("left alone: it couldn't be opened for writing, so it may be in use ({e})"))?;
-    if di.id != info.id || di.volume != info.volume {
+    if !same_identity(&di, info) {
         return Err("left alone: a different file is at that path now".into());
     }
     Ok(d)
@@ -1298,6 +1358,51 @@ mod tests {
         { let (path, cleanup) = crate::fixtures::dir(&format!("sprawl-overwrite-{name}")); Temp(path, cleanup) }
     }
 
+    fn reviewed(root: &Path) -> Spare {
+        let since = SystemTime::now();
+        let tree = sprawl_core::walk::inventory(root, &sprawl_core::Progress::new()).unwrap();
+        Spare { since: Some(since), seen: Some(crate::clean::seen_in(std::sync::Arc::new(tree))), ..Spare::default() }
+    }
+
+    fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Outcome {
+        let root = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            path
+        } else {
+            path.parent().unwrap()
+        };
+        let scanned = sprawl_core::walk::inventory(root, &sprawl_core::Progress::new()).ok();
+        let mut spare = spare.clone();
+        spare.since.get_or_insert_with(SystemTime::now);
+        spare.seen = scanned.map(|tree| crate::clean::seen_in(std::sync::Arc::new(tree)));
+        super::run(path, &spare, stop, &mut |_| Ok(None), progress)
+    }
+
+    #[test]
+    fn unknown_scan_identity_and_incomplete_reopen_identity_are_refused() {
+        use crate::clean::SeenAt;
+        let base = temp("unknown-id");
+        let path = base.join("target.bin");
+        std::fs::write(&path, b"intact").unwrap();
+        let (handle, mut info) = win::open_checked(&path).unwrap();
+        assert!(same_identity(&info, &info));
+        info.volume = None;
+        assert!(!same_identity(&info, &info), "two unreadable volume IDs are not a match");
+        drop(handle);
+        for identity in [SeenAt::Unknown, SeenAt::Item(0, Some(1)), SeenAt::Item(1, None)] {
+            let spare = Spare { since: Some(SystemTime::now()), seen: Some(std::sync::Arc::new(move |_| identity)), ..Spare::default() };
+            let o = super::run(&path, &spare, &AtomicBool::new(false), &mut |_| Ok(None), &mut |_| {});
+            assert_eq!(o.overwritten, 0);
+            assert_eq!(std::fs::read(&path).unwrap(), b"intact");
+        }
+    }
+
+    #[test]
+    fn readonly_restore_failure_is_reported_for_the_surviving_name() {
+        let mut o = Outcome::default();
+        restore_readonly(Path::new("surviving-name"), &mut o, || Err(std::io::Error::other("restore denied")));
+        assert_eq!(o.damaged, ["surviving-name: its read-only mark couldn't be restored (restore denied)"]);
+    }
+
     fn zeros(dir: &Path) -> usize {
         std::fs::read_dir(dir).unwrap().flatten().count()
     }
@@ -1464,13 +1569,18 @@ mod tests {
         std::fs::write(base.join("a.bin"), vec![1u8; 2 << 20]).unwrap();
         std::fs::write(base.join("b.bin"), b"second").unwrap();
         let stop = AtomicBool::new(false);
-        let o = run(&base, &Spare::default(), &stop, &mut |_| {
-            stop.store(true, Ordering::Relaxed);
-        });
+        let mut current = None;
+        let o = super::run(&base, &reviewed(&base), &stop, &mut |path| {
+            if path != &*base {
+                current = Some(path.to_path_buf());
+                stop.store(true, Ordering::Relaxed);
+            }
+            Ok(None)
+        }, &mut |_| {});
         assert!(o.stopped, "it stopped");
         assert_eq!(o.files, 1, "the file it was on finished: {:?}", o.problems);
-        let left: Vec<String> = std::fs::read_dir(&*base).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(left, vec!["b.bin".to_string()], "the rest stayed, and no random name was left behind");
+        assert!(!current.unwrap().exists());
+        assert_eq!(zeros(&base), 1, "the rest stayed, and no random name was left behind");
     }
 
     #[test]
@@ -1977,30 +2087,21 @@ mod tests {
     }
 
     #[test]
-    fn a_folders_own_named_stream_is_written_over_before_it_goes() {
+    fn a_folder_and_its_stream_added_after_the_scan_are_spared() {
         let base = temp("folder-stream");
         let dir = base.join("with-stream");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("file.bin"), b"x").unwrap();
         let sp = stream_path(&dir, ":extra:$DATA");
         let pattern = b"FOLDER-STREAM-PATTERN-0123456789";
+        let spare = reviewed(&dir);
         std::fs::write(&sp, pattern).unwrap();
-
-        // the folder's own stream, through the same calls the engine uses
-        let (fh, finfo) = win::open_checked(&dir).unwrap();
-        let mut o = Outcome::default();
-        assert!(matches!(scrub_folder_streams(&dir, &fh, &finfo, &mut o), FolderStreams::Written), "{:?}", o.problems);
-        drop(fh);
-        let after = std::fs::read(&sp).unwrap();
-        assert_eq!(after.len(), 0, "the folder's stream is emptied");
-        assert!(!after.windows(pattern.len()).any(|w| w == pattern.as_slice()));
-
-        // and the whole folder, with its file and its own stream, goes
         let stop = AtomicBool::new(false);
-        let o = run(&dir, &Spare::default(), &stop, &mut |_| {});
+        let o = super::run(&dir, &spare, &stop, &mut |_| Ok(None), &mut |_| {});
         assert_eq!(o.files, 1, "{:?}", o.problems);
-        assert!(o.problems.is_empty(), "{:?}", o.problems);
-        assert!(!dir.exists());
+        assert_eq!(o.folders, 0);
+        assert!(o.problems.iter().any(|p| p.contains("named streams couldn't be verified")), "{:?}", o.problems);
+        assert_eq!(std::fs::read(&sp).unwrap(), pattern);
     }
 
     #[test]

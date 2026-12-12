@@ -3602,6 +3602,31 @@ pub(crate) mod win {
         (ok != 0).then_some(flags & FILE_NAMED_STREAMS != 0)
     }
 
+    /// Query the checked directory itself. A path query can see a different drive after a
+    /// mapping changes. An incomplete or unrecognized reply can't prove there are no streams.
+    pub(crate) fn folder_has_streams(h: &Handle) -> std::io::Result<bool> {
+        if volume_has_streams(h) == Some(false) {
+            return Ok(false);
+        }
+        // FILE_STREAM_INFO has a 24-byte header followed by the UTF-16 stream name.
+        let mut data = [0u64; 80];
+        if unsafe { GetFileInformationByHandleEx(h.0, 7, data.as_mut_ptr().cast(), std::mem::size_of_val(&data) as u32) } == 0 {
+            let err = std::io::Error::last_os_error();
+            return if err.raw_os_error() == Some(38) { Ok(false) } else { Err(err) };
+        }
+        let next = data[0] as u32;
+        let length = (data[0] >> 32) as usize;
+        if next != 0 {
+            return Ok(true);
+        }
+        if length == 0 || !length.is_multiple_of(2) || length > std::mem::size_of_val(&data) - 24 {
+            return Err(std::io::Error::other("Windows returned an incomplete stream name"));
+        }
+        // SAFETY: the header is 24 bytes and length is bounded and even.
+        let name = unsafe { std::slice::from_raw_parts(data.as_ptr().add(3).cast::<u16>(), length / 2) };
+        Ok(!name.iter().copied().eq("::$DATA".encode_utf16()))
+    }
+
     /// Tests: whether the volume holding the open item can hold junctions and links
     /// (FILE_SUPPORTS_REPARSE_POINTS); None when that can't be read.
     #[cfg(test)]

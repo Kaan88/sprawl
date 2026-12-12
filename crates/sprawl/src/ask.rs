@@ -96,6 +96,10 @@ impl State {
         self.dialog_push(Pending { title: title.into(), text: text.into(), yes: None, danger: false, then: None, rich: None, input: None });
     }
 
+    pub(crate) fn tell_then(&mut self, title: &str, text: &str, then: impl FnOnce(&mut State) + 'static) {
+        self.dialog_push(Pending { title: title.into(), text: text.into(), yes: None, danger: false, then: Some(Box::new(then)), rich: None, input: None });
+    }
+
     /// A message laid out in XAML (`body`: elements, the namespaces are on the card).
     pub(crate) fn tell_rich(&mut self, title: &str, body: String) {
         self.dialog_push(Pending { title: title.into(), text: String::new(), yes: None, danger: false, then: None, rich: Some(body), input: None });
@@ -297,7 +301,7 @@ impl State {
         let Some(p) = self.dialogs.queue.pop_front() else { return };
         // the next question (or nothing) first, so a callback that asks again is queued after it
         self.dialog_show();
-        if yes {
+        if yes || p.yes.is_none() {
             if let Some(then) = p.then {
                 then(self);
             }

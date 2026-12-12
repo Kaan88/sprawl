@@ -61,6 +61,13 @@ pub enum Surface {
     Tree,
     Files,
     Search,
+    Other,
+}
+
+impl Surface {
+    pub(crate) fn can_overwrite(self) -> bool {
+        matches!(self, Self::Tree | Self::Files)
+    }
 }
 
 /// What the menu acts on.
@@ -175,7 +182,7 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     out.push(row(RowCmd::CopyPath, "Copy Path", '\u{E8C8}', glyph::COPY, true));
     out.push(Row { sep: true, ..row(RowCmd::MapHere, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, !search || primary_on_scan) });
     // folds the tree: only Tree View has folds (a list of files, or of results, has none)
-    out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, target.surface == Surface::Tree));
+    out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, matches!(target.surface, Surface::Tree | Surface::Other)));
     // copies the rows on screen of Tree View or File View; Search's results are not those
     out.push(row(RowCmd::CopyInfo, "Copy Name and Size", '\u{E16F}', glyph::COPY, !search));
     // the deletes of the scan's rows go through the manual Delete (deleting.rs); Search's rows
@@ -184,7 +191,7 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     let deletes = !target.is_other_place() && target.on_scan;
     out.push(Row { sep: true, hint: "Delete", ..row(RowCmd::Delete(false), "Delete (to Recycle Bin)", '\u{E74D}', glyph::DELETE, deletes) });
     out.push(Row { hint: "Shift+Delete", red: true, ..row(RowCmd::Delete(true), "Delete Permanently", '\u{E74D}', glyph::DELETE, deletes) });
-    out.push(Row { red: true, ..row(RowCmd::Overwrite, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, deletes && !search) });
+    out.push(Row { red: true, ..row(RowCmd::Overwrite, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, deletes && target.surface.can_overwrite()) });
     // Explorer's own menu: one row at a time, and as administrator only when allowed
     let any = !target.paths.is_empty() || target.search.as_ref().is_some_and(|s| !s.rows.is_empty());
     let windows = windows_allowed && sprawl_shell::shellmenu::unavailable(target.picked).is_none() && any;
@@ -268,13 +275,13 @@ mod tests {
 
     #[test]
     fn only_the_scans_rows_can_be_deleted_and_the_windows_menu_takes_one_row() {
-        for surface in [Surface::Tree, Surface::Files, Surface::Search] {
+        for surface in [Surface::Tree, Surface::Files, Surface::Search, Surface::Other] {
             for on_scan in [false, true] {
                 let all = rows(&Target { on_scan, ..target(surface, 1) }, true);
                 for r in &all {
                     if r.text.contains("Overwrite") {
                         assert_eq!(r.cmd, RowCmd::Overwrite);
-                        assert_eq!(r.enabled, on_scan && surface != Surface::Search);
+                        assert_eq!(r.enabled, on_scan && matches!(surface, Surface::Tree | Surface::Files));
                     } else if r.text.contains("elete") {
                         assert!(matches!(r.cmd, RowCmd::Delete(p) if p == r.text.contains("Permanently")), "{}", r.text);
                         assert_eq!(r.enabled, on_scan, "{}: only rows of the scan on screen", r.text);

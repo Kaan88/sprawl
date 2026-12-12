@@ -44,7 +44,7 @@ pub fn picker_name(d: &Drive) -> String {
 type VolumeIdentity = (u32, String);
 pub type LocalVolumes = std::collections::BTreeMap<String, Option<VolumeIdentity>>;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct VolumeStamp {
     pub root: String,
     pub identity: Option<VolumeIdentity>,

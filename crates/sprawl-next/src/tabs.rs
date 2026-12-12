@@ -382,6 +382,11 @@ pub trait Body {
         None
     }
 
+    /// Right-clicking a marked tile retains its group for Overwrite.
+    fn marked_tile_rows(&self, _node: usize) -> Option<(Arc<Tree>, DeleteRows)> {
+        None
+    }
+
     /// Clear the marked rows when a confirmed overwrite starts.
     fn clear_marks(&mut self) {}
 

@@ -2,7 +2,7 @@
 //! performs the overwrite and delete. Here we retain the confirmation's Keeps and exclusions,
 //! recheck the selected row's volume, and hand the affected branches to the window's rereads.
 
-use std::path::{Path, PathBuf};
+use std::{collections::HashSet, path::{Path, PathBuf}};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sprawl_advisor::{clean::Spare, overwrite};
@@ -23,7 +23,7 @@ pub(crate) struct Ask {
 
 pub(crate) trait Io: Send + Sync {
     fn verify(&self, row: &RowPath) -> Result<(), String>;
-    fn overwrite(&self, path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> overwrite::Outcome;
+    fn overwrite(&self, path: &Path, spare: &Spare, stop: &AtomicBool, check: &mut overwrite::Recheck<'_>, progress: &mut dyn FnMut(u64)) -> overwrite::Outcome;
 }
 
 pub(crate) struct Live;
@@ -33,8 +33,8 @@ impl Io for Live {
         row.verify(sprawl_shell::drives::volume_stamp)
     }
 
-    fn overwrite(&self, path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> overwrite::Outcome {
-        overwrite::run(path, spare, stop, progress)
+    fn overwrite(&self, path: &Path, spare: &Spare, stop: &AtomicBool, check: &mut overwrite::Recheck<'_>, progress: &mut dyn FnMut(u64)) -> overwrite::Outcome {
+        overwrite::run(path, spare, stop, check, progress)
     }
 }
 
@@ -42,7 +42,7 @@ impl Io for Live {
 pub(crate) struct Work {
     pub row: RowPath,
     /// Read the parent where possible, so a damaged file left under its random name is found.
-    pub reread: Option<(RowPath, bool)>,
+    pub reread: (RowPath, bool),
 }
 
 #[derive(Default)]
@@ -53,31 +53,39 @@ pub(crate) struct Change {
     pub uncertain: bool,
 }
 
-impl Change {
+#[derive(Default)]
+struct Changes {
+    change: Change,
+    targets: HashSet<RowPath>,
+    areas: HashSet<PathBuf>,
+}
+
+impl Changes {
     fn include(&mut self, work: Work, damaged: bool) {
         let path = work.row.named_path();
         let area = path.parent().unwrap_or(path);
-        if !self.areas.iter().any(|p| p == area) {
-            self.areas.push(area.to_path_buf());
+        if !self.areas.contains(area) {
+            self.areas.insert(area.to_path_buf());
+            self.change.areas.push(area.to_path_buf());
         }
-        match work.reread {
-            Some((branch, bounded)) => {
-                if !self.targets.contains(&branch) {
-                    self.targets.push(branch);
-                }
-                self.uncertain |= damaged && bounded;
-            }
-            None => self.uncertain = true,
+        let (branch, bounded) = work.reread;
+        if self.targets.insert(branch.clone()) {
+            self.change.targets.push(branch);
         }
+        self.change.uncertain |= damaged && bounded;
     }
+}
 
+impl Change {
     /// If the worker lost its result, every confirmed path could have changed.
     pub fn interrupted(scan: u64, work: Vec<Work>) -> Self {
-        let mut change = Self { scan, uncertain: true, ..Self::default() };
+        let mut changes = Changes::default();
         for target in work {
-            change.include(target, true);
+            changes.include(target, true);
         }
-        change
+        changes.change.scan = scan;
+        changes.change.uncertain = true;
+        changes.change
     }
 }
 
@@ -88,24 +96,20 @@ pub(crate) struct Finished {
     pub damaged: Vec<String>,
 }
 
-pub(crate) fn run(work: Vec<Work>, mut spare: Spare, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, io: &dyn Io, progress: &mut dyn FnMut(u64)) -> Finished {
+pub(crate) fn run(work: Vec<Work>, spare: Spare, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, io: &dyn Io, progress: &mut dyn FnMut(u64)) -> Finished {
     let mut finished = Finished::default();
+    let mut changes = Changes::default();
     let mut before = 0;
-    let mut kept = spare.keep.clone();
+    let mut protections = overwrite::Protections::new(spare.keep.clone(), skipped_at_confirmation);
     for target in work {
         let path = target.row.named_path();
         let result = (|| -> Result<overwrite::Outcome, String> {
             if stop.load(Ordering::Relaxed) {
                 return Err("the run was stopped".into());
             }
-            let skipped = fx.exclusions();
-            if sprawl_advisor::exclusions::intersects(path, &skipped) {
-                return Err("it contains or is inside a folder now skipped in Settings > Scanning".into());
-            }
-            fx.refresh_keeps(&mut kept)?;
-            spare.keep = kept.iter().chain(&skipped).chain(&skipped_at_confirmation).cloned().collect();
             io.verify(&target.row)?;
-            Ok(io.overwrite(path, &spare, stop, &mut |n| progress(before + n)))
+            let mut check = |item: &Path| protections.check_with(item, || fx.overwrite_exclusions(), |keep| fx.refresh_keeps(keep));
+            Ok(io.overwrite(path, &spare, stop, &mut check, &mut |n| progress(before + n)))
         })();
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -117,7 +121,10 @@ pub(crate) fn run(work: Vec<Work>, mut spare: Spare, skipped_at_confirmation: Ve
         before += outcome.bytes;
         finished.notes.extend(outcome.problems);
         if let Some(keep) = &outcome.first_kept_path {
-            finished.notes.push(md::spared_path_note(keep, &kept));
+            finished.notes.push(md::spared_path_note(keep, &protections.kept));
+        }
+        if outcome.stopped {
+            finished.notes.push(format!("{}: the run was stopped before this item finished", path.display()));
         }
         if outcome.more_problems > 0 {
             finished.notes.push(format!("and {} more were left alone", sprawl_shell::format::thousands(outcome.more_problems)));
@@ -129,8 +136,9 @@ pub(crate) fn run(work: Vec<Work>, mut spare: Spare, skipped_at_confirmation: Ve
             ));
         }
         progress(before);
-        finished.change.include(target, !outcome.damaged.is_empty());
+        changes.include(target, !outcome.damaged.is_empty());
         finished.damaged.extend(outcome.damaged);
     }
+    finished.change = changes.change;
     finished
 }

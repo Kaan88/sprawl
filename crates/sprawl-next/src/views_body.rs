@@ -339,6 +339,7 @@ pub trait Listing {
     fn leave(&mut self);
     /// What a Delete takes from the picks, with the tree they are nodes of.
     fn delete_rows(&self) -> Option<(Arc<Tree>, crate::tabs::DeleteRows)>;
+    fn is_marked(&self, node: usize) -> bool;
     fn clear_marks(&mut self);
     /// The commands only Tree View has: folding and the parent. None for another view.
     fn tree_command(&mut self, _cmd: ViewCmd, _area: Rect) -> Option<bool> {
@@ -439,6 +440,9 @@ macro_rules! listing {
             }
             fn delete_rows(&self) -> Option<(Arc<Tree>, crate::tabs::DeleteRows)> {
                 <$ty>::delete_rows(self)
+            }
+            fn is_marked(&self, node: usize) -> bool {
+                self.picks.marked().contains(&node)
             }
             fn clear_marks(&mut self) {
                 self.picks.clear_marks();
@@ -971,6 +975,10 @@ impl<V: Listing> Body for ViewBody<V> {
         // only the scan the view shows (one being prepared has no rows yet)
         self.shown.as_ref()?;
         self.view.delete_rows()
+    }
+
+    fn marked_tile_rows(&self, node: usize) -> Option<(Arc<Tree>, crate::tabs::DeleteRows)> {
+        self.view.is_marked(node).then(|| self.delete_rows()).flatten()
     }
 
     fn clear_marks(&mut self) {

@@ -255,10 +255,15 @@ fn read_now(path: &Path) -> Read {
 /// The row's containing branch, bounded by its own live scan root (including combined scans).
 /// A bounded read at the root cannot discover a sibling created by a shell extension.
 pub(crate) fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
-    let mut node = sprawl_advisor::find_path(tree, path)?;
+    let node = sprawl_advisor::find_path(tree, path)?;
     if tree.path_of(node) != path {
         return None;
     }
+    Some(indexed_target(tree, node, path))
+}
+
+/// A confirmed row already names its exact node, including its case on a case-sensitive drive.
+pub(crate) fn indexed_target(tree: &Tree, mut node: usize, path: &Path) -> (PathBuf, bool) {
     let mut root = ROOT;
     if tree.root_path == Path::new(sprawl_core::MULTIPLE) {
         while let Some(parent) = tree.nodes[node].parent {
@@ -271,7 +276,16 @@ pub(crate) fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> 
     }
     let target = shellmenu::rescan_target(path, &tree.path_of(root));
     let bounded = target == path;
-    Some((target, bounded))
+    (target, bounded)
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_reread_uses_the_exact_node_even_for_case_only_siblings() {
+    let tree = crate::listing::tests::tree_of(&[("data", 0, 0, true), ("Data", 0, 0, true), ("a.bin", 1, 8, false), ("a.bin", 2, 8, false)]);
+    let selected = tree.path_of(4);
+    assert!(shell_target(&tree, &selected).is_none(), "a case-folding search could not recover that row");
+    assert_eq!(indexed_target(&tree, 4, &selected), (tree.path_of(2), false));
 }
 
 impl Next {

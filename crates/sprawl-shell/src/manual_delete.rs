@@ -320,6 +320,10 @@ pub trait Effects: Send + Sync {
     fn exclusions(&self) -> Vec<PathBuf> {
         sprawl_advisor::exclusions::configured()
     }
+    /// The overwrite worker needs a checked read of the complete exclusion settings.
+    fn overwrite_exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(self.exclusions())
+    }
     /// The Keep list as saved now ([`sprawl_advisor::memory::refresh_keeps`]).
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         sprawl_advisor::memory::refresh_keeps(keep)
@@ -337,7 +341,11 @@ pub trait Effects: Send + Sync {
 /// The app's [`Effects`].
 pub struct Live;
 
-impl Effects for Live {}
+impl Effects for Live {
+    fn overwrite_exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        sprawl_advisor::exclusions::for_overwrite()
+    }
+}
 
 /// `p` as it is now: a fresh scan of it, `Some(None)` when it is gone, None when it couldn't
 /// be read.

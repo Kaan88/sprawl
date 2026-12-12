@@ -96,7 +96,10 @@ impl State {
             return;
         }
         let confirmed = self.advisor.memory.kept_paths();
-        let skipped_at_confirmation = sprawl_advisor::exclusions::configured();
+        let skipped_at_confirmation = match sprawl_advisor::exclusions::for_overwrite() {
+            Ok(paths) => paths,
+            Err(why) => { self.tell("Not overwritten", &why); return; }
+        };
         let since = self.active_began();
         let seen = self.active_tree().map(sprawl_advisor::clean::seen_in);
         let stop = Arc::new(AtomicBool::new(false));
@@ -112,34 +115,24 @@ impl State {
         std::thread::spawn(move || {
             let (mut results, mut notes, mut damaged) = (Vec::new(), Vec::new(), Vec::new());
             let mut before = 0u64;
-            let mut kept_seen = confirmed;
+            let mut protections = overwrite::Protections::new(confirmed.clone(), skipped_at_confirmation);
+            let spare = Spare { since: Some(since), keep: confirmed, seen, ..Spare::default() };
             for path in paths {
                 if stop.load(Ordering::Relaxed) {
                     notes.push(format!("{}: not overwritten, the run was stopped", path.display()));
                     continue;
                 }
-                let skipped = sprawl_advisor::exclusions::configured();
-                if sprawl_advisor::exclusions::intersects(&path, &skipped) {
-                    notes.push(format!("{}: not overwritten, it contains or is inside a folder now skipped in Settings > Scanning", path.display()));
-                    continue;
-                }
-                // a Keep added after the question must still count: an unreadable list stops it
-                if let Err(e) = sprawl_advisor::memory::refresh_keeps(&mut kept_seen) {
-                    notes.push(format!("{}: not overwritten, {e}", path.display()));
-                    continue;
-                }
-                let mut keep = kept_seen.clone();
-                keep.extend(skipped);
-                keep.extend(skipped_at_confirmation.iter().cloned());
-                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
-                let outcome = overwrite::run(&path, &spare, &stop, &mut |n| {
+                let outcome = overwrite::run(&path, &spare, &stop, &mut |item| protections.check(item), &mut |n| {
                     let _ = tx.send(DelMsg::Progress(before + n));
                 });
                 before += outcome.bytes;
                 damaged.extend(outcome.damaged);
                 notes.extend(outcome.problems);
                 if let Some(keep) = &outcome.first_kept_path {
-                    notes.push(crate::commands::spared_path_note(keep, &kept_seen));
+                    notes.push(crate::commands::spared_path_note(keep, &protections.kept));
+                }
+                if outcome.stopped {
+                    notes.push(format!("{}: the run was stopped before this item finished", path.display()));
                 }
                 if outcome.more_problems > 0 {
                     notes.push(format!("and {} more were left alone", outcome.more_problems));
