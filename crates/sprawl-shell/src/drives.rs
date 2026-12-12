@@ -90,30 +90,45 @@ fn local_identity(root: &str, name: &[u16]) -> Option<VolumeIdentity> {
 
 /// A live stamp only if the path resolves to the volume mounted at its drive letter.
 pub fn resolved_volume_stamp(path: &Path) -> Option<VolumeStamp> {
-    resolved_volume_stamp_on(path, None)
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_READ_ATTRIBUTES};
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0);
+    resolved_volume_stamp_with(path, |path| sprawl_core::local::volume_path(&options.open(path).ok()?).ok(), volume_stamp)
 }
 
-/// When a GUID has already been captured for a wipe, verify that the row and drive still
-/// resolve to that exact volume as well as checking the letter's current stamp.
-pub fn resolved_volume_stamp_on(path: &Path, expected: Option<&Path>) -> Option<VolumeStamp> {
+/// Before reviewing a wipe, the opened row must agree with its scan branch and with the
+/// drive letter. After capture, both handles must also agree with the exact approved GUID.
+pub fn wipe_volume_stamp(path: &Path, branch: u64, expected: Option<&Path>) -> Option<VolumeStamp> {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_READ_ATTRIBUTES};
 
     let mut options = OpenOptions::new();
     options.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0);
-    let before = if expected.is_some() { Some(volume_stamp(path)?) } else { None };
-    let now = resolved_volume_stamp_with(path, |path| {
+    wipe_volume_stamp_with(path, branch, expected, volume_stamp, |path| {
         let handle = options.open(path).ok()?;
-        let resolved = sprawl_core::local::volume_path(&handle).ok()?;
-        if let Some(expected) = expected {
-            let actual = resolved.components().next()?.as_os_str().to_str()?;
-            let wanted = expected.components().next()?.as_os_str().to_str()?;
-            let serial = sprawl_core::local::identity(&handle).ok()?.0;
-            if !actual.eq_ignore_ascii_case(wanted) || before.as_ref()?.identity.as_ref()?.0 != serial { return None; }
-        }
-        Some(resolved)
-    }, volume_stamp)?;
-    (expected.is_none() || before.as_ref() == Some(&now)).then_some(now)
+        Some((sprawl_core::local::volume_path(&handle).ok()?, sprawl_core::local::volume_id(&handle)?, sprawl_core::local::identity(&handle).ok()?.0))
+    })
+}
+
+fn wipe_volume_stamp_with(
+    path: &Path, branch: u64, expected: Option<&Path>,
+    mut stamp: impl FnMut(&Path) -> Option<VolumeStamp>,
+    mut open: impl FnMut(&Path) -> Option<(std::path::PathBuf, u64, u32)>,
+) -> Option<VolumeStamp> {
+    fn guid(path: &Path) -> Option<&str> { path.components().next()?.as_os_str().to_str() }
+    let before = stamp(path)?;
+    let serial = before.identity.as_ref()?.0;
+    let root = drive_root(path)?;
+    let (drive, drive_id, drive_serial) = open(Path::new(&root))?;
+    let (row, row_id, row_serial) = open(path)?;
+    let actual = guid(&drive)?;
+    if !actual.eq_ignore_ascii_case(guid(&row)?) || drive_id != branch || row_id != branch
+        || drive_serial != serial || row_serial != serial
+        || expected.is_some_and(|wanted| !guid(wanted).is_some_and(|wanted| actual.eq_ignore_ascii_case(wanted))) {
+        return None;
+    }
+    (stamp(path).as_ref() == Some(&before)).then_some(before)
 }
 
 fn resolved_volume_stamp_with(
@@ -263,6 +278,26 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_volume_comparison_rejects_a_different_branch_or_a_raced_guid() {
+        use std::path::PathBuf;
+        let root = Path::new(r"E:\");
+        let row = Path::new(r"E:\branch\row");
+        let a = PathBuf::from(r"\\?\Volume{00000000-0000-0000-0000-000000000001}\");
+        let b = PathBuf::from(r"\\?\Volume{00000000-0000-0000-0000-000000000002}\");
+        let stamp = |_: &Path| Some(VolumeStamp { root: r"E:\".into(), identity: Some((22, "same letter".into())), network: None });
+        let open = |path: &Path| {
+            assert!(path == root || path == row);
+            Some((if path == root { a.clone() } else { a.join(r"branch\row") }, 100, 22))
+        };
+        assert!(wipe_volume_stamp_with(row, 100, Some(&a), stamp, open).is_some());
+        assert!(wipe_volume_stamp_with(row, 99, Some(&a), stamp, open).is_none(), "the recorded branch has a different serial");
+        assert!(wipe_volume_stamp_with(row, 100, Some(&b), stamp, open).is_none(), "both handles must match the GUID from review");
+        assert!(wipe_volume_stamp_with(row, 100, None, stamp, |path| {
+            if path == row { Some((b.join("row"), 100, 22)) } else { open(path) }
+        }).is_none(), "a mounted branch is not the drive at the letter");
+    }
 
     #[test]
     fn local_volume_probes_include_removable_optical_and_ram_drives() {

@@ -49,14 +49,19 @@ pub struct Approval {
     pub recheck: Box<dyn FnOnce() -> Result<Worker, Refusal>>,
 }
 
+struct WipeRow {
+    row: RowPath,
+    branch: Option<u64>,
+}
+
 impl Approval {
     pub fn title(&self) -> String {
         format!("Wipe free space on {}?", self.letter)
     }
 
-    fn review(root: &Path, row: Option<&RowPath>) -> Result<Self, Refusal> {
+    fn review(root: &Path, row: Option<&WipeRow>) -> Result<Self, Refusal> {
         let data = overwrite::wipe_data_dir().map_err(Refusal::new)?;
-        let review = bind_row(row, drives::resolved_volume_stamp_on, || {
+        let review = bind_row(row, drives::wipe_volume_stamp, || {
             let review = overwrite::review_wipe(root).map_err(Refusal::new)?;
             let guid = review.volume_path().to_path_buf();
             Ok((review, guid))
@@ -66,21 +71,27 @@ impl Approval {
         let question = wiping_logic::wipe_question(&letter, &review, &plan);
         let recheck = Box::new(move || {
             checked_plan(&review, &data)?;
-            let worker: Worker = Box::new(move |stop, pin| overwrite::wipe_free_space_with_pin(&review, &data, stop, pin));
+            let worker: Worker = Box::new(move |stop, pin| {
+                let mount_cleanup = pin.mount_cleanup.clone();
+                overwrite::wipe_free_space_with_pin(&review, &data, stop, pin, mount_cleanup)
+            });
             Ok(worker)
         });
         Ok(Self { letter, question, recheck })
     }
 }
 
-fn bind_row<T>(row: Option<&RowPath>, mut probe: impl FnMut(&Path, Option<&Path>) -> Option<drives::VolumeStamp>, capture: impl FnOnce() -> Result<(T, PathBuf), Refusal>) -> Result<T, Refusal> {
-    if let Some(row) = row {
-        row.verify(|path| probe(path, None)).map_err(Refusal::new)?;
-    }
+fn bind_row<T>(row: Option<&WipeRow>, mut probe: impl FnMut(&Path, u64, Option<&Path>) -> Option<drives::VolumeStamp>, capture: impl FnOnce() -> Result<(T, PathBuf), Refusal>) -> Result<T, Refusal> {
+    let mut verify = |guid| {
+        if let Some(row) = row {
+            let serial = row.branch.ok_or_else(|| Refusal::new(crate::row_action::ROW_VOLUME_UNRECORDED.into()))?;
+            row.row.verify(|path| probe(path, serial, guid)).map_err(Refusal::new)?;
+        }
+        Ok(())
+    };
+    verify(None)?;
     let (review, guid) = capture()?;
-    if let Some(row) = row {
-        row.verify(|path| probe(path, Some(&guid))).map_err(Refusal::new)?;
-    }
+    verify(Some(&guid))?;
     Ok(review)
 }
 
@@ -112,7 +123,7 @@ impl Next {
         self.wipe_command_with(drives::drives, Approval::review);
     }
 
-    fn wipe_command_with(&mut self, drives: impl FnOnce() -> Vec<Drive>, review: impl FnOnce(&Path, Option<&RowPath>) -> Result<Approval, Refusal>) {
+    fn wipe_command_with(&mut self, drives: impl FnOnce() -> Vec<Drive>, review: impl FnOnce(&Path, Option<&WipeRow>) -> Result<Approval, Refusal>) {
         if self.page.deleting.modal() {
             return;
         }
@@ -122,7 +133,7 @@ impl Next {
             return;
         }
         let result = self.wipe_selected_row().and_then(|row| {
-            let root = drive_root(row.as_ref().map(RowPath::named_path), self.page.header.picked_root(), drives)?;
+            let root = drive_root(row.as_ref().map(|row| row.row.named_path()), self.page.header.picked_root(), drives)?;
             review(&root, row.as_ref())
         });
         match result {
@@ -139,11 +150,18 @@ impl Next {
         scene
     }
 
-    fn wipe_selected_row(&self) -> Result<Option<RowPath>, Refusal> {
+    fn wipe_selected_row(&self) -> Result<Option<WipeRow>, Refusal> {
         let p = &self.page;
         let selected = if p.on_search() {
-            if let Some(cursor) = p.cursor {
-                let node = p.hits.rows.get(cursor).filter(|_| p.live()).and_then(|&row| p.search_node(row));
+            if !p.picks.is_empty() || p.cursor.is_some() {
+                let rows = p.target_rows();
+                if !p.live() || (!p.picks.is_empty() && rows.len() != p.picks.len()) {
+                    return Err(Refusal::new("Search results changed. Select the result again before wiping.".into()));
+                }
+                if rows.len() > 1 {
+                    return Err(Refusal::new("Choose one Search result to identify the drive to wipe.".into()));
+                }
+                let node = rows.first().and_then(|&row| p.search_node(row));
                 let path = node.and_then(|n| p.shown_tree().map(|tree| tree.path_of(n)))
                     .ok_or_else(|| Refusal::new("Select a result from the current scan, or scan the drive you want to wipe.".into()))?;
                 Some(path)
@@ -154,7 +172,10 @@ impl Next {
         Ok(selected.or_else(|| {
             let tree = p.tree.as_ref()?;
             (tree.nodes.get(sprawl_core::ROOT)?.name != sprawl_core::MULTIPLE).then(|| tree.path_of(sprawl_core::ROOT))
-        }).map(|path| self.view_row_path(path)))
+        }).map(|path| {
+            let branch = p.tree.as_ref().and_then(|tree| tree.volume_of(&path));
+            WipeRow { row: self.view_row_path(path), branch }
+        }))
     }
 
     pub(crate) fn wipe_recovered(&mut self, found: WipeLeftovers) {
@@ -217,12 +238,16 @@ pub struct Run {
     pub result: mpsc::Receiver<Wiped>,
     pub cleanup: Weak<CleanupWake>,
     pub pending: Option<Result<Wiped, mpsc::TryRecvError>>,
+    pub mount_cleanup: overwrite::MountCleanup,
 }
 
-pub struct CleanupWake(Arc<dyn Fn() + Send + Sync>);
+pub struct CleanupWake {
+    wake: Arc<dyn Fn() + Send + Sync>,
+    mount_cleanup: overwrite::MountCleanup,
+}
 
 impl Drop for CleanupWake {
-    fn drop(&mut self) { (self.0)(); }
+    fn drop(&mut self) { (self.wake)(); }
 }
 
 impl Run {
@@ -231,7 +256,8 @@ impl Run {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (tx, result) = mpsc::channel();
-        let pin = Arc::new(CleanupWake(wake.clone()));
+        let mount_cleanup = overwrite::MountCleanup::default();
+        let pin = Arc::new(CleanupWake { wake: wake.clone(), mount_cleanup: mount_cleanup.clone() });
         let cleanup = Arc::downgrade(&pin);
         std::thread::Builder::new().name("free-space wipe".into()).spawn(move || {
             if let Ok(wiped) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&flag, pin.clone()))) {
@@ -241,7 +267,7 @@ impl Run {
             drop(pin);
             wake();
         }).map_err(|e| Refusal::new(format!("Sprawl couldn't start the wipe worker ({e}). Nothing was wiped.")))?;
-        Ok(Self { letter: approval.letter, stop, close_after: false, result, cleanup, pending: None })
+        Ok(Self { letter: approval.letter, stop, close_after: false, result, cleanup, pending: None, mount_cleanup })
     }
 
     pub fn title(&self) -> String {

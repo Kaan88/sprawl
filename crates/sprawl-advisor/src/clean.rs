@@ -1024,13 +1024,15 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
         Action::Tool { command } if crate::remedies::is_shrink(action) => {
             // The attachment signal only authorizes recovery for the very path in this command.
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
-                // said at the next start if this Sprawl ends before the disk is detached
                 #[cfg(not(test))]
-                let recorded = crate::remedies::shrink_begins(path);
-                tool(command, stop, &mut o);
-                recover_shrink(path, &mut o, |out| tool(&crate::remedies::detach_command(path), &AtomicBool::new(false), out));
-                #[cfg(not(test))]
-                crate::remedies::shrink_ended(path, shrink_record_done(&o, recorded));
+                run_recorded_shrink(path, &mut o, || crate::remedies::prepare_shrink(path), |out, pins| {
+                    tool_with(command, stop, out, &[], pins.clone());
+                    recover_shrink(path, out, |recovery| {
+                        tool_with(&crate::remedies::detach_command(path), &AtomicBool::new(false), recovery, &[], pins);
+                    });
+                });
+                #[cfg(test)]
+                o.problem(path, "a shrink in tests needs a fixture record and tool");
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }
@@ -1087,6 +1089,26 @@ fn shrink_record_done(o: &Outcome, recorded_before: bool) -> bool {
         Some(ShrinkAttachment::Detached) => true,
         None => !recorded_before && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed,
         Some(_) => false,
+    }
+}
+
+fn run_recorded_shrink(path: &Path, out: &mut Outcome,
+    prepare: impl FnOnce() -> std::io::Result<crate::remedies::ShrinkRun>,
+    run: impl FnOnce(&mut Outcome, ToolPins),
+) {
+    use std::sync::Arc;
+    let record = match prepare() {
+        Ok(record) => Arc::new(record),
+        Err(error) => {
+            out.problem(path, format!("shrink did not start because Sprawl couldn't save its recovery record ({error})"));
+            return;
+        }
+    };
+    run(out, ToolPins::hold(record.clone()));
+    if shrink_record_done(out, record.recorded_before) {
+        if let Err(error) = Arc::into_inner(record).map_or(Ok(()), crate::remedies::ShrinkRun::retire) {
+            out.notes.push(format!("Sprawl couldn't clear its shrink recovery record ({error})."));
+        }
     }
 }
 
@@ -4340,6 +4362,7 @@ fn encoded(s: &str) -> String {
 /// A built-in tool command, by Windows PowerShell without a window, from System32 (so no tool
 /// reads settings from the folder Sprawl started in); its last lines of output are kept. The
 /// tool and anything it starts run in a job, so Stop (or closing Sprawl) ends all of them.
+#[cfg(test)]
 fn tool(command: &str, stop: &AtomicBool, o: &mut Outcome) {
     tool_with(command, stop, o, &[], ToolPins::default());
 }
@@ -4535,7 +4558,7 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
     o.output = lines[lines.len().saturating_sub(12)..].to_vec();
     if o.timed_out {
         let allowed = limit_words(limit.as_secs());
-        let ended = if end.unconfirmed { "; Windows hasn't confirmed it ended" } else { " and was ended" };
+        let ended = if end.unconfirmed { "" } else { " and was ended" };
         o.problem(path, format!("ran past the {allowed} Sprawl allows{ended}"));
     }
     if let Status::Exited(c) = end.status {
@@ -4547,6 +4570,39 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfirmed_timeout_records_the_limit_without_a_stale_end_status() {
+        let mut out = Outcome::default();
+        let end = tool_job::End {
+            status: tool_job::Status::TimedOut, unconfirmed: true, interrupted: true, problems: Vec::new(), truncated: false,
+        };
+        finish_tool("cipher", &mut out, Duration::from_secs(7 * 86_400), end, Vec::new(), false);
+        assert!(out.timed_out && out.tool_unconfirmed);
+        assert_eq!(out.problems, ["cipher: ran past the 7 days Sprawl allows"]);
+    }
+
+    #[test]
+    fn shrink_tool_requires_a_durable_unlocked_recovery_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-durable").unwrap();
+        let record = dir.path().join("shrink-attached.txt");
+        let disk = dir.path().join("fixture.vhdx");
+        std::fs::write(&record, disk.to_str().unwrap()).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&record).unwrap();
+        let mut refused = Outcome::default();
+        run_recorded_shrink(&disk, &mut refused, || crate::remedies::prepare_shrink_at(&record, &disk),
+            |_, _| panic!("a failed record must prevent launch"));
+        assert!(refused.problems[0].contains("couldn't save its recovery record"));
+        drop(held);
+        let mut finished = Outcome::default();
+        run_recorded_shrink(&disk, &mut finished, || crate::remedies::prepare_shrink_at(&record, &disk), |o, _| {
+            assert!(record.is_file());
+            assert!(crate::remedies::prepare_shrink_at(&record, &disk).is_err());
+            o.shrink_attachment = Some(ShrinkAttachment::Detached);
+        });
+        assert!(finished.problems.is_empty() && !record.exists());
+    }
 
     #[test]
     fn a_tools_limit_is_said_as_it_was_with_singular_and_plural() {

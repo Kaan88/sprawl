@@ -192,7 +192,7 @@ fn clean_completion_and_uncertain_worker_outcomes_are_reported() {
         }
         drop(tx);
         let stop = Arc::new(AtomicBool::new(false));
-        n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: stop.clone(), close_after: false, result, cleanup: Weak::new(), pending: None });
+        n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: stop.clone(), close_after: false, result, cleanup: Weak::new(), pending: None, mount_cleanup: Default::default() });
         if close_after {
             assert!(n.delete_hold_close(&mut |_, _, _| true));
             assert!(stop.load(Ordering::Relaxed));
@@ -250,18 +250,42 @@ fn startup_sweeps_before_inspection_and_sealed_runs_touch_nothing() {
 #[test]
 fn a_scan_needs_its_original_stamp_and_the_captured_guid() {
     let stamp = drives::VolumeStamp { root: r"E:\".into(), identity: Some((1, "original".into())), network: None };
-    let row = RowPath::new(r"E:\folder\file".into(), Some(stamp.clone()));
+    let row = WipeRow { row: RowPath::new(r"E:\folder\file".into(), Some(stamp.clone())), branch: Some(42) };
     let new_disk = drives::VolumeStamp { identity: Some((2, "replacement".into())), ..stamp.clone() };
-    let rejected = bind_row::<()>(Some(&row), |_, _| Some(new_disk.clone()), || panic!("a stale scan cannot capture a wipe"));
+    let rejected = bind_row::<()>(Some(&row), |_, serial, _| {
+        assert_eq!(serial, 42);
+        Some(new_disk.clone())
+    }, || panic!("a stale scan cannot capture a wipe"));
     assert!(rejected.is_err());
     let guid = PathBuf::from(r"\\?\Volume{00000000-0000-0000-0000-000000000001}\");
-    let crossed = bind_row(Some(&row), |_, expected| {
+    let crossed = bind_row(Some(&row), |_, _, expected| {
         if expected.is_none() { return Some(stamp.clone()); }
         assert_eq!(expected, Some(guid.as_path()));
         None
     }, || Ok(((), guid.clone())));
     assert!(crossed.is_err(), "a bind to the wrong GUID must fail even after the first stamp matched");
-    assert!(bind_row(Some(&row), |_, _| Some(stamp.clone()), || Ok(((), guid))).is_ok());
+    assert!(bind_row(Some(&row), |_, _, _| Some(stamp.clone()), || Ok(((), guid))).is_ok());
+}
+
+#[test]
+fn wipe_uses_the_row_branch_serial_from_a_reread() {
+    struct Selected(PathBuf);
+    impl crate::tabs::Body for Selected {
+        fn primary_path(&self) -> Option<PathBuf> { Some(self.0.clone()) }
+        fn paint(&mut self, _: &mut mdshared_ui::gfx::Painter, _: mdshared_ui::gfx::Rect, _: &crate::tabs::Frame) {}
+    }
+    let mut n = window();
+    let temp = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-wipe-reread").unwrap();
+    let mut tree = sprawl_core::scan_std(temp.path(), |_| {}).unwrap();
+    tree.root_path = r"E:\scanned".into();
+    tree.volumes = vec![(tree.root_path.clone(), 10), (r"E:\scanned\branch".into(), 20)];
+    n.page.tree = Some(Arc::new(tree));
+    n.page.tab = crate::page::TREE_TAB;
+    n.page.slots[crate::page::TREE_TAB] = crate::tabs::Slot::built(Selected(r"E:\scanned\branch\row".into()));
+    n.wipe_command_with(|| vec![drive(r"E:\", 3)], |_, row| {
+        assert_eq!(row.unwrap().branch, Some(20));
+        Err(Refusal::new("fixture".into()))
+    });
 }
 
 #[test]
@@ -269,6 +293,7 @@ fn a_search_result_from_another_place_cannot_fall_back_to_the_scan() {
     let mut n = window();
     let temp = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-wipe-search").unwrap();
     std::fs::write(temp.path().join("needle.txt"), b"fixture").unwrap();
+    std::fs::write(temp.path().join("needle-two.txt"), b"fixture").unwrap();
     let mut tree = sprawl_core::scan_std(temp.path(), |_| {}).unwrap();
     tree.root_path = r"F:\other".into();
     let mut external = crate::find::of_scan(Arc::new(tree.clone()));
@@ -285,14 +310,25 @@ fn a_search_result_from_another_place_cannot_fall_back_to_the_scan() {
     assert!(n.page.live());
     n.wipe_command_with(|| panic!("the external selection must not use a fallback drive"), |_, _| panic!("reviewed a different drive"));
     assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text.contains("current scan")));
+    n.page.cursor = None;
+    n.page.picks.insert(n.page.hits.rows[0]);
+    n.wipe_command_with(|| panic!("an external checked row must not fall back"), |_, _| panic!("reviewed the fallback drive"));
+    assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text.contains("current scan")));
+    n.page.picks.insert((u32::MAX, 0));
+    n.wipe_command_with(|| panic!("a stale checked row must not fall back"), |_, _| panic!("reviewed a stale row"));
+    assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text.contains("results changed")));
+    n.page.picks.remove(&(u32::MAX, 0));
+    n.page.picks.insert(n.page.hits.rows[1]);
+    n.wipe_command_with(|| panic!("multiple checked rows must not fall back"), |_, _| panic!("reviewed an ambiguous selection"));
+    assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text.contains("Choose one Search result")));
 }
 
 #[test]
 fn a_pending_cipher_job_keeps_write_commands_blocked_until_its_pin_is_released() {
     let mut n = window();
     let (tx, result) = mpsc::channel();
-    let pin = Arc::new(CleanupWake(Arc::new(|| {})));
-    n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Arc::downgrade(&pin), pending: None });
+    let pin = Arc::new(CleanupWake { wake: Arc::new(|| {}), mount_cleanup: Default::default() });
+    n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Arc::downgrade(&pin), pending: None, mount_cleanup: Default::default() });
     tx.send(Wiped { outcome: Outcome { tool_unconfirmed: true, ..Default::default() }, ok: false, left_before_start: false, scratch_left: None }).unwrap();
     assert!(!n.delete_background());
     assert!(n.page.deleting.card() && n.update_busy());
@@ -321,11 +357,25 @@ fn csv_and_wipe_refuse_each_other_and_restart_names_the_wipe() {
     n.export.take().unwrap().join().unwrap();
 
     let (_tx, result) = mpsc::channel();
-    n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: false, result, cleanup: Weak::new(), pending: None });
+    n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: false, result, cleanup: Weak::new(), pending: None, mount_cleanup: Default::default() });
     assert!(matches!(n.export_scope(), Err(EXPORT_BUSY)));
     let dir = OwnedDir::create_in(&std::env::temp_dir(), "sprawl-wipe-no-export").unwrap();
     n.export_file_types(dir.path(), "fixture");
     assert_eq!(n.page.said.as_deref(), Some(EXPORT_BUSY));
     assert!(!n.restart_admin(0));
     assert_eq!(n.page.said.as_deref(), Some(RESTART_BUSY));
+}
+
+#[test]
+fn a_wipe_on_its_own_blocks_begin_scan() {
+    let mut n = window();
+    let source = || crate::Source::Folder(r"E:\fixture".into());
+    assert!(n.page.slots.iter().all(|slot| !slot.file_op_running()));
+    assert!(n.begin_scan(source()).is_none());
+    assert!(n.page.said.is_none(), "a window without a host cannot start a scan");
+
+    let (_keep_open, result) = mpsc::channel();
+    n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: false, result, cleanup: Weak::new(), pending: None, mount_cleanup: Default::default() });
+    assert!(n.begin_scan(source()).is_none());
+    assert_eq!(n.page.said.as_deref(), Some(crate::advisor_page::WHY_SCAN_BUSY));
 }

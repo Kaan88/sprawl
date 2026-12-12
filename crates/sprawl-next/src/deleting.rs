@@ -498,7 +498,11 @@ impl Deleting {
             self.foot = Some(run.title());
             return Polled { redraw: true, ..Polled::default() };
         }
-        let result = run.pending.take().unwrap();
+        let mut result = run.pending.take().unwrap();
+        let late_mount = run.mount_cleanup.take_note();
+        if let (Ok(wiped), Some(note)) = (&mut result, &late_mount) {
+            wiped.outcome.notes.push(note.clone());
+        }
         let close = run.close_after;
         self.wipe = None;
         self.foot = Some(String::new());
@@ -506,7 +510,10 @@ impl Deleting {
             Ok(wiped) if !close || wiping_logic::says_before_closing(&wiped) => wiping_logic::wipe_words_after_cleanup(&wiped),
             Err(_) => (
                 "Free space wipe ended unexpectedly",
-                "The wipe worker stopped without reporting the result. Check the drive after Windows has stopped cipher and inspect any EFSTMPWP folder it left behind.".into(),
+                [
+                    "The wipe worker stopped without reporting the result. Check the drive after Windows has stopped cipher and inspect any EFSTMPWP folder it left behind.",
+                    late_mount.as_deref().unwrap_or(""),
+                ].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n\n"),
             ),
             _ => return Polled { redraw: true, close: true, ..Polled::default() },
         };

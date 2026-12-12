@@ -1345,7 +1345,12 @@ impl SettingsPage {
                     other => other,
                 }
             }
-            Hit::Discard => Outcome::Quit,
+            Hit::Discard => {
+                self.closing = false;
+                self.draft.cancel();
+                self.looks_changed();
+                Outcome::Quit
+            }
             Hit::Stay => self.stay(),
             Hit::Theme(ThemeHit::Preset(i)) => self.pick_preset(i),
             Hit::Theme(ThemeHit::Copy) => self.copy_theme(),
@@ -3092,8 +3097,11 @@ mod tests {
         let discard = r.page.button_rect("discard");
         assert_eq!(r.click(discard), Outcome::Quit);
         assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal"));
+        assert!(!r.page.draft.dirty());
+        assert_eq!(r.page.ask_close(), Outcome::Quit, "the delayed window close needs no second decision");
         // Save and close: written, then the window closes
-        r.page.ask_close();
+        r.toggle("decimal");
+        assert_eq!(r.page.ask_close(), Outcome::Redraw);
         r.draw();
         let save = r.page.button_rect("close-save");
         assert_eq!(r.click(save), Outcome::Quit);

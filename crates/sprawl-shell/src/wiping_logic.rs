@@ -298,7 +298,8 @@ fn wipe_result_words(w: &sprawl_advisor::overwrite::Wiped, confirmed: bool) -> (
     let mut title = "Free space wiped";
     let mut words = if o.tool_unconfirmed && confirmed {
         title = "Free space wipe ended after a delay";
-        "Windows has confirmed that cipher stopped. Check the drive for any temporary files listed below. The free space may be partly overwritten.".to_string()
+        let end = if o.timed_out { "The wipe ran out of time. " } else { "" };
+        format!("{end}Windows has confirmed that cipher stopped. Check the drive for any temporary files listed below. The free space may be partly overwritten.")
     } else if o.tool_unconfirmed {
         title = "Free space wipe: end not confirmed";
         if o.stopped {
@@ -353,6 +354,15 @@ pub fn in_cloud_folder(path: &Path) -> bool {
 mod tests {
     use super::*;
     use sprawl_advisor::{clean::Outcome, overwrite::Wiped};
+
+    #[test]
+    fn a_confirmed_delayed_timeout_reports_both_the_timeout_and_the_end() {
+        let wipe = Wiped { outcome: Outcome { timed_out: true, tool_unconfirmed: true, ..Default::default() },
+            ok: false, left_before_start: false, scratch_left: None };
+        let (_, body) = wipe_words_after_cleanup(&wipe);
+        assert!(body.contains("ran out of time") && body.contains("Windows has confirmed that cipher stopped"));
+        assert!(!body.contains("may still be running"));
+    }
 
     #[test]
     fn a_scratch_acknowledgement_requires_both_volume_and_entry_identity() {

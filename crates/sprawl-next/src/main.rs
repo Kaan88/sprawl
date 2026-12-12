@@ -9691,7 +9691,7 @@ mod tests {
             let (tx, result) = std::sync::mpsc::channel();
             let outcome = sprawl_advisor::clean::Outcome { notes: note.map(str::to_owned).into_iter().collect(), ..Default::default() };
             tx.send(sprawl_advisor::overwrite::Wiped { outcome, ok: true, left_before_start: false, scratch_left: None }).unwrap();
-            n.page.deleting.wipe = Some(wiping::Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Default::default(), pending: None });
+            n.page.deleting.wipe = Some(wiping::Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Default::default(), pending: None, mount_cleanup: Default::default() });
             let mut asked = false;
             let mut review = |_: &mut Next, out| {
                 assert_eq!(out, settings_page::Outcome::Redraw);

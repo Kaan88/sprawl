@@ -96,19 +96,21 @@ fn teardown(attempts: usize, mut quiet: impl FnMut() -> io::Result<bool>, mut te
     false
 }
 
-// Unconfirmed jobs are quarantined with their pins, even if Windows keeps denying accounting
-// or a retry thread can't be created. Recovery is bounded; later launches try again before
-// starting a new tool. The last job handle is still kill-on-close at process exit.
-static CLEANUP: Mutex<Vec<Lease>> = Mutex::new(Vec::new());
+// Unconfirmed jobs keep their pins until Windows confirms termination. The last job
+// handle is still kill-on-close at process exit.
+struct Cleanup { pending: Vec<Lease>, retrying: bool }
+static CLEANUP: Mutex<Cleanup> = Mutex::new(Cleanup { pending: Vec::new(), retrying: false });
 
 fn reap(pending: &mut Vec<Lease>, mut confirm: impl FnMut(&Lease) -> bool) -> bool {
     pending.retain(|lease| !confirm(lease));
     pending.is_empty()
 }
 
-fn reap_pending(problems: &mut Vec<String>) -> bool {
-    let mut pending = CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
-    reap(&mut pending, |lease| teardown(1, || lease.quiet(), || lease.job.terminate(), || {}, problems))
+fn reap_pending(problems: &mut Vec<String>, background: bool) -> bool {
+    let mut cleanup = CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = reap(&mut cleanup.pending, |lease| teardown(1, || lease.quiet(), || lease.job.terminate(), || {}, problems));
+    if empty && background { cleanup.retrying = false; }
+    empty
 }
 
 fn log_cleanup(problem: &str) {
@@ -117,18 +119,37 @@ fn log_cleanup(problem: &str) {
 }
 
 fn defer(lease: Lease) {
-    CLEANUP.lock().unwrap_or_else(|e| e.into_inner()).push(lease);
+    {
+        let mut cleanup = CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+        cleanup.pending.push(lease);
+        if cleanup.retrying { return; }
+        cleanup.retrying = true;
+    }
     if let Err(e) = std::thread::Builder::new().name("tool-job-cleanup".into()).spawn(|| {
         let mut errors = Vec::new();
-        for _ in 0..40 {
-            if reap_pending(&mut errors) { break; }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        for error in errors { log_cleanup(&error); }
+        wait_for_cleanup(|| {
+            let seen = errors.len();
+            let empty = reap_pending(&mut errors, true);
+            for error in &errors[seen..] { log_cleanup(error); }
+            empty
+        }, || std::thread::sleep(Duration::from_millis(100)));
     }) {
         // Still owned by CLEANUP; never release the protections because spawning failed.
+        CLEANUP.lock().unwrap_or_else(|e| e.into_inner()).retrying = false;
         log_cleanup(&format!("couldn't start cleanup retry: {e}"));
     }
+}
+
+fn wait_for_cleanup(mut reap: impl FnMut() -> bool, mut pause: impl FnMut()) {
+    while !reap() { pause(); }
+}
+
+#[cfg(test)]
+#[test]
+fn background_cleanup_reaps_jobs_that_settle_after_the_old_retry_limit() {
+    let polls = std::cell::Cell::new(0);
+    wait_for_cleanup(|| polls.get() >= 45, || polls.set(polls.get() + 1));
+    assert_eq!(polls.get(), 45);
 }
 
 struct Attributes<'a> { _buf: Vec<usize>, list: LPPROC_THREAD_ATTRIBUTE_LIST, _backing: [&'a [HANDLE]; 2] }
@@ -218,7 +239,7 @@ impl Running {
 
     fn start_job(app: &Path, args: &str, cwd: &Path, env: &[u16], pins: Pins, share: &[&std::fs::File], stderr: Stderr) -> io::Result<Self> {
         let mut problems = Vec::new();
-        if !reap_pending(&mut problems) {
+        if !reap_pending(&mut problems, false) {
             return Err(io::Error::other(format!("an earlier tool hasn't been confirmed stopped; protections are still held{}",
                 if problems.is_empty() { String::new() } else { format!(" ({})", problems.join("; ")) })));
         }
