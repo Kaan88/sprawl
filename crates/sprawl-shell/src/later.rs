@@ -2,10 +2,10 @@
 //! it uses these, so the
 //! version and the phrasing change in one place.
 
-/// "<what> <verb> in Sprawl 2.1." (the only place the version is written)
+/// "<what> <verb> in a later version."
 macro_rules! returns_in {
     ($what:literal, $verb:literal) => {
-        concat!($what, " ", $verb, " in Sprawl 2.1.")
+        concat!($what, " ", $verb, " in a later version.")
     };
 }
 
@@ -27,8 +27,8 @@ mod tests {
 
     #[test]
     fn the_notes_name_the_same_release_in_the_same_words() {
-        assert_eq!(AI, "AI returns in Sprawl 2.1.");
-        assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
-        assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");
+        assert_eq!(AI, "AI returns in a later version.");
+        assert_eq!(COMMUNITY, "Community downloads return in a later version.");
+        assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in a later version.");
     }
 }
