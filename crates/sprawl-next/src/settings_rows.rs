@@ -160,8 +160,9 @@ fn help_of(p: &Pref) -> String {
         "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
         "snapshot_cap_mb" => "Checked at each save; newest scans are kept.".into(),
         "tuneKeepFull" => p.help.into(),
-        // 2.0 has no alerts: the saved choice stays, and the row says when they return
-        "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan" => sprawl_shell::later::ALERTS_KEPT.into(),
+        "alertLow" => "Checks fixed drives every four hours and warns at most once a week per drive.".into(),
+        "alertGrowth" => "Uses recent scans in History. Keep scan history to include new scans.".into(),
+        "alertDailyScan" => "Saves folder sizes from your user folder at low priority.".into(),
         "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
         _ => String::new(),
     }
@@ -169,11 +170,49 @@ fn help_of(p: &Pref) -> String {
 
 #[cfg(test)]
 #[test]
-fn alert_rows_and_the_mcp_row_carry_the_2_1_note_under_them() {
+fn alert_rows_explain_what_the_checks_read() {
     let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
-    for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
-        assert_eq!(help(key), sprawl_shell::later::ALERTS_KEPT, "{key}");
+    assert!(help("alertLow").contains("fixed drives"));
+    assert!(help("alertGrowth").contains("recent scans in History"));
+    assert!(help("alertDailyScan").contains("at low priority"));
+}
+
+#[cfg(test)]
+#[test]
+fn settings_displays_the_deferred_provider_web_and_community_choices_from_setup() {
+    use crate::settings_data::{Env, Store, WIZARD_PROVIDER};
+    use sprawl_shell::settings::Settings;
+    let mut settings = Settings::default();
+    settings.remember(WIZARD_PROVIDER, "open-ai");
+    settings.remember("aiWebLookup", "1");
+    settings.remember("communityFetch", "1");
+    let draft = Draft::new(settings, Env::default(), Store::Never);
+    let mut rows = build(&draft, Sec::Ai, None, 0);
+    rows.refresh(&draft, true);
+    assert_eq!(rows.form.value(rows.id_of("ai").unwrap()), Some(Value::Choice(4)));
+    for key in ["aiWebLookup", "communityFetch"] {
+        let id = rows.id_of(key).unwrap();
+        assert_eq!(rows.form.value(id), Some(Value::Bool(true)));
+        assert!(rows.form.disabled_reason(id).is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_wizard_renders_the_full_privacy_recycle_bin_and_network_disclosures() {
+    let d = Draft::for_setup(Default::default(), Default::default(), crate::settings_data::Store::Never);
+    let painted_text = |section| {
+        build_setup(&d, section, 0).form.rows().iter().filter_map(|row| match row {
+            Row::Toggle { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let cleaning = painted_text(5);
+    for key in ["privacyCleaners", "recycleOwn"] {
+        assert!(cleaning.iter().any(|label| label == prefs::get(key).unwrap().help));
+    }
+    assert!(painted_text(1).iter().any(|label| label.contains("may read small text files") && label.contains("request log")));
+    assert!(painted_text(0).iter().any(|label| label.contains("Ctrl+Shift+S") && label.contains("nothing else that sends data")));
 }
 
 #[cfg(test)]
@@ -279,7 +318,7 @@ impl<'a> Rows<'a> {
     /// The row of a setting of the draft by its kind.
     fn pref(&mut self, p: &'static Pref) {
         let v = self.d.get(p.key).to_string();
-        let help = help_of(p);
+        let help = if self.d.setup { String::new() } else { help_of(p) };
         let label = Self::label_of(p);
         let label = label.as_str();
         let id = match &p.kind {
@@ -568,6 +607,11 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
+        if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
+            if let Some(status) = d.env.alert_task.status() {
+                r.describe(name, status);
+            }
+        }
     }
     finish(r, only, true, sec != Sec::Ai)
 }
@@ -579,7 +623,7 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
     rows.header(if step == 0 { "Welcome to Sprawl" } else { title });
     rows.paragraph(subtitle);
     if step == 0 {
-        rows.paragraph("These choices are optional. You can change them later in Settings. Once you finish or skip setup, Sprawl checks GitHub for a newer version. You can turn that off in Network. Recent searches are kept on this PC. You can turn that off in Scanning and search.");
+        rows.paragraph("A few choices before you start, all optional, and each one is in Settings (Ctrl+Shift+S) too. Once setup is finished or skipped, Sprawl looks on GitHub for a newer version (Network turns that off); nothing else that sends data is on unless you choose it. Recent searches are kept on this PC; Scanning and search turns that off.");
         for (title, _, subtitle, _) in &prefs::WIZARD[1..] {
             rows.paragraph(&format!("{title} · {subtitle}"));
         }
@@ -595,7 +639,8 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
                 let labels: Vec<_> = Provider::ALL.iter().map(|p| p.label()).collect();
                 let id = rows.add(Slot::Pref(WIZARD_PROVIDER), |id| Row::choice(id, "Provider", &labels, d.index(WIZARD_PROVIDER)));
                 rows.mark(id, Mark::Dropdown);
-                rows.paragraph("Sprawl saves these choices for when AI returns. An active provider can receive file and folder paths and may read small text files. You approve each cleanup.");
+                rows.paragraph("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup. See Logs and integrations for the request log.");
+                rows.paragraph("Sprawl saves these choices for when provider setup and the request log return.");
                 if wizard_logic::provider_at(d.index(WIZARD_PROVIDER)) == Provider::Codex {
                     rows.paragraph(sprawl_advisor::llm::codex::RISK);
                 }
@@ -609,7 +654,7 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
                 }
                 rows.custom(pref);
             }
-            _ => rows.pref(pref),
+            _ => rows.setup_pref(pref),
         }
         rows.key = None;
     }
@@ -618,14 +663,25 @@ pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
     }
     if keys.contains(&"snapshots") {
         rows.header("Disk space alerts");
-        rows.paragraph("Sprawl saves these choices for when alert scheduling returns.");
+        if let Some(status) = d.env.alert_task.status() {
+            rows.paragraph(status);
+        }
         for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
-            rows.pref(prefs::get(key).expect("alert preference"));
+            rows.setup_pref(prefs::get(key).expect("alert preference"));
         }
     }
     let mut built = finish(rows, None, false, false);
     built.refresh(d, false);
     built
+}
+
+impl Rows<'_> {
+    fn setup_pref(&mut self, pref: &'static Pref) {
+        self.pref(pref);
+        if !pref.help.is_empty() {
+            self.paragraph(pref.help);
+        }
+    }
 }
 
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
@@ -683,6 +739,13 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn set_alert_status(&mut self, status: &str) {
+        for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
+            status.clone_into(text);
+            self.form.describe_group(group, text.clone());
+        }
+    }
+
     /// A form opens with the keyboard on its first control, which would show a text field as
     /// being typed in. The page opens with it nowhere: the first control is disabled for a
     /// moment (the keyboard leaves a row that stops being a control) and enabled again.

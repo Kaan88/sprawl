@@ -19,6 +19,7 @@ enum Action {
     Back,
     Next,
     Skip,
+    Dismiss,
 }
 
 #[derive(Default)]
@@ -99,6 +100,8 @@ pub(crate) struct Wizard {
     rows: Built,
     buttons: Buttons,
     note: Option<String>,
+    save_failed: bool,
+    loading: Option<u64>,
     /// If the settings writer is still busy, only its reply may finish this attempt.
     saving: Option<Completion>,
 }
@@ -112,7 +115,7 @@ struct Completion {
 impl Wizard {
     fn new(draft: Draft) -> Self {
         let rows = settings_rows::build_setup(&draft, 0, 0);
-        Self { draft, step: 0, drive_page: 0, rows, buttons: Buttons::default(), note: None, saving: None }
+        Self { draft, step: 0, drive_page: 0, rows, buttons: Buttons::default(), note: None, save_failed: false, loading: None, saving: None }
     }
 
     pub(crate) fn set_drives(&mut self, drives: Vec<(String, String)>) {
@@ -140,6 +143,11 @@ impl Wizard {
         self.note = None;
         self.rebuild();
         true
+    }
+
+    fn save_failed(&mut self, why: String) {
+        self.save_failed = true;
+        self.note = Some(why);
     }
 
     fn change(&mut self, id: u32, value: Value) {
@@ -193,15 +201,26 @@ impl Wizard {
                     }
                     return None;
                 }
-                if self.buttons.focus.is_some() && matches!(name, KeyName::Enter | KeyName::Space) {
-                    return (!key.repeat).then_some(self.buttons.focus).flatten();
+                if let Some(action) = self.buttons.focus {
+                    return match name {
+                        KeyName::Enter | KeyName::Space if !key.repeat => Some(action),
+                        KeyName::Escape if !key.repeat => Some(if self.save_failed { Action::Dismiss } else { Action::Skip }),
+                        _ => None,
+                    };
                 }
                 let out = form.key_with_repeat(name, key.mods, None, key.repeat);
                 if out == Outcome::Unused || self.rows.slots.iter().all(|s| *s == Slot::Plain) {
                     match name {
-                        KeyName::Escape if !key.repeat => return Some(Action::Skip),
-                        KeyName::Enter if !key.repeat => return Some(Action::Next),
-                        KeyName::Tab => { self.buttons.tab(backwards); }
+                        KeyName::Escape if !key.repeat => return Some(if self.save_failed { Action::Dismiss } else { Action::Skip }),
+                        KeyName::Enter if !key.repeat && self.loading.is_none() => return Some(Action::Next),
+                        KeyName::Tab if self.buttons.tab(backwards) => {
+                            if let Some(id) = form.focus_id() {
+                                // Inline forms leave focus on their last row at a Tab boundary.
+                                // Use the same inert-row focus reset as the Settings forms.
+                                form.set_disabled(id, Some("Focus moved to the wizard buttons".into()));
+                                form.set_disabled(id, None);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -231,7 +250,8 @@ impl Wizard {
     }
 
     pub(crate) fn paint(&mut self, p: &mut Painter, page: &Page, view: &View) {
-        let window = Rect::new(0.0, 0.0, view.w, view.h);
+        let title_h = mdshared_ui::chrome::TITLE_H;
+        let window = Rect::new(0.0, title_h, view.w, view.h - title_h);
         let w = window.w.min(724.0) - 32.0;
         let h = (window.h - 48.0).min(610.0);
         let card = Rect::new(window.cx() - w / 2.0, window.cy() - h / 2.0, w, h);
@@ -242,17 +262,22 @@ impl Wizard {
         let title = format!("Step {} of {}", self.step + 1, WIZARD.len());
         p.text(Face::Semibold, 13.0, inner.x, inner.y + 8.0, &title, page.pal.text, inner.w);
         let mut top = inner.y + 25.0;
-        if let Some(note) = &self.note {
+        if let Some(note) = self.note.as_deref().or(self.loading.map(|_| "Reading your saved choices...")) {
             top += p.paragraph_wrapped(Face::Ui, 13.0, inner.x, top, inner.w, note, page.pal.text, Wrap::Anywhere) + 8.0;
         }
         let footer = Rect::new(inner.x, inner.bottom() - 28.0, inner.w, 30.0);
         let body = Rect::new(inner.x, top, inner.w, (footer.y - top - 10.0).max(1.0));
         let next = wizard_logic::step_action(self.step, WIZARD.len());
         let mut labels = vec![(Action::Skip, "Skip setup")];
+        if self.save_failed {
+            labels.insert(0, (Action::Dismiss, "Continue without saving"));
+        }
         if wizard_logic::step_back_enabled(self.step) {
             labels.push((Action::Back, "Back"));
         }
-        labels.push((Action::Next, next));
+        if self.loading.is_none() {
+            labels.push((Action::Next, next));
+        }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
         self.rows.form.draw(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none());
     }
@@ -268,30 +293,97 @@ impl Wizard {
 #[derive(Default)]
 pub(crate) struct Offer {
     buttons: Buttons,
-    tabbed: bool,
+    card: Rect,
+    pressed: Option<Button>,
+    saving: bool,
+    note: Option<String>,
+    save_failed: bool,
 }
 
 impl Offer {
     pub(crate) fn paint(&mut self, p: &mut Painter, page: &Page, view: &View) {
-        let card = Rect::new(view.w - 393.0, view.h - 171.0, 372.0, 128.0);
+        let height = if self.note.is_some() { 178.0 } else { 128.0 };
+        let card = Rect::new(view.w - 393.0, view.h - height - 43.0, 372.0, height);
+        self.card = card;
         p.shadow(card, 8.0, page.dark);
         p.frame(card, 8.0, page.pal.popup, page.pal.line);
         let inner = card.inset(14.0);
         p.text(Face::Semibold, 14.0, inner.x, inner.y + 9.0, "Set up Sprawl?", page.pal.text, inner.w);
         p.paragraph_wrapped(Face::Ui, 13.0, inner.x, inner.y + 24.0, inner.w,
-            "Set up AI, faster scans as administrator, and scan history. All are optional.", page.pal.muted, Wrap::Anywhere);
+            self.note.as_deref().unwrap_or("An AI to explain unknown folders, faster scans as administrator, and history to see what grows. All optional."), page.pal.muted, Wrap::Anywhere);
         let footer = Rect::new(inner.x, inner.bottom() - 27.0, inner.w, 28.0);
-        self.buttons.paint(p, page, footer, &[(Action::Skip, "Not now"), (Action::Next, "Set up")], true);
+        let mut labels = vec![(Action::Skip, "Not now"), (Action::Next, "Set up")];
+        if self.save_failed {
+            labels.insert(0, (Action::Dismiss, "Continue without saving"));
+        }
+        self.buttons.paint(p, page, footer, &labels, !self.saving);
     }
 
     pub(crate) fn cancel_press(&mut self) {
         self.buttons.cancel();
+        self.pressed = None;
+    }
+
+    fn event(&mut self, event: &Event) -> (bool, Option<Action>) {
+        match event {
+            Event::Key(key) if !self.saving && !key.repeat && !key.mods.ctrl && !key.mods.alt => match key.name {
+                Some(KeyName::Tab) => return (self.buttons.tab(key.mods.shift), None),
+                Some(KeyName::Enter | KeyName::Space) if self.buttons.focus.is_some() => return (true, self.buttons.focus),
+                Some(KeyName::Escape) if self.buttons.focus.is_some() => {
+                    return (true, Some(if self.save_failed { Action::Dismiss } else { Action::Skip }));
+                }
+                _ => {}
+            },
+            Event::Press { x, y, button, .. } if self.card.contains(*x, *y) => {
+                self.pressed = Some(*button);
+                let _ = self.buttons.pointer(event);
+                return (true, None);
+            }
+            Event::Release { button, .. } if self.pressed == Some(*button) => {
+                self.pressed = None;
+                let (_, action) = self.buttons.pointer(event);
+                return (true, action.filter(|_| !self.saving));
+            }
+            _ => {}
+        }
+        self.buttons.pointer(event)
+    }
+}
+
+pub(crate) struct ProfileChoices {
+    ai: sprawl_advisor::config::AiConfig,
+    community: Option<bool>,
+}
+
+impl ProfileChoices {
+    fn read() -> Self {
+        Self {
+            ai: sprawl_advisor::config::AiConfig::load_checked().unwrap_or_default(),
+            community: sprawl_advisor::memory::Memory::load_app().ok().map(|memory| !memory.community_off),
+        }
     }
 }
 
 impl Next {
     pub(crate) fn setup_done(&self) -> bool {
         self.page.settings.bool(WIZARD_DONE) == Some(true)
+    }
+
+    fn setup_save_pending(&self) -> bool {
+        self.setup_wizard.as_ref().is_some_and(|wizard| wizard.saving.is_some())
+            || self.setup_offer.as_ref().is_some_and(|offer| offer.saving)
+    }
+
+    pub(crate) fn hold_setup_close(&mut self) -> bool {
+        if self.setup_save_pending() {
+            self.setup_close_requested = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn take_setup_close(&mut self) -> bool {
+        !self.setup_save_pending() && std::mem::take(&mut self.setup_close_requested)
     }
 
     fn setup_available(&self) -> bool {
@@ -321,12 +413,27 @@ impl Next {
             drives: settings_host::fixed(&self.page),
             menu: self.explorer_menu,
             explorer: (self.explorer_menu.installed)(),
-            ai: sprawl_advisor::config::AiConfig::load_checked().unwrap_or_default(),
-            community: sprawl_advisor::memory::Memory::load_app().ok().map(|memory| !memory.community_off),
+            alert_task: self.alert_task.clone(),
             ..Env::default()
         };
         self.begin_setup(env);
+        self.read_setup_choices(ProfileChoices::read);
         true
+    }
+
+    fn read_setup_choices(&mut self, read: impl FnOnce() -> ProfileChoices + Send + 'static) {
+        let Some(post) = self.post.clone() else { return };
+        let Some(wizard) = &mut self.setup_wizard else { return };
+        self.setup_read_id += 1;
+        let id = self.setup_read_id;
+        wizard.loading = Some(id);
+        std::thread::spawn(move || post.send(Msg::SetupChoices(id, read())));
+    }
+
+    pub(crate) fn take_setup_choices(&mut self, id: u64, choices: ProfileChoices) {
+        let Some(wizard) = self.setup_wizard.as_mut().filter(|wizard| wizard.loading == Some(id)) else { return };
+        wizard.loading = None;
+        wizard.draft.load_setup_choices(choices.ai, choices.community);
     }
 
     fn begin_setup(&mut self, env: Env) {
@@ -343,16 +450,17 @@ impl Next {
     }
 
     pub(crate) fn setup_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if let Some(wizard) = &mut self.setup_wizard {
+        if self.setup_wizard.is_some() {
+            if self.modal_caption_event(cx, event) {
+                return true;
+            }
+            let wizard = self.setup_wizard.as_mut().expect("wizard owns the modal input");
             match event {
-                Event::CloseRequested if wizard.saving.is_some() => return true,
                 Event::CloseRequested => self.close_window(cx),
                 Event::Theme { .. } | Event::Contrast(_) | Event::Resize { .. } => return false,
                 _ => {
                     if let Some(action) = wizard.event(event, self.mods, self.pointer) {
-                        if !wizard.navigate(action) {
-                            self.commit_setup(&view_of(cx), action == Action::Next, false);
-                        }
+                        self.setup_action(&view_of(cx), action, cx.now(), |due| cx.timer_at("search-reads", due));
                     }
                     cx.request_redraw_all();
                 }
@@ -364,29 +472,33 @@ impl Next {
         }
         let Some(offer) = &mut self.setup_offer else { return false };
         let hovered = offer.buttons.hover;
-        let (used, action) = match event {
-            Event::Key(key) if key.name == Some(KeyName::Tab) && !key.repeat && (!offer.tabbed || offer.buttons.focus.is_some()) => {
-                offer.tabbed = true;
-                let _ = offer.buttons.tab(key.mods.shift);
-                (true, None)
-            }
-            Event::Key(key) if offer.buttons.focus.is_some() && !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Space | KeyName::Escape)) => {
-                (true, if key.name == Some(KeyName::Escape) { Some(Action::Skip) } else { offer.buttons.focus })
-            }
-            _ => offer.buttons.pointer(event),
-        };
-        if used || hovered != offer.buttons.hover {
+        let focused = offer.buttons.focus;
+        let (used, action) = offer.event(event);
+        if used || hovered != offer.buttons.hover || focused != offer.buttons.focus {
             cx.request_redraw_all();
         }
         match action {
             Some(Action::Next) => { self.open_setup(); }
             Some(Action::Skip) => {
-                self.begin_setup(Env::default());
-                self.commit_setup(&view_of(cx), false, true);
+                let mut draft = Draft::for_setup(self.page.settings.clone(), Env::default(), settings_host::store_for(self.saves));
+                draft.writer = self.draft_writer();
+                self.skip_offer(&view_of(cx), draft);
             }
+            Some(Action::Dismiss) => self.dismiss_setup(),
             _ => {}
         }
         used
+    }
+
+    fn setup_action(&mut self, view: &View, action: Action, now: std::time::Instant, arm: impl FnOnce(std::time::Instant)) {
+        if action == Action::Dismiss {
+            self.dismiss_setup();
+        } else if self.setup_wizard.as_mut().is_some_and(|wizard| !wizard.navigate(action)) {
+            self.commit_setup(view, action == Action::Next, false);
+            if self.setup_wizard.is_none() {
+                self.arm_search_reads(now, arm);
+            }
+        }
     }
 
     fn commit_setup(&mut self, view: &View, finish: bool, from_offer: bool) {
@@ -402,23 +514,59 @@ impl Next {
                 wizard.saving = Some(completion);
                 wizard.note = Some("Sprawl is still saving your settings.".into());
             }
-            Err(WriteError::Failed(why)) => wizard.note = Some(why),
+            Err(WriteError::Failed(why)) => wizard.save_failed(why),
         }
     }
 
+    fn skip_offer(&mut self, view: &View, mut draft: Draft) {
+        match draft.save_setup(false) {
+            Ok(keys) => self.setup_saved(view, &draft.settings, &keys, draft.save_sequence(), Completion { from_offer: true, explorer: None }),
+            Err(WriteError::Waiting(_)) => {
+                if let Some(offer) = &mut self.setup_offer {
+                    offer.saving = true;
+                    offer.note = Some("Sprawl is still saving your settings.".into());
+                }
+            }
+            Err(WriteError::Failed(why)) => self.offer_save_failed(why),
+        }
+    }
+
+    fn offer_save_failed(&mut self, why: String) {
+        if let Some(offer) = &mut self.setup_offer {
+            offer.save_failed = true;
+            offer.saving = false;
+            offer.note = Some(why);
+        }
+    }
+
+    fn dismiss_setup(&mut self) {
+        self.setup_wizard = None;
+        self.setup_offer = None;
+        self.page.said = Some(if self.setup_done() {
+            "You can reopen Setup Wizard from Options."
+        } else {
+            "Setup will be offered the next time you start Sprawl."
+        }.into());
+    }
+
     fn setup_saved(&mut self, view: &View, settings: &Settings, keys: &[&'static str], sequence: u64, completion: Completion) {
-        let wizard = self.setup_wizard.take().expect("setup save has a draft");
+        let wizard = self.setup_wizard.take();
+        self.setup_offer = None;
         self.settings_applied.extend(keys.iter().map(|&key| (key, sequence)));
         if keys.contains(&"searchDrivesOn") {
             self.scope_applied = self.scope_revision();
         }
         self.apply_saved_settings(view, settings, keys);
-        if completion.explorer.is_some() {
-            self.page.set_explorer_menu(wizard.draft.env.explorer);
+        if let Some(wizard) = wizard.filter(|_| !completion.from_offer) {
+            if completion.explorer.is_some() {
+                self.page.set_explorer_menu(wizard.draft.env.explorer);
+            }
+            let notes: Vec<_> = wizard.draft.unapplied.iter().map(String::as_str).chain(wizard.draft.alert_warning).collect();
+            if !notes.is_empty() {
+                self.page.said = Some(notes.join(". "));
+            }
         }
-        if !wizard.draft.unapplied.is_empty() {
-            self.page.said = Some(wizard.draft.unapplied.join(". "));
-        } else if completion.from_offer {
+        if completion.from_offer {
             self.page.said = Some("You can set things up any time under Options > Setup Wizard.".into());
         }
     }
@@ -427,7 +575,12 @@ impl Next {
         if !attempt.keys().any(|key| key == WIZARD_DONE) {
             return false;
         }
+        if self.setup_offer.as_ref().is_some_and(|offer| offer.saving) {
+            self.setup_saved(view, written, &[WIZARD_DONE], attempt.sequence, Completion { from_offer: true, explorer: None });
+            return true;
+        }
         if let Some((wizard, completion)) = self.setup_wizard.as_mut().and_then(|wizard| wizard.saving.take().map(|completion| (wizard, completion))) {
+            wizard.draft.alert_warning = attempt.alert_warning;
             if let Some(want) = completion.explorer {
                 wizard.draft.apply_explorer(want);
             }
@@ -447,7 +600,9 @@ impl Next {
         if let Some(wizard) = &mut self.setup_wizard {
             wizard.draft.save_finished(attempt);
             wizard.saving = None;
-            wizard.note = Some(why.into());
+            wizard.save_failed(why.into());
+        } else {
+            self.offer_save_failed(why.into());
         }
         true
     }
@@ -530,8 +685,8 @@ mod tests {
         assert!(!window.setup_on_first_frame());
         window.setup_after_scan();
         assert!(window.setup_offer.is_some());
-        fixture(&mut window, &path);
-        window.commit_setup(&VIEW, false, true);
+        let draft = Draft::for_setup(Settings::default(), Env::default(), Store::File(path.clone()));
+        window.skip_offer(&VIEW, draft);
         assert!(window.setup_done() && window.setup_offer.is_none() && window.setup_wizard.is_none());
         assert!(window.page.said.as_deref().unwrap().contains("Options > Setup Wizard"));
         assert_eq!(Settings::load_from(&path).bool(WIZARD_DONE), Some(true));
@@ -728,11 +883,175 @@ mod tests {
         }));
         window.commit_setup(&VIEW, true, false);
         assert!(window.setup_wizard.as_ref().unwrap().saving.is_some());
+        assert!(window.hold_setup_close());
+        assert!(!window.take_setup_close());
         assert!(!window.setup_done() && menu_fake::calls().is_empty());
         let (mut settings, attempt) = rx.try_recv().unwrap();
         settings.save_to(&path).unwrap();
         assert!(window.late_setup_saved(&VIEW, &attempt, &settings, None));
         assert!(window.setup_done() && window.setup_wizard.is_none());
+        assert!(window.take_setup_close());
+        assert!(!window.take_setup_close());
         assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+    }
+
+    #[test]
+    fn failed_setup_can_be_dismissed_for_the_session_without_releasing_updates() {
+        for finish in [true, false] {
+            let dir = temp();
+            let path = dir.path().join("Sprawl/settings.ini");
+            let mut n = window(Settings::default());
+            let wizard = fixture(&mut n, &path);
+            wizard.draft.writer = Some(Box::new(|_, _| Err(WriteError::Failed("Profile refused the write.".into()))));
+            n.commit_setup(&VIEW, finish, false);
+            let wizard = n.setup_wizard.as_mut().unwrap();
+            assert_eq!(wizard.event(&key(KeyName::Escape), Mods::default(), (0.0, 0.0)), Some(Action::Dismiss));
+            n.setup_action(&VIEW, Action::Dismiss, std::time::Instant::now(), |_| panic!("no search armed"));
+            assert!(n.setup_wizard.is_none() && !n.setup_on_first_frame() && !n.setup_done() && !n.update_auto());
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn failed_not_now_leaves_the_offer_and_set_up_uses_the_real_explorer_state() {
+        let mut n = window(Settings::default());
+        n.setup_after_scan();
+        let mut draft = Draft::for_setup(Settings::default(), Env::default(), Store::Real);
+        draft.writer = Some(Box::new(|_, _| Err(WriteError::Failed("Profile refused the write.".into()))));
+        n.skip_offer(&VIEW, draft);
+        assert!(n.setup_wizard.is_none() && n.setup_offer.as_ref().unwrap().save_failed);
+        menu_fake::reset(true, true);
+        n.explorer_menu = menu_fake::IO;
+        assert!(n.open_setup());
+        assert!(n.setup_wizard.as_ref().unwrap().draft.on("oExplorer"));
+        assert_eq!(menu_fake::calls(), ["installed"]);
+    }
+
+    #[test]
+    fn arrows_cannot_edit_a_retained_form_row_while_the_footer_owns_focus() {
+        let n = window(Settings::default());
+        let mut wizard = Wizard::new(Draft::for_setup(Settings::default(), Env::default(), Store::Never));
+        wizard.step = 3;
+        wizard.rebuild();
+        paint(&mut wizard, &n.page);
+        let id = wizard.rows.id_of("oAlwaysAdmin").unwrap();
+        assert!(wizard.rows.form.focus_row(id));
+        wizard.rows.form.key(&KeyName::Char('q'), Mods::default(), None);
+        let mut tab = key(KeyName::Tab);
+        if let Event::Key(k) = &mut tab { k.mods.shift = true; }
+        wizard.event(&tab, Mods::default(), (0.0, 0.0));
+        assert_eq!(wizard.buttons.focus, Some(Action::Next));
+        assert!(wizard.rows.form.focus_id().is_none());
+        wizard.event(&key(KeyName::Right), Mods::default(), (0.0, 0.0));
+        assert!(!wizard.draft.on("oAlwaysAdmin"));
+    }
+
+    #[test]
+    fn finishing_setup_arms_the_search_read_timer() {
+        let dir = temp();
+        let path = dir.path().join("Sprawl/settings.ini");
+        let mut n = window(Settings::default());
+        let (post, _messages) = std::sync::mpsc::channel();
+        n.post = Some(crate::Poster::Test(post));
+        n.page.tab = crate::page::SEARCH_TAB;
+        n.page.header.set_drives(vec![sprawl_shell::drives::Drive { root: r"D:\".into(), label: "Fixture".into(), kind: 3 }], None);
+        n.drive_fixtures.insert(r"D:\".into(), dir.path().into());
+        let wizard = fixture(&mut n, &path);
+        wizard.step = WIZARD.len() - 1;
+        wizard.draft.set("searchDrivesOn", r"D:\");
+        let now = std::time::Instant::now();
+        let mut due = None;
+        n.setup_action(&VIEW, Action::Next, now, |at| due = Some(at));
+        assert!(n.setup_done());
+        assert!(n.page.more.is_reading());
+        assert_eq!(due, Some(now + std::time::Duration::from_millis(150)));
+    }
+
+    #[test]
+    fn the_wizard_caption_accepts_close_on_release_without_skipping_setup() {
+        use crate::settings_host::ModalCaption;
+        let mut n = window(Settings::default());
+        assert!(n.open_setup());
+        let x = crate::page::caption(VIEW.w, crate::WinButton::Close).cx();
+        let y = 10.0;
+        assert_eq!(n.modal_caption_input(VIEW.w, &Event::Press { x, y, button: Button::Left, clicks: 1 }), Some(ModalCaption::Redraw));
+        assert_eq!(n.modal_caption_input(VIEW.w, &Event::Release { x, y, button: Button::Left }), Some(ModalCaption::Close));
+        assert!(!n.setup_done());
+    }
+
+    fn offer_fixture() -> Offer {
+        Offer { card: Rect::new(100.0, 100.0, 350.0, 170.0), buttons: Buttons {
+            hits: vec![(Rect::new(200.0, 220.0, 80.0, 28.0), Action::Skip), (Rect::new(288.0, 220.0, 80.0, 28.0), Action::Next)],
+            ..Buttons::default()
+        }, ..Offer::default() }
+    }
+
+    #[test]
+    fn the_offer_owns_background_clicks_and_their_release() {
+        let mut offer = offer_fixture();
+        for button in [Button::Left, Button::Right] {
+            assert_eq!(offer.event(&Event::Press { x: 120.0, y: 120.0, button, clicks: 1 }), (true, None));
+            assert_eq!(offer.event(&Event::Release { x: 50.0, y: 120.0, button }), (true, None));
+            assert_eq!(offer.event(&Event::Press { x: 50.0, y: 120.0, button, clicks: 1 }), (false, None));
+            assert_eq!(offer.event(&Event::Release { x: 120.0, y: 120.0, button }), (false, None));
+        }
+    }
+
+    #[test]
+    fn tab_can_leave_and_reenter_the_first_scan_offer() {
+        let mut offer = offer_fixture();
+        let tab = key(KeyName::Tab);
+        for focus in [Some(Action::Skip), Some(Action::Next), None, Some(Action::Skip)] {
+            assert_eq!(offer.event(&tab).0, focus.is_some());
+            assert_eq!(offer.buttons.focus, focus);
+        }
+    }
+
+    #[test]
+    fn profile_choices_load_off_the_window_thread_and_old_replies_are_ignored() {
+        let mut n = window(Settings::default());
+        let (sender, inbox) = std::sync::mpsc::channel();
+        n.post = Some(crate::Poster::Test(sender));
+        n.begin_setup(Env::default());
+        let (release, worker) = std::sync::mpsc::channel();
+        n.read_setup_choices(move || {
+            worker.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            ProfileChoices { ai: sprawl_advisor::config::AiConfig { provider: sprawl_advisor::config::Provider::Codex, ..Default::default() }, community: Some(true) }
+        });
+        let wizard = n.setup_wizard.as_mut().unwrap();
+        assert!(wizard.loading.is_some());
+        assert_eq!(wizard.event(&key(KeyName::Enter), Mods::default(), (0.0, 0.0)), None);
+        release.send(()).unwrap();
+        let Msg::SetupChoices(id, choices) = inbox.recv_timeout(std::time::Duration::from_secs(5)).unwrap() else { panic!("wizard choices") };
+        n.take_setup_choices(id - 1, ProfileChoices { ai: Default::default(), community: Some(false) });
+        assert_eq!(n.setup_wizard.as_ref().unwrap().loading, Some(id));
+        n.take_setup_choices(id, choices);
+        let wizard = n.setup_wizard.as_ref().unwrap();
+        assert!(wizard.loading.is_none() && wizard.draft.on("communityFetch"));
+        assert_eq!(wizard_logic::provider_at(wizard.draft.index(WIZARD_PROVIDER)), sprawl_advisor::config::Provider::Codex);
+    }
+
+    #[test]
+    fn finish_uses_the_reviewed_alert_scheduler_after_writing_the_profile() {
+        let dir = temp();
+        let path = dir.path().join("Sprawl/settings.ini");
+        let mut n = window(Settings::default());
+        let (reply, calls) = std::sync::mpsc::channel();
+        let saved = path.clone();
+        n.alert_task = crate::alert_task::Task::fixture(move |on| {
+            assert_eq!(Settings::load_from(&saved).bool("alertLow"), Some(true));
+            reply.send(on).unwrap();
+            false
+        });
+        let actual = path.clone();
+        let writer = n.draft_writer_with(move |settings| settings.save_unstamped_to(&actual), std::time::Duration::from_secs(5));
+        let wizard = fixture(&mut n, &path);
+        wizard.draft.writer = writer;
+        wizard.draft.set("alertLow", "1");
+        assert!(calls.try_recv().is_err());
+        n.commit_setup(&VIEW, true, false);
+        assert_eq!(calls.try_recv(), Ok(true));
+        assert!(n.setup_done());
+        assert!(n.page.said.as_deref().unwrap().contains("couldn't schedule"));
     }
 }

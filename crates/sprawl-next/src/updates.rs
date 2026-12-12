@@ -45,6 +45,7 @@ pub(crate) enum Answer {
 pub(crate) type Look = Arc<dyn Fn() -> Result<Option<Avail>, String> + Send + Sync>;
 
 pub(crate) struct Updater {
+    pub(crate) network_settings: Option<Arc<dyn Fn() -> crate::Settings + Send + Sync>>,
     pub(crate) schedule: logic::Schedule,
     /// The first look's turn has come (the first frame is on screen).
     started: bool,
@@ -92,6 +93,7 @@ pub(crate) struct Updater {
 impl Default for Updater {
     fn default() -> Updater {
         Updater {
+            network_settings: None,
             schedule: logic::Schedule::default(),
             started: false,
             running: false,
@@ -160,6 +162,10 @@ impl Next {
         self.page.settings.offline() || sprawl_advisor::offline()
     }
 
+    pub(crate) fn update_dispatch_offline(&self) -> bool {
+        self.update_offline() || self.updater.network_settings.as_ref().is_some_and(|read| read().offline())
+    }
+
     /// Automatic checks wait for setup and respect the saved Network choices.
     pub(crate) fn update_auto(&self) -> bool {
         logic::auto_allowed(self.setup_done()) && self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
@@ -215,11 +221,17 @@ impl Next {
             return;
         }
         if manual {
-            if self.update_offline() {
+            if self.update_dispatch_offline() {
                 self.page.said = Some(logic::manual_failed_words(sprawl_advisor::OFFLINE_MSG));
                 return;
             }
             self.page.said = Some(logic::LOOKING.into());
+        } else if self.updater.network_settings.as_ref().is_some_and(|read| {
+            let settings = read();
+            !logic::auto_allowed(settings.bool(crate::settings_data::WIZARD_DONE) == Some(true))
+                || settings.offline() || !settings.bool("oUpdates").unwrap_or(true)
+        }) {
+            return;
         }
         if self.updater.running {
             // a look is out already (the automatic one at start): the user's ask is its
@@ -249,7 +261,7 @@ impl Next {
         if self.updater.applying || self.updater.running || self.updater.working {
             return;
         }
-        if !self.update_may_change() || self.update_offline() {
+        if !self.update_may_change() || self.update_dispatch_offline() {
             self.page.said = Some(ALL_USERS_NOT_HERE.into());
             return;
         }

@@ -195,6 +195,10 @@ impl Next {
             return Effect::None;
         }
         let Some(a) = self.updater.avail.clone() else { return Effect::None };
+        if self.update_dispatch_offline() {
+            self.update_say(sprawl_advisor::OFFLINE_MSG);
+            return Effect::None;
+        }
         let m = self.updater.machine.clone();
         match (m.elevation)() {
             // nothing is written while elevated: a copy as the user takes it over
@@ -245,13 +249,20 @@ impl Next {
         self.updater.applying = true;
         self.updater.working = true;
         let cleaning = self.updater.cleaning.take();
+        let network_settings = self.updater.network_settings.clone();
         std::thread::spawn(move || {
             // the start's clean-up of an earlier update's leftovers is done first
             if let Some(c) = cleaning {
                 let _ = c.join();
             }
             let progress = post.clone();
-            let r = logic::guarded(|| apply::stage(&a, &dir, &mut |url, max| (m.fetch)(url, max), &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
+            let mut fetch = |url: &str, max| {
+                if network_settings.as_ref().is_some_and(|read| read().offline()) {
+                    return Err(sprawl_advisor::OFFLINE_MSG.into());
+                }
+                (m.fetch)(url, max)
+            };
+            let r = logic::guarded(|| apply::stage(&a, &dir, &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
             post.send(Msg::Update(match r {
                 Ok(staged) => Answer::Staged(a.version.clone(), staged),
                 Err(e) => Answer::ApplyFailed(e),
@@ -262,18 +273,30 @@ impl Next {
 
     /// Download and check Setup on a worker.
     pub(crate) fn update_start_setup(&mut self, a: Avail) {
+        if self.update_dispatch_offline() {
+            self.update_say(sprawl_advisor::OFFLINE_MSG);
+            self.updater.all_users = false;
+            return;
+        }
         let Some(post) = self.post.clone() else { return };
         self.updater.applying = true;
         self.updater.working = true;
         let m = self.updater.machine.clone();
         let cleaning = self.updater.cleaning.take();
+        let network_settings = self.updater.network_settings.clone();
         std::thread::spawn(move || {
             // the start's clean-up of old Setup downloads is done first: it could take this one
             if let Some(c) = cleaning {
                 let _ = c.join();
             }
             let progress = post.clone();
-            let r = logic::guarded(|| apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut |url, max| (m.fetch)(url, max), &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
+            let mut fetch = |url: &str, max| {
+                if network_settings.as_ref().is_some_and(|read| read().offline()) {
+                    return Err(sprawl_advisor::OFFLINE_MSG.into());
+                }
+                (m.fetch)(url, max)
+            };
+            let r = logic::guarded(|| apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut fetch, &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
             post.send(Msg::Update(match r {
                 Ok(held) => Answer::SetupReady(held),
                 Err(e) => Answer::ApplyFailed(e),

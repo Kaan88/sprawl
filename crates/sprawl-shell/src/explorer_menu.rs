@@ -18,7 +18,8 @@
 //! [`Hive`] so tests run against a fake one and never touch the registry.
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -100,13 +101,53 @@ fn this_exe() -> Option<String> {
     std::env::current_exe().ok().map(|p| p.display().to_string())
 }
 
+struct MenuTurn(HANDLE);
+
+impl MenuTurn {
+    fn take(name: &str, wait_ms: u32) -> Option<Self> {
+        let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.ok()?;
+        if matches!(unsafe { WaitForSingleObject(handle, wait_ms) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            Some(Self(handle))
+        } else {
+            unsafe { let _ = CloseHandle(handle); }
+            None
+        }
+    }
+
+    fn account_name() -> Option<String> {
+        let sid = sprawl_core::identity::account_sid().ok()?;
+        Some(format!("Global\\Sprawl.ExplorerMenu.{sid}"))
+    }
+}
+
+impl Drop for MenuTurn {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Serialize the old install's menu snapshot, uninstall and restore with menu changes.
+/// The removal thread can wait for a short write, and can restore recursively on the same thread.
+pub fn with_install_cleanup<T>(remove: impl FnOnce() -> T) -> Option<T> {
+    with_turn(&MenuTurn::account_name()?, 3000, remove)
+}
+
+fn with_turn<T>(name: &str, wait_ms: u32, change: impl FnOnce() -> T) -> Option<T> {
+    let _turn = MenuTurn::take(name, wait_ms)?;
+    Some(change())
+}
+
 /// Adds or removes the entry for this account (1.0.16's `set_explorer_menu`). False in a picture
 /// run, or when it could not be added.
 pub fn set(on: bool) -> bool {
     if crate::settings::read_only() {
         return false;
     }
-    set_in(&mut CurrentUser, on, this_exe().as_deref())
+    // While the old uninstaller owns the turn, report a refusal instead of blocking the UI.
+    MenuTurn::account_name().and_then(|name| with_turn(&name, 0, || set_in(&mut CurrentUser, on, this_exe().as_deref()))).unwrap_or(false)
 }
 
 /// The start's move of the old name's entry (1.0.16's `migrate_explorer_menu`), run once a start
@@ -115,7 +156,27 @@ pub fn migrate() {
     if crate::settings::read_only() {
         return;
     }
-    migrate_in(&mut CurrentUser, this_exe().as_deref());
+    if let Some(name) = MenuTurn::account_name() {
+        with_turn(&name, 0, || migrate_in(&mut CurrentUser, this_exe().as_deref()));
+    }
+}
+
+#[test]
+fn a_menu_change_cannot_interleave_with_the_old_install_restore() {
+    let name = format!("Local\\Sprawl.ExplorerMenu.TEST.{}", std::process::id());
+    let menu = std::sync::atomic::AtomicBool::new(true);
+    use std::sync::atomic::Ordering::SeqCst;
+    with_turn(&name, 3000, || {
+        let restore = menu.load(SeqCst);
+        menu.store(false, SeqCst); // the old uninstaller removed the verb
+        std::thread::scope(|s| {
+            assert_eq!(s.spawn(|| with_turn(&name, 0, || menu.store(false, SeqCst))).join().unwrap(), None);
+        });
+        assert_eq!(with_turn(&name, 0, || menu.store(restore, SeqCst)), Some(()));
+    }).unwrap();
+    assert!(menu.load(SeqCst));
+    assert_eq!(with_turn(&name, 0, || menu.store(false, SeqCst)), Some(()));
+    assert!(!menu.load(SeqCst));
 }
 
 /// Whether the menu is installed for this account (1.0.16's `explorer_menu_installed`). False in a

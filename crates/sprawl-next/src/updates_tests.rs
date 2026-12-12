@@ -351,6 +351,34 @@ fn network_choices_saved_on_finish_can_keep_the_held_first_look_from_sending() {
 }
 
 #[test]
+fn a_stale_window_checks_the_other_windows_network_choices_before_releasing_setup() {
+    for (key, value) in [("offline", "1"), ("oUpdates", "0")] {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-update-consent").unwrap();
+        let file = dir.path().join("Sprawl/settings.ini");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        let (mut second, looks, _, _) = window(Ok(None));
+        let fixture = file.clone();
+        second.updater.network_settings = Some(Arc::new(move || Settings::load_from(&fixture)));
+        second.page.settings.forget("wizard_done");
+        let now = Instant::now();
+        second.update_tick(now, |_| {});
+        assert!(second.updater.schedule.held());
+
+        let mut first = Settings::load_from(&file);
+        first.set(key, value);
+        first.save_unstamped_to(&file).unwrap();
+        let mut second_save = second.page.settings.clone();
+        second_save.set_bool("wizard_done", true);
+        second_save.save_unstamped_to(&file).unwrap();
+        second.page.settings = second_save;
+        assert!(second.update_auto(), "this window's stale in-memory choices still allow updates");
+        second.update_tick(now, |_| {});
+        assert!(nothing_was_asked(&looks), "the saved {key} vetoes the held check");
+        assert!(!second.updater.running);
+    }
+}
+
+#[test]
 fn a_timing_run_and_a_window_not_on_screen_never_start_the_schedule() {
     let (mut n, looks, _, _messages) = window(Ok(None));
     n.profile = false;

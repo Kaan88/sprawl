@@ -286,7 +286,61 @@ fn folder(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(|a| PathBuf::from(a).join("Sprawl")).filter(|p| p.is_dir())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ModalCaption {
+    Redraw,
+    Drag,
+    Close,
+    Maximize,
+    Minimize,
+}
+
 impl Next {
+    /// The caption belongs to the window even while Settings or setup owns content input.
+    pub(crate) fn modal_caption_input(&mut self, width: f32, event: &Event) -> Option<ModalCaption> {
+        let at = |x, y| caption_at(width, x, y).map(Hover::Caption);
+        match *event {
+            Event::PointerMove { x, y } if y < chrome::TITLE_H => {
+                self.page.hover = at(x, y);
+                Some(ModalCaption::Redraw)
+            }
+            Event::Press { x, y, button: Button::Left, clicks } if y < chrome::TITLE_H => {
+                if let Some(over) = at(x, y) {
+                    self.page.armed.press(over);
+                    Some(ModalCaption::Redraw)
+                } else {
+                    Some(if clicks == 2 { ModalCaption::Maximize } else { ModalCaption::Drag })
+                }
+            }
+            Event::Release { x, y, button: Button::Left } if matches!(self.page.armed.held(), Some(Hover::Caption(_))) => {
+                Some(match self.page.armed.release(at(x, y).as_ref()) {
+                    Some(Hover::Caption(WinButton::Close)) => ModalCaption::Close,
+                    Some(Hover::Caption(WinButton::Max)) => ModalCaption::Maximize,
+                    Some(Hover::Caption(WinButton::Min)) => ModalCaption::Minimize,
+                    _ => ModalCaption::Redraw,
+                })
+            }
+            Event::PointerMove { .. } | Event::PointerLeave => {
+                self.page.hover = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn modal_caption_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(effect) = self.modal_caption_input(cx.size().0, event) else { return false };
+        match effect {
+            ModalCaption::Close => self.close_window(cx),
+            ModalCaption::Maximize => cx.toggle_maximize(),
+            ModalCaption::Minimize => cx.minimize(),
+            ModalCaption::Drag => cx.drag_window(),
+            ModalCaption::Redraw => {}
+        }
+        cx.request_redraw_all();
+        true
+    }
+
     /// Opens Settings on General or the requested section. An open draft stays staged.
     pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>, section: Sec) {
         let opened = self.open_settings_section(section, platform_dark(), env_of);
@@ -339,6 +393,7 @@ impl Next {
         // (the registry's only in the window `main` makes)
         env.menu = self.explorer_menu;
         env.explorer = (self.explorer_menu.installed)();
+        env.alert_task = self.alert_task.clone();
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();
@@ -389,6 +444,9 @@ impl Next {
     /// (the caption's Close, Alt+F4 and the taskbar's Close, a timed close), and a page with
     /// changes not saved asks to save them, close without them, or stay.
     pub(crate) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.hold_setup_close() {
+            return;
+        }
         let out = match self.settings_open.as_mut() {
             Some(sp) => sp.ask_close(),
             None => Outcome::Quit,
@@ -687,7 +745,9 @@ impl Next {
             cx.request_redraw_all();
             return true;
         }
-        let (w, _) = cx.size();
+        if self.modal_caption_event(cx, event) {
+            return true;
+        }
         match event {
             // the system's light or dark and contrast, for the page's Like Windows (the window
             // takes them too)
@@ -704,39 +764,14 @@ impl Next {
                 }
                 return false;
             }
+            Event::Focus(true) => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.refresh_alert_status();
+                }
+                return false;
+            }
             Event::CloseRequested => {
                 self.close_window(cx);
-                return true;
-            }
-            Event::PointerMove { x, y } if *y < chrome::TITLE_H => {
-                let over = caption_at(w, *x, *y).map(Hover::Caption);
-                if over != self.page.hover {
-                    self.page.hover = over;
-                    cx.request_redraw_all();
-                }
-                return true;
-            }
-            Event::PointerMove { .. } | Event::PointerLeave if self.page.hover.take().is_some() => cx.request_redraw_all(),
-            Event::Press { x, y, button: Button::Left, clicks } if *y < chrome::TITLE_H => {
-                match caption_at(w, *x, *y) {
-                    Some(b) => {
-                        self.page.armed.press(Hover::Caption(b));
-                    }
-                    None if *clicks == 2 => cx.title_double_click(),
-                    None => cx.drag_window(),
-                }
-                cx.request_redraw_all();
-                return true;
-            }
-            Event::Release { x, y, button: Button::Left } if self.page.armed.held().is_some() => {
-                let over = caption_at(w, *x, *y).map(Hover::Caption);
-                match self.page.armed.release(over.as_ref()) {
-                    Some(Hover::Caption(WinButton::Close)) => self.close_window(cx),
-                    Some(Hover::Caption(WinButton::Max)) => cx.toggle_maximize(),
-                    Some(Hover::Caption(WinButton::Min)) => cx.minimize(),
-                    _ => {}
-                }
-                cx.request_redraw_all();
                 return true;
             }
             _ => {}

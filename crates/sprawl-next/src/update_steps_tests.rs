@@ -138,6 +138,20 @@ fn the_bar_offers_update_and_restart_with_nothing_said_under_the_notes() {
 }
 
 #[test]
+fn an_already_offered_update_and_setup_respect_work_offline_before_downloading() {
+    let dir = copy_in_temp("offline-offer");
+    let seen = Arc::new(Seen::default());
+    let (mut n, _) = offering(machine(&dir, NEW, 0, true, &seen));
+    n.page.settings.remember("offline", "1");
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert!(!n.updater.applying && !n.updater.working);
+    assert_eq!(says(&n), sprawl_advisor::OFFLINE_MSG);
+    n.update_start_setup(two_oh());
+    assert!(!n.updater.applying && !n.updater.working);
+    assert_eq!(seen.fetched.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn a_per_user_copy_asks_before_closing_others_then_downloads_swaps_and_restarts_on_the_scan_shown() {
     if !not_elevated() {
         return;
