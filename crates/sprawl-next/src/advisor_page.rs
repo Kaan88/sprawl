@@ -3140,6 +3140,10 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn part_map_lens(&self, tree: &Arc<Tree>) -> Option<Arc<Vec<u8>>> {
+        self.0.borrow().part_map_lens(tree)
+    }
+
     fn ai_settings_changed(&mut self) {
         self.0.borrow_mut().ai_settings_changed();
     }

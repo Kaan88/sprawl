@@ -102,23 +102,22 @@ impl Next {
         let slot = self.page.map_slot(view);
         let selected = self.map_selected();
         let free = self.map_free();
-        let search_lens = self.page.search_map_lens();
+        let lens = self.page.cleaners_map_lens().or_else(|| self.page.search_map_lens());
         let tree = self.page.shown_tree().cloned();
         let page = &mut self.page;
         let m = &mut page.map;
         m.sync(tree.as_ref(), page.header.job.as_ref(), selected, free);
         // the Advisor's report for this tree: the Risk and Owner colours
         m.set_advice(page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()).and_then(|b| b.map_advice()));
-        // a search's lens, else the Risk colour's
-        let search_lens = search_lens.or_else(|| m.paint_lens());
+        let lens = lens.or_else(|| m.paint_lens());
         let m = &mut self.page.map;
-        let same_lens = match (&m.scene.lens, &search_lens) {
+        let same_lens = match (&m.scene.lens, &lens) {
             (Some((old, _)), Some(new)) => std::sync::Arc::ptr_eq(old, new),
             (None, None) => true,
             _ => false,
         };
         if !same_lens {
-            m.scene.lens = search_lens.map(|lens| (lens, true));
+            m.scene.lens = lens.map(|lens| (lens, true));
             m.drawn_once = false;
         }
         let now = cx.now();
@@ -169,6 +168,14 @@ impl Next {
     /// slot over the map's ground, or the read-back picture), then everything over it.
     pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
         self.page.paint_base(p, view, Some(cx.anim()));
+        // A Cleaners report can be replaced while its pane paints and close its file list.
+        let current = self.page.map_slot(view);
+        let map = if map.map(|(slot, _)| slot) == current {
+            map
+        } else {
+            cx.request_redraw_all();
+            None
+        };
         let now = cx.now();
         let target = cx.map_layer(&self.page.map);
         self.paint_map_surface(p, view, map, now, target, |op, m, p| match op {
@@ -1311,6 +1318,71 @@ mod tests {
             host.frame(&mut n);
             assert!(!host.read_back, "settled after {query}");
         }
+        assert!(n.page.map.scene.lens.is_none());
+    }
+
+    #[test]
+    fn showing_a_cleaner_parts_files_lights_its_scan_and_opens_the_map() {
+        use crate::advisor_page::CleanersTab;
+        use crate::cleaners_page::{self, Hit};
+        use std::{cell::RefCell, rc::Rc};
+
+        let (mut n, _) = map_window(Mode::Map);
+        let tree = n.page.tree.clone().unwrap();
+        let mut cleaners = cleaners_page::tests::page();
+        let mut own = cleaners.own.take().unwrap();
+        let finding = own.report.findings.iter().position(|f|
+            f.source == sprawl_advisor::Source::Rule("app.discord/cache".into())).unwrap();
+        own.report.nodes[finding] = Some(1);
+        cleaners.take(cleaners_page::tests::own_with(tree.clone(), own.report));
+        let cleaners = Rc::new(RefCell::new(cleaners));
+        n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(CleanersTab(cleaners.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        let mut host = Headless::new();
+        assert!(host.frame(&mut n).0.is_none());
+
+        let part = Hit::Part("app.discord/cache".into());
+        assert!(cleaners.borrow_mut().act(&part));
+        assert!(cleaners.borrow_mut().act(&Hit::Files));
+        assert!(host.frame(&mut n).0.is_some());
+        for (w, h) in [(VIEW.w, VIEW.h), page::MIN_SIZE] {
+            let layout = n.page.lay(w, h);
+            assert_eq!(layout.pane.bottom(), layout.map_bar.y);
+            assert!(layout.map.h > 2.0 && layout.map.bottom() <= h);
+        }
+        let lens = n.page.map.scene.lens.as_ref().unwrap().0.clone();
+        let lit = sprawl_shell::search_logic::LENS_MATCH;
+        assert_eq!(lens.as_slice(), &[0, lit, lit, 0]);
+        host.frame(&mut n);
+        assert!(Arc::ptr_eq(&lens, &n.page.map.scene.lens.as_ref().unwrap().0));
+
+        n.page.map.shown = false;
+        assert_eq!(n.page.map_room(), page::MapRoom::Bar);
+        n.page.map.shown = true;
+        n.page.tab = FILES_TAB;
+        assert!(host.frame(&mut n).0.is_some());
+        assert!(n.page.map.scene.lens.is_none());
+        n.page.tab = page::CLEANERS_TAB;
+        assert!(host.frame(&mut n).0.is_some());
+
+        n.page.filtered = Some(("cache".into(), Arc::new((*tree).clone())));
+        assert!(host.frame(&mut n).0.is_none());
+        assert!(n.page.map.scene.lens.is_none());
+        n.page.filtered = None;
+        n.page.header.job = Some(crate::header::Job {
+            subject: tree.root_path.clone(), progress: Arc::new(Default::default()), started: host.now,
+        });
+        assert!(host.frame(&mut n).0.is_none());
+        assert!(n.page.map.scene.lens.is_none());
+        n.page.header.job = None;
+        n.page.tree = Some(Arc::new((*tree).clone()));
+        assert!(host.frame(&mut n).0.is_none());
+        assert!(n.page.map.scene.lens.is_none());
+
+        n.page.tree = Some(tree);
+        assert!(host.frame(&mut n).0.is_some());
+        assert!(cleaners.borrow_mut().act(&Hit::Files));
+        assert!(host.frame(&mut n).0.is_none());
         assert!(n.page.map.scene.lens.is_none());
     }
 
