@@ -249,6 +249,7 @@ mod tests {
     #[test]
     fn a_filtered_tree_is_held_against_a_filtered_snapshot() {
         let dir = std::env::temp_dir().join(format!("sprawl-hist-filter-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         std::fs::create_dir_all(dir.join("big")).unwrap();
@@ -276,6 +277,7 @@ mod tests {
     fn a_folders_only_snapshot_is_not_filtered() {
         use sprawl_advisor::history;
         let dir = std::env::temp_dir().join(format!("sprawl-hist-light-filter-{}", std::process::id()));
+        let _cleanup = crate::TestCleanup(dir.clone());
         let (snaps, data) = (dir.join("snaps"), dir.join("data"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(data.join("logs")).unwrap();

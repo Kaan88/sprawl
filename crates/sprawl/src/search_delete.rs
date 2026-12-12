@@ -586,8 +586,9 @@ mod tests {
         fn new(name: &str) -> Temp {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let p = std::env::temp_dir().join(format!("sprawl-searchdel-{name}-{}-{nanos}", std::process::id()));
-            std::fs::create_dir_all(&p).unwrap();
-            Temp(p)
+            let temp = Temp(p);
+            std::fs::create_dir_all(&temp.0).unwrap();
+            temp
         }
     }
     impl Drop for Temp {
