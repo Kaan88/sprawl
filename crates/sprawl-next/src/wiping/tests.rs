@@ -344,6 +344,26 @@ fn a_pending_cipher_job_keeps_write_commands_blocked_until_its_pin_is_released()
 }
 
 #[test]
+fn a_late_detach_error_is_shown_before_a_requested_close() {
+    let mut n = window();
+    let (tx, result) = mpsc::channel();
+    let mount_cleanup = sprawl_advisor::overwrite::MountCleanup::default();
+    let pin = Arc::new(CleanupWake { wake: Arc::new(|| {}), mount_cleanup: mount_cleanup.clone() });
+    n.page.deleting.wipe = Some(Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Arc::downgrade(&pin), pending: None, mount_cleanup: mount_cleanup.clone() });
+    tx.send(Wiped { outcome: Outcome::default(), ok: true, left_before_start: false, scratch_left: None }).unwrap();
+    assert!(!n.delete_background());
+    assert!(n.page.deleting.modals.is_empty());
+
+    let note = "Windows couldn't detach Sprawl's fixture volume.";
+    mount_cleanup.fixture_note(note.into());
+    drop(pin);
+    assert!(!n.delete_background(), "the late detach error must hold the close");
+    assert!(matches!(n.page.deleting.modals.front(), Some(Modal::WipeResult { text, close: true, .. }) if text.contains(note)));
+    assert!(answer(&mut n, Btn::Yes));
+    assert!(mount_cleanup.take_note().is_none());
+}
+
+#[test]
 fn csv_and_wipe_refuse_each_other_and_restart_names_the_wipe() {
     let mut n = window();
     ask(&mut n, || panic!("the confirmation must recheck for an export"));

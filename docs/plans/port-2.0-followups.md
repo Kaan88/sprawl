@@ -15,6 +15,12 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - Batch 10 hand checks: walk the wizard on a fresh profile, then test an upgrade with `wizard_done=1`. Verify Explorer's verb after Finish, the all-users elevation prompt on the next launch, and the update check after Finish or Skip with automatic checks enabled. The tests use fixture settings and fake registry and update actions.
 - MCP (batch 21): check a mixed-integrity session on Windows with one elevated Sprawl window and an unelevated Claude Code client. With the switch off, check the published scan and refuse a fresh read with Sprawl's rights. Enable and save the switch in Settings, retry without restarting, then turn it off again. Check that Setup hands the pipe to the replacement window, and that the original reclaims it if Setup fails.
 
+## Wipe and shrink follow-ups
+
+- PR 61 H2. Protect shrink-record publication against a different process replacing the validated file after its handle is released and before the replace-enabled rename. Cover both publication and retirement of an individual entry.
+- PR 61 M1. Verify the durability of shrink-record publication across power loss. The staged file is flushed before rename. Establish what guarantees the published name survives, then test recovery on a disposable VM volume.
+- PR 61 WinUI parity. Deliver private mount detach errors to the legacy wipe result when cleanup finishes after the worker has already returned.
+
 ## Setup wizard follow-ups
 
 - Batch 10 and 20 hand check: enable and disable an alert from the wizard's History step and verify the limited Windows task is registered and removed. The wizard uses the same scheduler as Settings.

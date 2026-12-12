@@ -7842,6 +7842,69 @@ mod tests {
     }
 
     #[test]
+    fn discarding_settings_during_a_pending_save_closes_the_draft_once() {
+        use settings_page::Outcome;
+
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-discard-pending-save").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(25), Some(gate));
+        sp.draft.set("oHeader", "0");
+        assert_eq!(sp.save(), Outcome::Redraw, "the gated save is still outstanding");
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.ask_close(), Outcome::Redraw);
+        n.settings_open = Some(sp);
+
+        // An operation can delay quitting the window. Its next close attempt skips Settings.
+        n.route_settings_outcome(&WINDOW, Outcome::DiscardAndQuit, |n, effect| {
+            assert_eq!(effect, Outcome::DiscardAndQuit);
+            assert!(n.settings_open.is_none());
+            n.close_after_operation(true, |_, effect| assert_eq!(effect, Outcome::Quit));
+        });
+        release.send(()).unwrap();
+        let Msg::SettingsSavedLate(attempt, written, scope) = inbox.recv_timeout(SETTINGS_FLUSH).unwrap() else {
+            panic!("expected the save that was submitted before Discard");
+        };
+        n.late_settings_saved(&WINDOW, attempt, &written, scope);
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.get("oHeader"), Some("0"));
+        assert_ne!(saved.get("decimal"), Some("1"));
+        assert!(!n.page.show_header);
+        assert!(n.settings_open.is_none());
+    }
+
+    #[test]
+    fn discarding_settings_restores_the_saved_appearance_before_quit_is_offered() {
+        use settings_page::Outcome;
+        use sprawl_shell::theme_options::Picks;
+
+        let mut n = next();
+        n.page.settings.remember(settings_data::MODE_KEY, "2");
+        let saved = Picks::from_settings(|k| n.page.settings.get(k));
+        let (preview, _) = sprawl_shell::theme_options::preset(1).unwrap();
+        assert_ne!(preview, saved);
+        let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::Never, 0, &n.page, true);
+        sp.draft.set(settings_data::MODE_KEY, "1");
+        assert_eq!(sp.ask_close(), Outcome::Redraw);
+        n.settings_open = Some(sp);
+        n.page.set_looks(preview);
+        n.mode = 1;
+        n.route_settings_outcome(&WINDOW, Outcome::DiscardAndQuit, |n, effect| {
+            assert_eq!(effect, Outcome::DiscardAndQuit);
+            assert_eq!(n.mode, 2);
+            assert_eq!(n.page.looks, saved);
+            // The user declines the operation's close prompt and stays in the window.
+        });
+        assert!(n.settings_open.is_none());
+        assert_eq!(n.page.looks, saved);
+    }
+
+    #[test]
     fn a_history_switched_off_and_saved_at_the_close_prompt_clears_the_recent_searches() {
         let (mut n, _dir, file, _inbox) = writing_window("close-history", None);
         let mut sp = settings_over(&mut n, &file);

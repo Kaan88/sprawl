@@ -465,8 +465,9 @@ const SHRINK_RECORD_LIMIT: u64 = 64 * 1024;
 fn shrink_line(line: &str) -> Option<PathBuf> {
     let b = line.as_bytes();
     if b.len() <= 3 || b.len() >= 1024 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\'
-        || line[3..].contains([':', '"', '*', '?', '<', '>', '|', '/', '\0', '\r', '\n'])
-        || line[3..].split('\\').any(|part| part.is_empty() || part.ends_with(['.', ' '])) {
+        || line[3..].contains([':', '"', '*', '?', '<', '>', '|', '/'])
+        || line[3..].split('\\').any(|part| part.is_empty() || part.ends_with(['.', ' '])
+            || part.chars().any(char::is_control) || part.encode_utf16().count() > 255) {
         return None;
     }
     let path = PathBuf::from(line);
@@ -2118,6 +2119,21 @@ mod shrink_tests {
         assert!(shrink_left_attached_at(&record).is_empty());
         assert!(record.is_file() && original.is_file());
         std::fs::remove_file(original).unwrap();
+    }
+
+    #[test]
+    fn startup_preserves_an_invalid_leaf_even_when_its_parent_is_missing() {
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-shrink-invalid-leaf").unwrap();
+        let record = temp.path().join("shrink-attached.txt");
+        let missing = temp.path().join("missing");
+        let utf16_name = |count| format!("{}.vhdx", "📀".repeat(count));
+        assert!(shrink_line(missing.join(utf16_name(125)).to_str().unwrap()).is_some());
+        for name in ["bad\tleaf.vhdx".into(), "bad\u{7f}leaf.vhdx".into(), utf16_name(126)] {
+            let text = missing.join(name).to_str().unwrap().to_owned();
+            std::fs::write(&record, &text).unwrap();
+            assert!(review_shrink_recovery_at(&record).is_none());
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), text);
+        }
     }
 
     #[test]

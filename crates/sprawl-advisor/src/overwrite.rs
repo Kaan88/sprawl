@@ -1058,6 +1058,16 @@ impl MountCleanup {
     pub fn take_note(&self) -> Option<String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+
+    fn remember(&self, note: String) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn fixture_note(&self, note: String) {
+        self.remember(note);
+    }
 }
 
 /// The caller's pin remains with the native cipher job until Windows confirms it is empty.
@@ -1123,7 +1133,7 @@ impl<M: Mount> Drop for MountGuard<M> {
         if let Err(e) = self.mount.cleanup() {
             let note = mount_left_note(self.mount.path(), &e);
             eprintln!("{note}");
-            *self.cleanup_error.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+            self.cleanup_error.remember(note);
         }
     }
 }

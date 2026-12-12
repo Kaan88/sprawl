@@ -113,6 +113,8 @@ pub enum Outcome {
     PutBack(Offer),
     /// Close the window: nothing is left unsaved that the user did not choose to leave.
     Quit,
+    /// Discard the draft and close Settings before asking the window to quit.
+    DiscardAndQuit,
     /// The Keep list's Add (of the typed path) or Remove (of the row's path): the window saves
     /// it at once and gives the page what it says and the list as it is now
     /// ([`SettingsPage::keep_done`]).
@@ -1385,9 +1387,7 @@ impl SettingsPage {
             }
             Hit::Discard => {
                 self.closing = false;
-                self.draft.cancel();
-                self.looks_changed();
-                Outcome::Quit
+                Outcome::DiscardAndQuit
             }
             Hit::Stay => self.stay(),
             Hit::Theme(ThemeHit::Preset(i)) => self.pick_preset(i),
@@ -3151,12 +3151,9 @@ mod tests {
         r.page.ask_close();
         r.draw();
         let discard = r.page.button_rect("discard");
-        assert_eq!(r.click(discard), Outcome::Quit);
+        assert_eq!(r.click(discard), Outcome::DiscardAndQuit);
         assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal"));
-        assert!(!r.page.draft.dirty());
-        assert_eq!(r.page.ask_close(), Outcome::Quit, "the delayed window close needs no second decision");
         // Save and close: written, then the window closes
-        r.toggle("decimal");
         assert_eq!(r.page.ask_close(), Outcome::Redraw);
         r.draw();
         let save = r.page.button_rect("close-save");

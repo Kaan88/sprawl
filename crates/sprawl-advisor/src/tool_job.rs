@@ -98,17 +98,21 @@ fn teardown(attempts: usize, mut quiet: impl FnMut() -> io::Result<bool>, mut te
 
 // Unconfirmed jobs keep their pins until Windows confirms termination. The last job
 // handle is still kill-on-close at process exit.
-struct Cleanup { pending: Vec<Lease>, retrying: bool }
-static CLEANUP: Mutex<Cleanup> = Mutex::new(Cleanup { pending: Vec::new(), retrying: false });
+struct Cleanup<T> { pending: Vec<T>, retrying: bool }
+static CLEANUP: Mutex<Cleanup<Lease>> = Mutex::new(Cleanup { pending: Vec::new(), retrying: false });
 
-fn reap(pending: &mut Vec<Lease>, mut confirm: impl FnMut(&Lease) -> bool) -> bool {
+fn reap<T>(pending: &mut Vec<T>, mut confirm: impl FnMut(&T) -> bool) -> bool {
     pending.retain(|lease| !confirm(lease));
     pending.is_empty()
 }
 
 fn reap_pending(problems: &mut Vec<String>, background: bool) -> bool {
-    let mut cleanup = CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
-    let empty = reap(&mut cleanup.pending, |lease| teardown(1, || lease.quiet(), || lease.job.terminate(), || {}, problems));
+    reap_cleanup(&CLEANUP, background, |lease| teardown(1, || lease.quiet(), || lease.job.terminate(), || {}, problems))
+}
+
+fn reap_cleanup<T>(queue: &Mutex<Cleanup<T>>, background: bool, confirm: impl FnMut(&T) -> bool) -> bool {
+    let mut cleanup = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = reap(&mut cleanup.pending, confirm);
     if empty && background { cleanup.retrying = false; }
     empty
 }
@@ -119,25 +123,47 @@ fn log_cleanup(problem: &str) {
 }
 
 fn defer(lease: Lease) {
+    enqueue_cleanup(&CLEANUP, lease,
+        || std::thread::Builder::new().name("tool-job-cleanup".into()).spawn(retry_cleanup).map(|_| ()),
+        queue_cleanup_retry,
+    );
+}
+
+fn enqueue_cleanup<T>(queue: &Mutex<Cleanup<T>>, lease: T, spawn: impl FnOnce() -> io::Result<()>, fallback: impl FnOnce() -> io::Result<()>) {
     {
-        let mut cleanup = CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cleanup = queue.lock().unwrap_or_else(|e| e.into_inner());
         cleanup.pending.push(lease);
         if cleanup.retrying { return; }
         cleanup.retrying = true;
     }
-    if let Err(e) = std::thread::Builder::new().name("tool-job-cleanup".into()).spawn(|| {
-        let mut errors = Vec::new();
-        wait_for_cleanup(|| {
-            let seen = errors.len();
-            let empty = reap_pending(&mut errors, true);
-            for error in &errors[seen..] { log_cleanup(error); }
-            empty
-        }, || std::thread::sleep(Duration::from_millis(100)));
-    }) {
-        // Still owned by CLEANUP; never release the protections because spawning failed.
-        CLEANUP.lock().unwrap_or_else(|e| e.into_inner()).retrying = false;
+    if let Err(e) = spawn() {
         log_cleanup(&format!("couldn't start cleanup retry: {e}"));
+        if let Err(e) = fallback() {
+            // Leave the pins in the queue for a later attempt.
+            queue.lock().unwrap_or_else(|e| e.into_inner()).retrying = false;
+            log_cleanup(&format!("couldn't queue cleanup on the Windows thread pool: {e}"));
+        }
     }
+}
+
+fn queue_cleanup_retry() -> io::Result<()> {
+    unsafe extern "system" fn retry(instance: PTP_CALLBACK_INSTANCE, _: *mut core::ffi::c_void) {
+        // SAFETY: Windows supplies the instance for this callback.
+        unsafe { CallbackMayRunLong(instance) };
+        retry_cleanup();
+    }
+    // SAFETY: the callback has no caller-owned context and uses the default thread pool.
+    checked(unsafe { TrySubmitThreadpoolCallback(Some(retry), null_mut(), null()) })
+}
+
+fn retry_cleanup() {
+    let mut errors = Vec::new();
+    wait_for_cleanup(|| {
+        let seen = errors.len();
+        let empty = reap_pending(&mut errors, true);
+        for error in &errors[seen..] { log_cleanup(error); }
+        empty
+    }, || std::thread::sleep(Duration::from_millis(100)));
 }
 
 fn wait_for_cleanup(mut reap: impl FnMut() -> bool, mut pause: impl FnMut()) {
@@ -148,8 +174,33 @@ fn wait_for_cleanup(mut reap: impl FnMut() -> bool, mut pause: impl FnMut()) {
 #[test]
 fn background_cleanup_reaps_jobs_that_settle_after_the_old_retry_limit() {
     let polls = std::cell::Cell::new(0);
-    wait_for_cleanup(|| polls.get() >= 45, || polls.set(polls.get() + 1));
+    let pins = Arc::new(());
+    let held = Arc::downgrade(&pins);
+    let queue = Mutex::new(Cleanup { pending: Vec::new(), retrying: false });
+    enqueue_cleanup(&queue, pins, || Ok(()), || panic!("the original worker started"));
+    wait_for_cleanup(|| reap_cleanup(&queue, true, |_| polls.get() >= 45), || {
+        assert!(held.upgrade().is_some());
+        assert!(queue.lock().unwrap().retrying);
+        polls.set(polls.get() + 1);
+    });
     assert_eq!(polls.get(), 45);
+    assert!(held.upgrade().is_none());
+    assert!(!queue.lock().unwrap().retrying);
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_cleanup_thread_launch_schedules_the_existing_worker() {
+    let queue = Mutex::new(Cleanup { pending: Vec::new(), retrying: false });
+    let queued = std::cell::Cell::new(false);
+    enqueue_cleanup(&queue, 7, || Err(io::Error::other("fixture spawn failure")), || {
+        queued.set(true);
+        Ok(())
+    });
+    assert!(queued.get());
+    enqueue_cleanup(&queue, 8, || panic!("the fallback is already scheduled"), || panic!("scheduled the fallback twice"));
+    assert!(reap_cleanup(&queue, true, |id| matches!(*id, 7 | 8)));
+    assert!(queue.lock().unwrap().pending.is_empty());
 }
 
 struct Attributes<'a> { _buf: Vec<usize>, list: LPPROC_THREAD_ATTRIBUTE_LIST, _backing: [&'a [HANDLE]; 2] }

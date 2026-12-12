@@ -458,20 +458,24 @@ impl Next {
         self.page.slots.get(self.page.tab).is_some_and(|s| s.sheet_open()).then_some(SETTINGS_OVER_REVIEW)
     }
 
-    /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
-    fn close_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// Leave the Settings page and restore the saved appearance.
+    fn leave_settings(&mut self) {
         // a Clear History still running goes on; the window waits for it at its close
         self.keep_history_clears();
         self.settings_open = None;
-        cx.cancel_timer(SCROLL);
-        cx.cancel_timer(FIND_TIMER);
         if let Some(t) = self.title_before.take() {
             self.page.title = t;
         }
+        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
+        self.mode = saved_mode(&self.page.settings);
+    }
+
+    fn show_settings_closed(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.cancel_timer(SCROLL);
+        cx.cancel_timer(FIND_TIMER);
         let root = self.page.tree.as_ref().map(|t| t.root_path.clone());
         self.set_title(cx, root.as_deref());
-        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
-        self.set_mode(cx, saved_mode(&self.page.settings));
+        self.set_mode(cx, self.mode);
         cx.request_redraw_all();
     }
 
@@ -518,6 +522,10 @@ impl Next {
             Outcome::Quit => {
                 self.quit_saved(view);
                 Outcome::Quit
+            }
+            Outcome::Closed | Outcome::DiscardAndQuit => {
+                self.leave_settings();
+                out
             }
             Outcome::Saved(keys) => self.take_saved(view, &keys).map_or(Outcome::Redraw, Outcome::Mode),
             Outcome::AskPutBack(i) => {
@@ -629,7 +637,11 @@ impl Next {
         match out {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
-            Outcome::Closed => return self.close_settings(cx),
+            Outcome::Closed => return self.show_settings_closed(cx),
+            Outcome::DiscardAndQuit => {
+                self.show_settings_closed(cx);
+                return self.quit_window(cx);
+            }
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
