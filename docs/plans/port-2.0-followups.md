@@ -106,12 +106,19 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
 - Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
 - PR 52 (2.0 blockers), for 2.1:
-  - The row menu's "Overwrite and delete..." (`rowmenu.rs:187`) is greyed. Say when it returns, as Settings' greyed rows do.
   - The Tree View and File View inline rename editor can have its own PR if the owner still wants it.
   - Extend Restore preference defaults as the remaining settings are wired (`uninstaller`, Search's column switches and the elevated handoff permission).
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
+- 2.1, PR 65 (low). In `sprawl-advisor/src/overwrite.rs`, the final `same_streams` inventory compares names and count. A replacement under the same stream name between that check and `mark_posix_delete` can escape detection. Verify stream identity through deletion and leave the file alone if continuity cannot be established.
+- 2.1, PR 65 test gaps.
+  - Exercise a real concurrent writer between the checked handle closing and the data handle being released.
+  - Exercise replacement of an NTFS alternate data stream under the same name.
+  - Exercise WinUI native close, Escape and explicit overwrite report acknowledgment in one integration test.
+  - Deliver a delayed WinUI close-confirmation callback after another operation starts.
+  - Measure reconciliation of a large batch of siblings.
+- 2.1, PR 64 (low). `remove_single_keys` in `sprawl-advisor/src/config.rs` (~509–525) can repeat a successful legacy credential delete on retry after a partial failure. Keep track of which deletion succeeded so the retry only attempts the remaining work.
 - PR 53 (batch 24) reviews, for 2.1:
   - The full review of the whole port, moved to 2.1 by the owner.
   - Check that the files inside Setup (its embedded payload) are the same bytes as the standalone `sprawl.exe` and DLL the manifest lists (`sprawl-release build` hashes the standalone copies only).

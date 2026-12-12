@@ -61,7 +61,7 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Overwrite and delete and the remaining AI features are still pending for 2.1.
+//! Advisor and Cleaners AI are pending for 2.1.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -132,6 +132,7 @@ mod updates_tests;
 mod update_steps_tests;
 pub(crate) mod menus;
 mod mutation_reread;
+mod overwriting;
 pub(crate) mod page;
 mod question;
 mod row_action;
@@ -1830,7 +1831,7 @@ impl Next {
     }
 
     fn file_operation_running(&self) -> bool {
-        self.page.deleting.wipe.is_some() || self.export_running()
+        self.page.deleting.running_overwrite() || self.page.deleting.wipe.is_some() || self.export_running()
     }
 
     fn export_running(&self) -> bool {
@@ -2568,14 +2569,13 @@ impl Next {
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
-        (self.page.deleting.wipe.is_some() || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
+        (self.page.deleting.running_overwrite()
+            || self.page.deleting.wipe.is_some()
+            || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
     }
 
-    /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
-    /// scan brought up to date with what a clean-up removed, and the window closed when a
-    /// clean-up asked to stop for a close has stopped.
-    fn background(&mut self, effect: impl FnOnce(&mut Self, settings_page::Outcome)) {
-        let close = self.take_background();
+    /// Refresh Settings after worker changes and review any request to finish closing.
+    fn settle_background(&mut self, close: bool, effect: impl FnOnce(&mut Self, settings_page::Outcome)) {
         if !close && self.settings_open.is_some() {
             let status = self.community_status();
             if let (Some(sp), Some(status)) = (&mut self.settings_open, status) {
@@ -2585,12 +2585,12 @@ impl Next {
         self.close_after_operation(close, effect);
     }
 
-    /// [`background`](Self::background) up to the close: true when a clean-up asked to stop
-    /// for a close has stopped.
-    fn take_background(&mut self) -> bool {
+    /// Poll file workers and apply cleanup observations. Return a request to finish closing
+    /// and any overwrite changes that need freshness rereads first.
+    fn take_background(&mut self) -> (bool, Option<overwriting::Change>) {
         let mut rescans = Vec::new();
         // the manual Delete's check and run first (its rescans go in as it ends)
-        let mut close = self.delete_background();
+        let (mut close, overwrite) = self.delete_background();
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -2610,7 +2610,7 @@ impl Next {
             self.page.rereads.supersede(Instant::now());
             self.apply_rescans(&rescans);
         }
-        close
+        (close, overwrite)
     }
 
     /// What the bodies ask the window to say ([`tabs::Body::take_said`]), in the footer, which
@@ -4093,8 +4093,8 @@ impl Next {
             target.paths
         };
         match cmd {
-            // the deletes go through the manual Delete before this (`delete_row_menu`)
-            RowCmd::Off | RowCmd::Delete(_) => RowRun::Nothing,
+            // destructive commands are handled by the manual Delete route in `run_row`
+            RowCmd::Delete(_) | RowCmd::Overwrite => RowRun::Nothing,
             RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             _ if paths.is_empty() => RowRun::Nothing,
@@ -4136,13 +4136,14 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
-        if let RowCmd::Delete(permanent) = cmd {
-            self.delete_row_menu(permanent, target);
-            cx.request_redraw_all();
-            return;
+        match cmd {
+            RowCmd::Delete(permanent) => self.delete_row_menu(permanent, target),
+            RowCmd::Overwrite => self.overwrite_row_menu(target),
+            _ => {
+                let action = self.resolve_row(cmd, target);
+                self.run_row_action(cx, action);
+            }
         }
-        let action = self.resolve_row(cmd, target);
-        self.run_row_action(cx, action);
         cx.request_redraw_all();
     }
 
@@ -5760,7 +5761,13 @@ impl App for Next {
                     self.page.welcome = welcome;
                 }
                 Msg::Welcome(..) => return,
-                Msg::Prepared => self.background(|next, out| next.settings_outcome(cx, out)),
+                Msg::Prepared => {
+                    let (close, overwrite) = self.take_background();
+                    if let Some(change) = overwrite {
+                        self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
+                    }
+                    self.settle_background(close, |next, out| next.settings_outcome(cx, out));
+                }
                 Msg::McpFilters => {
                     if self.take_mcp_filter() {
                         self.apply_filter(false);
@@ -5895,12 +5902,9 @@ impl App for Next {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
             settings_host::paint(&self.page, sp, p, &view);
-            let modal = self.page.deleting.modal();
-            if modal || self.page.deleting.wipe.is_some() {
-                crate::delete_draw::paint(&mut self.page.deleting, &mut self.page.delete_card, &self.page.delete_bar,
-                    p, Rect::new(0.0, 0.0, w, h), &self.page.pal, &self.page.ink, self.page.high_contrast, cx.now());
-            }
-            cx.set_ime_focus(if modal { None } else { sp.ime_rect() });
+            let ime = sp.ime_rect();
+            let modal = self.page.paint_settings_file_operation(p, &view, cx.now());
+            cx.set_ime_focus(if modal { None } else { ime });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
@@ -5935,7 +5939,9 @@ impl App for Next {
         self.map_paint(cx, p, &view, map);
         self.publish_mcp();
         if let Some(wizard) = &mut self.setup_wizard {
-            wizard.paint(p, &self.page, &view);
+            if !self.page.deleting.overwrite_report_pending() {
+                wizard.paint(p, &self.page, &view);
+            }
         } else if !popup && self.settings_refused().is_none() {
             if let Some(offer) = &mut self.setup_offer {
                 offer.paint(p, &self.page, &view);
@@ -9934,11 +9940,13 @@ mod tests {
                 assert_eq!(out, settings_page::Outcome::Redraw);
                 asked = true;
             };
+            let (close, overwrite) = n.take_background();
+            assert!(overwrite.is_none());
             if note.is_some() {
-                n.background(|_, _| panic!("closed before the wipe result was read"));
+                n.settle_background(close, |_, _| panic!("closed before the wipe result was read"));
                 n.answer_delete_sheet(deleting::Btn::Yes, true, &mut review);
             } else {
-                n.background(&mut review);
+                n.settle_background(close, &mut review);
             }
             assert!(asked);
             let settings = n.settings_open.as_ref().unwrap();
@@ -12322,7 +12330,7 @@ mod tests {
         let mut n = next();
         n.page.tab = page::SEARCH_TAB;
         n.page.slots[page::FILES_TAB] = tabs::Slot::built(CalledOff(Some("Uncompress didn't finish: the drive is full.".into())));
-        assert!(!n.take_background());
+        assert!(!n.take_background().0);
         assert_eq!(n.page.said.as_deref(), Some("Uncompress didn't finish: the drive is full."));
     }
 
@@ -13048,7 +13056,7 @@ mod tests {
             cl.flow.run_scan = Some(5);
             cl.flow.rescans = vec![(gone.clone(), None)];
             drop(cl);
-            assert!(!n.take_background());
+            assert!(!n.take_background().0);
             n.page.tree.as_ref().unwrap().nodes[0].size
         };
         assert_eq!(ran(&mut n, 5), 20, "into the scan it ran on");

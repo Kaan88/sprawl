@@ -72,14 +72,19 @@ pub fn overwrite_question(t: &Tree, picked: &[(usize, PathBuf)], total: u64, siz
 /// whether they are in a cloud-synced folder. The shadow-copy line is added by the question.
 /// `tree`: the scan `n` is a node of.
 pub fn overwrite_limits(tree: Option<&Tree>, n: usize, path: &Path) -> Vec<String> {
+    overwrite_limits_with(tree, n, path, |root| (overwrite::solid_state(root), overwrite::filesystem(root)))
+}
+
+fn overwrite_limits_with(tree: Option<&Tree>, n: usize, path: &Path, media: impl FnOnce(&Path) -> (Option<bool>, Option<String>)) -> Vec<String> {
     let mut limits = Vec::new();
     let root = overwrite::drive_root(path);
-    match root.as_deref().map(overwrite::solid_state) {
+    let facts = root.as_deref().map(media);
+    match facts.as_ref().map(|(solid_state, _)| *solid_state) {
         Some(Some(true)) => limits.push("This drive is solid-state: it moves writes around, so the old data may stay in cells the overwrite never reaches. The drive maker's secure erase, or keeping the drive encrypted with BitLocker, is the stronger answer.".to_string()),
         Some(None) => limits.push("Sprawl couldn't tell whether this drive is solid-state. If it is, it moves writes around, so the old data may stay in cells the overwrite never reaches: the drive maker's secure erase, or BitLocker, is the stronger answer.".to_string()),
         _ => {}
     }
-    if root.as_deref().and_then(overwrite::filesystem).is_some_and(|fs| fs.eq_ignore_ascii_case("ReFS")) {
+    if facts.and_then(|(_, fs)| fs).is_some_and(|fs| fs.eq_ignore_ascii_case("ReFS")) {
         limits.push("This volume is ReFS, which copies data when it changes: the overwrite may land in new places, leaving the old data.".to_string());
     }
     let Some(t) = tree else { return limits };
@@ -354,6 +359,31 @@ pub fn in_cloud_folder(path: &Path) -> bool {
 mod tests {
     use super::*;
     use sprawl_advisor::{clean::Outcome, overwrite::Wiped};
+
+    #[test]
+    fn overwrite_media_and_attributes_are_warnings() {
+        use sprawl_core::{attr, Node, ROOT};
+        let tree = Tree {
+            root_path: r"X:\folder".into(),
+            nodes: vec![
+                Node { is_dir: true, children: vec![1], ..Node::default() },
+                Node { name: "report.bin".into(), parent: Some(ROOT), attributes: attr::COMPRESSED | 0x200 | attr::ENCRYPTED | attr::WOF | attr::OFFLINE, ..Node::default() },
+            ],
+            ..Tree::default()
+        };
+        let limits = overwrite_limits_with(Some(&tree), ROOT, &tree.root_path, |root| {
+            assert_eq!(root, Path::new(r"X:\"));
+            (Some(true), Some("ReFS".into()))
+        }).join("\n");
+        for warning in ["solid-state", "ReFS", "NTFS-compressed, sparse, encrypted (EFS)", "Windows-compressed (WOF)", "hasn't room", "cloud-synced", "change journal"] {
+            assert!(limits.contains(warning), "missing {warning} in {limits}");
+        }
+        let unknown = overwrite_limits_with(None, ROOT, &tree.root_path, |_| (None, Some("NTFS".into())));
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("couldn't tell"));
+        assert!(overwrite_limits_with(None, ROOT, &tree.root_path, |_| (Some(false), Some("NTFS".into()))).is_empty());
+        assert!(whole_drive_refusal(Path::new(r"X:\")).is_some());
+    }
 
     #[test]
     fn a_confirmed_delayed_timeout_reports_both_the_timeout_and_the_end() {
