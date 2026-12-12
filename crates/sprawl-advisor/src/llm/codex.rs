@@ -483,6 +483,9 @@ impl Codex {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // in a job with everything it starts: Stop, the time limit and every return end them all
         // (0x0800_0000: CREATE_NO_WINDOW)
+        if crate::offline() {
+            return Err(crate::OFFLINE_MSG.into());
+        }
         let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Codex: {e}"))?;
         let mut stdin = run.child.stdin.take().ok_or("no stdin")?;
         let prompt = self.prompt.clone();

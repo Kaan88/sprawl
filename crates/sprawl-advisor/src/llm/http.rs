@@ -253,6 +253,9 @@ fn request_raw(verb: &str, url: &str, headers: &[(&str, String)], body: Option<&
         }
         let body = body.unwrap_or(&[]);
         let len = u32::try_from(body.len()).map_err(|_| "request too big".to_string())?;
+        if crate::offline() {
+            return Err(crate::OFFLINE_MSG.into());
+        }
         if WinHttpSendRequest(request.0, null(), 0, body.as_ptr().cast(), len, len, 0) == 0 {
             return Err(last_error(&format!("sending to {host}")));
         }
@@ -381,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "WinHTTP integration test opens a real loopback connection"]
     fn posts_to_a_local_server() {
         let _one = NET.lock().unwrap_or_else(|e| e.into_inner());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

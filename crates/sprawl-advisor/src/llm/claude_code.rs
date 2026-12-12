@@ -156,6 +156,12 @@ impl ClaudeCode {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // in a job with everything it starts (a .cmd shim starts node): Stop, the time limit and
         // every return end them all (0x0800_0000: CREATE_NO_WINDOW)
+        if crate::offline() {
+            return Err(crate::OFFLINE_MSG.into());
+        }
+        if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(super::STOPPED.into());
+        }
         let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Claude Code: {e}"))?;
         let mut stdin = run.child.stdin.take().ok_or("no stdin")?;
         let prompt = self.prompt.clone();

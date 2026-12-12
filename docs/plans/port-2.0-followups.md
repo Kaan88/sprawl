@@ -43,6 +43,8 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 
 ## Follow-ups and notes (mostly 2.1)
 
+- Batch 23a hand check before release. Open AI settings in a 1.0.16 test profile with an Anthropic key and OpenAI-compatible keys on two ports. Verify each key is recognised, Test connection works with a test credential, and forgetting one host leaves the other alone. Automated tests inject credentials and transport.
+- Batch 23 follow-ups. Port Advisor and Cleaners AI, including Ask the AI and Find more, using the same provider settings and offline gate. Port the request log and data recovery actions once their save paths are available. Keep community downloads, rule approvals and uninstaller handoff in their own PRs.
 - Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
 - Sprawl 25: headless map tests bypass outer App callbacks/native routing; default page reads reduced-motion; CI runs WinUI tests that spawn cmd/children without CREATE_NO_WINDOW.
 - Sprawl 26: dc: test reader reads real exclusions; fixture walks query backing volume; --seconds picker check.
@@ -87,7 +89,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - PR 52 (2.0 blockers), for 2.1:
   - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`), Options > Setup Wizard... (`menus.rs:244`), and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
   - Search: F2 (rename) does nothing and says nothing.
-  - Restore preference defaults leaves the settings that return in 2.1 as saved (`communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup`, the three `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Its bar says so. Reset them too once they are wired again.
+  - Extend Restore preference defaults as the remaining settings are wired (`communityFetch`, `tuneCommunityDays`, `uninstaller`, Search's column switches and the two deferred administrator permissions).
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.

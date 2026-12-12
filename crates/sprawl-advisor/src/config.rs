@@ -152,16 +152,25 @@ impl AiConfig {
 
     /// Missing is a new config; an existing invalid or unreadable file is never a baseline.
     pub fn load_checked() -> std::io::Result<Self> {
-        if crate::read_only() { return Ok(Self::default()); }
-        Self::read_at(&config_root()?)
+        Ok(Self::load_existing()?.unwrap_or_default())
+    }
+
+    /// Distinguishes a missing file from a saved choice of Off.
+    pub fn load_existing() -> std::io::Result<Option<Self>> {
+        if crate::read_only() { return Ok(None); }
+        Self::read_existing(&config_root()?)
+    }
+
+    fn read_existing(root: &std::path::Path) -> std::io::Result<Option<Self>> {
+        let Some(bytes) = sprawl_core::local::read_checked(root, &["Sprawl", "advisor"], "ai.toml", 1 << 20)? else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
+        toml::from_str(text.trim_start_matches('\u{feff}')).map(Some).map_err(std::io::Error::other)
     }
 
     fn read_at(root: &std::path::Path) -> std::io::Result<Self> {
-        let Some(bytes) = sprawl_core::local::read_checked(root, &["Sprawl", "advisor"], "ai.toml", 1 << 20)? else {
-            return Ok(Self::default());
-        };
-        let text = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
-        toml::from_str(text.trim_start_matches('\u{feff}')).map_err(std::io::Error::other)
+        Ok(Self::read_existing(root)?.unwrap_or_default())
     }
 
     /// Credentials are side effects of a successful checked save, never of a failed read
@@ -399,34 +408,39 @@ fn key_changes(config: &AiConfig, typed: Option<&str>, forget: Option<&Credentia
 
 fn set_key(target: &CredentialTarget, key: &str, base_url: &str) -> bool {
     if crate::read_only() { return false; }
+    set_key_in(target, key, base_url, cred::read, cred::write, cred::delete)
+}
+
+fn set_key_in(target: &CredentialTarget, key: &str, base_url: &str,
+    read: impl Fn(&str) -> Option<String>, write: impl Fn(&str, &str) -> bool, delete: impl Fn(&str) -> bool,
+) -> bool {
     let p = target.provider;
+    let host_target = format!("{}/host", p.credential());
+    let remove = |name| delete(name) || read(name).is_none();
+    let remove_single = || {
+        // A key under the old app name would otherwise become active again.
+        let removed = remove(p.credential()) & remove(p.old_credential());
+        if removed { delete(&host_target); }
+        removed
+    };
     if let Some(host) = &target.host {
+        let bound_here = read(&host_target).is_some_and(|h| h.eq_ignore_ascii_case(host));
         if key.is_empty() {
             // and the older single key, when it was this host's: it would be sent in its place
-            if key_host(p).is_some_and(|h| h.eq_ignore_ascii_case(&host)) {
-                cred::delete(p.credential());
-                cred::delete(&format!("{}/host", p.credential()));
-            }
-            return cred::delete(&target.name) || cred::read(&target.name).is_none();
+            let removed_single = !bound_here || remove_single();
+            return remove(&target.name) && removed_single;
         }
-        if !cred::write(&target.name, key) {
+        if !write(&target.name, key) {
             return false;
         }
         // the older single key, when it was this host's, is replaced by this one
-        if key_host(p).is_some_and(|h| h.eq_ignore_ascii_case(&host)) {
-            cred::delete(p.credential());
-            cred::delete(&format!("{}/host", p.credential()));
-        }
-        return true;
+        return !bound_here || remove_single();
     }
-    let host_target = format!("{}/host", p.credential());
     if key.is_empty() {
-        cred::delete(&target.name);
-        cred::delete(&host_target);
-        return true;
+        return remove_single();
     }
     let host = crate::llm::agent::host_of(base_url).unwrap_or_default();
-    cred::write(&target.name, key) && cred::write(&host_target, &host)
+    write(&target.name, key) && write(&host_target, &host)
 }
 
 /// Where an OpenAI-compatible server's key is kept: its host is in the name.
@@ -451,7 +465,7 @@ pub fn key_for_host(host: &str) -> Option<String> {
 pub fn record_key_host() {
     if crate::read_only() { return; }
     let p = Provider::OpenAi;
-    let cfg = AiConfig::load();
+    let Ok(Some(cfg)) = AiConfig::load_existing() else { return; };
     let servers: Vec<String> = std::iter::once(cfg.base_url.as_str()).chain(cfg.customs.iter().map(|c| c.base_url.as_str())).filter_map(crate::llm::agent::host_of).collect();
     let mut moved = Vec::new();
     for s in &servers {
@@ -598,6 +612,7 @@ pub struct Detected {
 }
 
 fn listening(port: u16) -> bool {
+    if crate::offline() { return false; }
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
@@ -632,10 +647,19 @@ fn codex_app_cli() -> Option<PathBuf> {
 }
 
 impl Detected {
+    /// Where the selected command-line provider is installed. No model server is contacted.
+    pub fn cli(provider: Provider) -> Option<PathBuf> {
+        match provider {
+            Provider::ClaudeCode => on_path(&["claude.exe", "claude.cmd"]),
+            Provider::Codex => on_path(&["codex.exe", "codex.cmd"]).or_else(codex_app_cli),
+            _ => None,
+        }
+    }
+
     pub fn probe() -> Detected {
         Detected {
-            claude_code: on_path(&["claude.exe", "claude.cmd"]),
-            codex: on_path(&["codex.exe", "codex.cmd"]).or_else(codex_app_cli),
+            claude_code: Self::cli(Provider::ClaudeCode),
+            codex: Self::cli(Provider::Codex),
             ollama: listening(11434),
             lm_studio: listening(1234),
             anthropic_env: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
@@ -705,12 +729,30 @@ mod tests {
     }
 
     #[test]
-    fn credential_store_round_trip() {
-        let target = format!("Sprawl/test-{}", std::process::id());
-        assert!(cred::write(&target, "sk-test-123"));
-        assert_eq!(cred::read(&target).as_deref(), Some("sk-test-123"));
-        assert!(cred::delete(&target));
-        assert_eq!(cred::read(&target), None);
+    fn credentials_keep_the_winui_names_and_forget_the_bound_key_and_its_fallback() {
+        use std::{cell::RefCell, collections::HashMap};
+        let store = RefCell::new(HashMap::from([
+            ("Sprawl/openai-compatible".to_string(), "old-single".to_string()),
+            ("Sprawl/openai-compatible/host".to_string(), "localhost:11434".to_string()),
+            ("Sprawl/openai-compatible@localhost:1234".to_string(), "another-provider".to_string()),
+            ("DiskTree/anthropic".to_string(), "legacy-anthropic".to_string()),
+        ]));
+        let read = |name: &str| store.borrow().get(name).cloned();
+        let write = |name: &str, value: &str| { store.borrow_mut().insert(name.into(), value.into()); true };
+        let delete = |name: &str| store.borrow_mut().remove(name).is_some();
+        let change = |p, url, key| set_key_in(&CredentialTarget::for_provider(p, url).unwrap(), key, url, read, write, delete);
+
+        let url = "http://LOCALHOST:11434/v1";
+        assert!(change(Provider::OpenAi, url, "replacement"));
+        assert_eq!(read("Sprawl/openai-compatible@localhost:11434").as_deref(), Some("replacement"));
+        assert!(read("Sprawl/openai-compatible").is_none());
+        assert!(change(Provider::OpenAi, url, ""));
+        assert!(!key_saved_in(Provider::OpenAi, url, read));
+        assert!(key_saved_in(Provider::OpenAi, "http://localhost:1234/v1", read));
+        assert!(change(Provider::Anthropic, "", "new-anthropic"));
+        assert_eq!(read("Sprawl/anthropic").as_deref(), Some("new-anthropic"));
+        assert!(change(Provider::Anthropic, "", ""));
+        assert!(!key_saved_in(Provider::Anthropic, "", read));
     }
 
     /// The Settings page's presence check reads, as `has_key` and `saved_key_for` decide, and

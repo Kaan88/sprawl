@@ -43,9 +43,14 @@ use sprawl_shell::reg_backups::{self, Answer, Offer};
 use sprawl_shell::wizard_logic::SettingsHit;
 
 use crate::look::{self, Ink};
+use crate::settings_ai::Action as AiAction;
 use crate::settings_data::{self, Draft, Env, Store, MODE_KEY};
 use crate::settings_rows::{self, Act, Built, Slot};
 use crate::settings_theme::{self, ThemeHit, ThemeUi};
+
+#[cfg(test)]
+#[path = "settings_page_ai_tests.rs"]
+mod ai_tests;
 
 /// The rail's width, and the room beside the groups.
 pub const RAIL_W: f32 = 262.0;
@@ -268,6 +273,7 @@ pub struct SettingsPage {
     asking: Option<Asking>,
     /// How many questions were asked, for each one's generation.
     asked: u64,
+    pub(crate) ai_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
@@ -337,6 +343,7 @@ impl SettingsPage {
             keep_swallow: false,
             asking: None,
             asked: 0,
+            ai_wake: None,
         }
     }
 
@@ -566,6 +573,30 @@ impl SettingsPage {
             if *sec == self.sec {
                 form.set_alert_status(status);
             }
+        }
+    }
+
+    pub(crate) fn ai_poll(&mut self) {
+        if let Some(note) = self.draft.ai.poll() {
+            self.note = Some(note);
+            self.remake_ai();
+        }
+    }
+
+    fn remake_ai(&mut self) {
+        let sec = crate::settings_host::section_index(Sec::Ai);
+        self.built[sec] = None;
+        self.one.retain(|(section, _), _| *section != sec);
+    }
+
+    /// The shown text field keeps its caret. Other layouts pick up the edit when shown.
+    fn forget_other_ai_forms(&mut self) {
+        let sec = self.sec;
+        if self.shown == Shown::All {
+            self.one.retain(|(section, _), _| *section != sec);
+        } else {
+            self.built[sec] = None;
+            self.one.retain(|(section, group), _| *section != sec || self.shown == Shown::One(*group));
         }
     }
 
@@ -1335,7 +1366,7 @@ impl SettingsPage {
             Hit::CloseSave => {
                 self.closing = false;
                 match self.save() {
-                    Outcome::Saved(keys) if self.draft.alert_warning.is_none() => {
+                    Outcome::Saved(keys) if self.draft.alert_warning.is_none() && !self.draft.ai_dirty() => {
                         self.saved_on_close = keys;
                         Outcome::Quit
                     }
@@ -1681,7 +1712,7 @@ impl SettingsPage {
     /// AI's web lookup, with no provider chosen) is not offered.
     pub fn found(&mut self, _before: &str) {
         self.disarm();
-        let ai_off = self.draft.env.ai.provider == sprawl_advisor::config::Provider::Off;
+        let ai_off = self.draft.ai.config.provider == sprawl_advisor::config::Provider::Off;
         self.hits = settings_data::find(self.find.text()).into_iter().filter(|h| !(ai_off && h.2 == "aiWebLookup")).collect();
         self.pick = 0;
     }
@@ -1757,6 +1788,16 @@ impl SettingsPage {
         let Some(slot) = slot else { return Outcome::Redraw };
         self.note = None;
         self.disarm();
+        if let Slot::Ai(field) = slot {
+            if self.draft.ai.change(*field, value) {
+                self.remake_ai();
+                self.reveal = Some(field.key());
+            } else {
+                self.forget_other_ai_forms();
+                self.refresh_shown();
+            }
+            return Outcome::Redraw;
+        }
         let text = match &value {
             Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
             Value::Choice(i) => i.to_string(),
@@ -1768,6 +1809,9 @@ impl SettingsPage {
             Slot::Pref(key) => {
                 self.draft.set(key, text);
                 self.edits += 1;
+                if *key == "offline" && self.draft.on("offline") {
+                    self.draft.ai.cancel_request();
+                }
                 if *key == MODE_KEY {
                     self.draft.mode_picked();
                     out = Outcome::Mode(self.draft.index(MODE_KEY));
@@ -1807,6 +1851,7 @@ impl SettingsPage {
             self.disarm();
         }
         match slot {
+            Slot::Act(Act::Ai(action)) => self.ai_action(*action),
             Slot::Item(key, i) => {
                 let mut paths = sprawl_advisor::program_folders::parse(self.draft.get(key)).unwrap_or_default();
                 if *i < paths.len() {
@@ -1870,6 +1915,32 @@ impl SettingsPage {
             }
             _ => Outcome::Redraw,
         }
+    }
+
+    fn ai_action(&mut self, action: AiAction) -> Outcome {
+        let draft = &mut self.draft;
+        let offline = draft.on("offline");
+        let request = matches!(action, AiAction::Detect | AiAction::Test | AiAction::UseDetected);
+        let refused = if request {
+            draft.ai.request_refusal(&draft.store, &draft.settings, offline)
+        } else {
+            draft.ai.unavailable(&draft.store)
+        };
+        if let Some(why) = refused {
+            self.note = Some((why.into(), true));
+            return Outcome::Redraw;
+        }
+        self.note = match action {
+            AiAction::Detect | AiAction::Test => Some(match draft.ai.start(action, &draft.store, &draft.settings, offline, self.ai_wake.clone()) {
+                Ok(note) => (note.into(), false),
+                Err(why) => (why, true),
+            }),
+            AiAction::UseDetected => { draft.ai.use_detected(); None }
+            AiAction::Forget => { draft.ai.forget_key(); None }
+            AiAction::Remove => { draft.ai.remove_provider(); None }
+        };
+        self.remake_ai();
+        Outcome::Redraw
     }
 
     // ---- the bar and the header ------------------------------------------------------------
@@ -2956,8 +3027,8 @@ mod tests {
     }
 
     /// Settings > Scanning's administrator rows, as 1.0.16 shows them: Always run as administrator
-    /// is a live switch; the Windows menu and clean-up commands only while elevated (the store
-    /// they are kept in takes no other writer); the three whose features return in 2.1 show their
+    /// is a live switch; permissions are editable only while elevated (the store
+    /// they are kept in takes no other writer); the features that return in 2.1 show their
     /// value, greyed with that reason, elevated or not.
     #[test]
     fn the_administrator_rows_are_live_only_where_this_build_acts_on_them() {
@@ -3251,7 +3322,7 @@ mod tests {
         // the web lookup is found with a provider, and not without
         r.page.find_text("search the web");
         assert!(r.page.hits().iter().any(|h| h.2 == "aiWebLookup"));
-        r.page.draft.env.ai.provider = sprawl_advisor::config::Provider::Off;
+        r.page.draft.ai.config.provider = sprawl_advisor::config::Provider::Off;
         r.page.find_text("search the web");
         assert!(r.page.hits().iter().all(|h| h.2 != "aiWebLookup"));
     }
@@ -3369,27 +3440,25 @@ mod tests {
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 
-    /// The AI and the community are 2.1's: every control for them is fixed with the shared note
-    /// (the provider rows, the web lookup, the request log, what the AI said about folders, the
-    /// community switch and its interval), and no row anywhere tells the user to change a
-    /// setting "in Sprawl", which was the WinUI front end's.
+    /// Pictures and diagnostic runs cannot use the AI settings. The log actions and community
+    /// controls still have their 2.1 notes.
     #[test]
-    fn ai_and_community_controls_say_they_return_in_2_1_and_no_row_sends_you_to_sprawl() {
+    fn a_picture_cannot_use_ai_and_the_deferred_controls_have_plain_reasons() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("aiWebLookup").map(|id| b.form.disabled_reason(id).map(str::to_string)));
-        assert_eq!(why, Some(Some(sprawl_shell::later::AI.to_string())), "aiWebLookup");
+        assert_eq!(why, Some(Some("AI settings are unavailable in this run.".into())), "aiWebLookup");
         for key in ["communityFetch", "tuneCommunityDays"] {
             let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
             assert_eq!(why, Some(Some(sprawl_shell::later::COMMUNITY.to_string())), "{key}");
         }
-        // the actions: the provider's rows, the log's Open and Clear, and Forget
+        // The log's Open and Clear, and forgetting the AI's folder labels.
         let acts = r.page.find_shown(|b| {
             let mut got = Vec::new();
             for (i, slot) in b.slots.iter().enumerate() {
                 if let Slot::Act(Act::NotWired(what)) = slot {
-                    let ai = what.starts_with("Wiz") || ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
+                    let ai = ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
                     if ai {
                         got.push((what.to_string(), b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
                     }
@@ -3397,7 +3466,7 @@ mod tests {
             }
             Some(got)
         }).unwrap();
-        assert!(acts.len() >= 5, "{acts:?}");
+        assert_eq!(acts.len(), 3, "{acts:?}");
         for (what, why) in &acts {
             assert_eq!(why.as_deref(), Some(sprawl_shell::later::AI), "{what}");
         }
@@ -3448,10 +3517,10 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 12, "{seen} unwired buttons walked");
+        assert!(seen >= 10, "{seen} unwired buttons walked");
         // a press on one that still got through says its row's reason and changes nothing
         let draft = r.page.draft.get("programFolders").to_string();
-        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP), ("WizModel", sprawl_shell::later::AI)] {
+        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP), ("PfB_logOpen", sprawl_shell::later::AI)] {
             let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
             assert!(r.page.note().is_some_and(|(t, _)| t == said), "{what}");
         }
