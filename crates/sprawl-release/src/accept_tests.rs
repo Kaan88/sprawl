@@ -51,13 +51,14 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-fn scratch(tag: &str) -> PathBuf {
+fn scratch(tag: &str) -> (PathBuf, crate::TestCleanup) {
     let dir = std::env::temp_dir().join(format!("sprawl-release-accept-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let cleanup = crate::TestCleanup(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     // temp_dir() can be an 8.3 short name (as on a runner), while staged files are opened by
     // their long path: say it the long way
-    sprawl_core::canonical_root(&dir)
+    (sprawl_core::canonical_root(&dir), cleanup)
 }
 
 /// The bytes of each released file of a release made in a test.
@@ -198,7 +199,7 @@ fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) 
 
 #[test]
 fn a_release_this_tool_writes_is_taken_by_1_0_16s_updater() {
-    let dir = scratch("good");
+    let (dir, _cleanup) = scratch("good");
     let out = release_folder(&dir);
     let rel = github_release(&out, V);
     let avail = one_oh_sixteen_takes(&rel, &out, &dir, &test_keys()).map_err(|(at, why)| format!("{at:?}: {why}")).unwrap();
@@ -286,7 +287,7 @@ fn what_1_0_16_refuses_the_build_refuses_too() {
         ("release notes over 64 KiB (1.0.16 would take them)", long_notes, Then::Takes),
     ];
     for (what, change, then) in cases {
-        let dir = scratch("bad");
+        let (dir, _cleanup) = scratch("bad");
         let out = release_folder(&dir);
         let mut m: Manifest = serde_json::from_slice(&std::fs::read(out.join(MANIFEST)).unwrap()).unwrap();
         let mut rel = github_release(&out, V);
@@ -315,7 +316,7 @@ fn what_1_0_16_refuses_the_build_refuses_too() {
 
 #[test]
 fn a_release_not_newer_than_1_0_16_is_never_offered() {
-    let dir = scratch("old");
+    let (dir, _cleanup) = scratch("old");
     let out = release_folder(&dir);
     let mut m: Manifest = serde_json::from_slice(&std::fs::read(out.join(MANIFEST)).unwrap()).unwrap();
     m.version = check::FLOOR.into();
@@ -338,19 +339,19 @@ fn real_dll() -> Option<Vec<u8>> {
 fn publish_checks_the_files_it_uploads_again() {
     let port = check::tests::port(V);
     // a folder whose list and signature are right, but whose program isn't the port
-    let dir = scratch("publish-winui");
+    let (dir, _cleanup) = scratch("publish-winui");
     let winui = check::tests::program(&[("FileVersion", V), ("ProductVersion", V), ("InternalName", "sprawl"), ("OriginalFilename", check::PROGRAM)]);
     let out = release_folder_with(&dir, &winui, &content(check::BOOTSTRAP));
     assert!(check::accepted(&out, V, &test_keys(), &release_assets(&out, V)).is_ok(), "1.0.16's rules alone would take it");
     assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains("not the port"));
     let _ = std::fs::remove_dir_all(&dir);
     // stand-in bytes for the program: not even a Windows program
-    let dir = scratch("publish-fake");
+    let (dir, _cleanup) = scratch("publish-fake");
     let out = release_folder(&dir);
     assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains("not a Windows program"));
     let _ = std::fs::remove_dir_all(&dir);
     // the port, and a DLL that isn't 1.0.16's
-    let dir = scratch("publish-dll");
+    let (dir, _cleanup) = scratch("publish-dll");
     let out = release_folder_with(&dir, &port, &content(check::BOOTSTRAP));
     assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains(check::BOOTSTRAP));
     let _ = std::fs::remove_dir_all(&dir);
@@ -358,7 +359,7 @@ fn publish_checks_the_files_it_uploads_again() {
         eprintln!("no sdk\\ folder (tools\\setup.ps1): a release that publish takes was not checked");
         return;
     };
-    let dir = scratch("publish-good");
+    let (dir, _cleanup) = scratch("publish-good");
     let out = release_folder_with(&dir, &port, &dll);
     let assets = publish_checks(&out, V, &test_keys(), &made()).unwrap();
     assert_eq!(assets, release_assets(&out, V));
@@ -425,7 +426,7 @@ fn an_earlier_or_failed_build_leaves_nothing_to_publish() {
     }
     // an earlier build that publish would take, then a build at the same commit that fails at
     // its first step after the clearing: nothing there can be published
-    let dir = scratch("put-early");
+    let (dir, _cleanup) = scratch("put-early");
     let dll = real_dll();
     let out = release_folder_with(&dir, &check::tests::port(V), dll.as_deref().unwrap_or(b"no sdk"));
     std::fs::write(out.join(COMMIT), "0123456789abcdef0123456789abcdef01234567").unwrap();
@@ -439,7 +440,7 @@ fn an_earlier_or_failed_build_leaves_nothing_to_publish() {
     assert!(clear(&dir.join("bad\0name")).unwrap_err().contains("could not tell"));
     // the folder a build is made in is not in dist\
     assert!(!staging(V).starts_with("dist"), "{}", staging(V).display());
-    let dir = scratch("put");
+    let (dir, _cleanup) = scratch("put");
     let (out, stage) = (dir.join("dist").join(format!("v{V}")), dir.join("stage"));
     // an earlier build: its commit.txt and a file this one doesn't make
     std::fs::create_dir_all(&out).unwrap();
@@ -488,7 +489,7 @@ fn the_built_release_is_taken_by_1_0_16s_updater() {
     check::check_bootstrap(&std::fs::read(out.join(check::BOOTSTRAP)).unwrap()).unwrap();
     check::check_program(&std::fs::read(out.join(check::PROGRAM)).unwrap(), V).unwrap();
     assert!(out.join(COMMIT).is_file());
-    let dir = scratch("built");
+    let (dir, _cleanup) = scratch("built");
     let avail = one_oh_sixteen_takes(&github_release(&out, V), &out, &dir, &sprawl_install::PUBLIC_KEYS).map_err(|(at, why)| format!("{at:?}: {why}")).unwrap();
     assert_eq!(avail.files.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(), m.files);
     let _ = std::fs::remove_dir_all(&dir);
@@ -519,8 +520,8 @@ fn the_recovery_copy_1_0_16_leaves_is_retired_by_2_0s_start() {
         }))
         .unwrap()
     };
-    let copy = |tag: &str, exe_now: &[u8], new_version: &str| -> PathBuf {
-        let app = scratch(tag);
+    let copy = |tag: &str, exe_now: &[u8], new_version: &str| -> (PathBuf, crate::TestCleanup) {
+        let (app, cleanup) = scratch(tag);
         std::fs::write(app.join(check::PROGRAM), exe_now).unwrap();
         std::fs::write(app.join(check::BOOTSTRAP), &new_dll).unwrap();
         let rec = app.join(sprawl_install::recovery::DIRECTORY);
@@ -530,21 +531,21 @@ fn the_recovery_copy_1_0_16_leaves_is_retired_by_2_0s_start() {
         std::fs::write(rec.join(check::BOOTSTRAP), &old_dll).unwrap();
         std::fs::write(rec.join("README.txt"), b"Sprawl update recovery\r\n").unwrap();
         std::fs::write(rec.join("READY"), b"Complete previous launch bundle\r\n").unwrap();
-        app
+        (app, cleanup)
     };
     // 2.0 runs, its bundle in place: the recovery copy goes
-    let app = copy("recovery-match", &new_exe, V);
+    let (app, _cleanup) = copy("recovery-match", &new_exe, V);
     update_apply::startup_cleanup(Some(&app), None);
     assert!(!app.join(sprawl_install::recovery::DIRECTORY).exists(), "1.0.16's recovery copy retired");
     assert_eq!(std::fs::read(app.join(check::PROGRAM)).unwrap(), new_exe);
     let _ = std::fs::remove_dir_all(&app);
     // a program that isn't the bundle the record names: kept
-    let app = copy("recovery-other", b"something else", V);
+    let (app, _cleanup) = copy("recovery-other", b"something else", V);
     update_apply::startup_cleanup(Some(&app), None);
     assert!(app.join(sprawl_install::recovery::DIRECTORY).join("recovery.json").exists(), "kept: the folder holds neither bundle");
     let _ = std::fs::remove_dir_all(&app);
     // a record for another version than the one running: kept
-    let app = copy("recovery-version", &new_exe, "9.9.9");
+    let (app, _cleanup) = copy("recovery-version", &new_exe, "9.9.9");
     update_apply::startup_cleanup(Some(&app), None);
     assert!(app.join(sprawl_install::recovery::DIRECTORY).join("READY").exists(), "kept: not this version's update");
     let _ = std::fs::remove_dir_all(&app);

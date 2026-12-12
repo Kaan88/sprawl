@@ -618,6 +618,7 @@ mod tests {
         // nothing before the script was fixed
         for shell in shells {
             let dir = std::env::temp_dir().join(format!("sprawl-hub-test-{}-{shell}", std::process::id()));
+            let _cleanup = crate::TestCleanup(dir.clone());
             std::fs::create_dir_all(&dir).unwrap();
             let setup = dir.join("Sprawl-Setup-9.9.9.exe");
             std::fs::write(&setup, vec![7u8; 5000]).unwrap();
@@ -682,5 +683,16 @@ mod tests {
         assert_eq!(f["Silent"], "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
         // Setup's own [Run] starts Sprawl only when not silent, so the silent run starts nothing
         assert!(!f["Silent"].as_str().unwrap().contains("RESTARTSPRAWL"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestCleanup(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
