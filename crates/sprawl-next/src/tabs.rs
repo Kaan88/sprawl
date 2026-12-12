@@ -380,6 +380,9 @@ pub trait Body {
         None
     }
 
+    /// Clear the marked rows when a confirmed overwrite starts.
+    fn clear_marks(&mut self) {}
+
     /// The Keep list as the body holds it (the Cleaners tab's memory, shared with the Advisor).
     fn kept_paths(&self) -> Option<Vec<PathBuf>> {
         None

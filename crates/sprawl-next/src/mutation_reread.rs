@@ -254,7 +254,7 @@ fn read_now(path: &Path) -> Read {
 
 /// The row's containing branch, bounded by its own live scan root (including combined scans).
 /// A bounded read at the root cannot discover a sibling created by a shell extension.
-fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
+pub(crate) fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
     let mut node = sprawl_advisor::find_path(tree, path)?;
     if tree.path_of(node) != path {
         return None;

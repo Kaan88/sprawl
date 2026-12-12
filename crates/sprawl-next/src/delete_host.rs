@@ -18,7 +18,7 @@ use sprawl_shell::manual_delete::{self as md, Picked};
 
 use crate::deleting::{Btn, Modal, Scene};
 use crate::page;
-use crate::rowmenu::{MapTile, SearchRows};
+use crate::rowmenu::{MapTile, SearchRows, Surface, Target};
 use crate::tabs::DeleteRows;
 use crate::{search_ui, Msg, Next};
 
@@ -61,18 +61,7 @@ impl Next {
     fn delete_view(&mut self, tab: usize, permanent: bool) {
         let files = tab == page::FILES_TAB;
         let (none, stale) = md::pick_words(files);
-        let picked = self.page.slots.get_mut(tab).and_then(|s| s.body()).and_then(|b| b.delete_rows());
-        let Some((tree, rows)) = picked else {
-            if self.page.tree.is_some() {
-                self.refuse(crate::preparing_note(tab));
-            }
-            return;
-        };
-        // the view's rows are of the scan on screen, or nothing is taken from them
-        if !self.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &tree)) {
-            self.refuse(crate::preparing_note(tab));
-            return;
-        }
+        let Some((_, rows)) = self.view_delete_rows(tab) else { return };
         let scene = self.delete_scene();
         match rows {
             // Tree View says nothing with nothing picked (as 1.0.16); File View says pick first
@@ -82,6 +71,62 @@ impl Next {
             DeleteRows::One(n) => self.page.deleting.one(&scene, n, permanent, Picked::ByHand),
             DeleteRows::Many(nodes) => self.page.deleting.many(&scene, nodes, permanent, Picked::ByHand),
         }
+    }
+
+    fn view_delete_rows(&mut self, tab: usize) -> Option<(Arc<sprawl_core::Tree>, DeleteRows)> {
+        let picked = self.page.slots.get_mut(tab).and_then(|s| s.body()).and_then(|b| b.delete_rows());
+        let Some((tree, rows)) = picked else {
+            if self.page.tree.is_some() {
+                self.refuse(crate::preparing_note(tab));
+            }
+            return None;
+        };
+        // the view's rows are of the scan on screen, or nothing is taken from them
+        if !self.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &tree)) {
+            self.refuse(crate::preparing_note(tab));
+            return None;
+        }
+        Some((tree, rows))
+    }
+
+    /// Tree and File View use the same picks as Delete. The map's menu uses only its tile,
+    /// and a tile still has to belong to the displayed scan even if its row is folded away.
+    pub(crate) fn overwrite_row_menu(&mut self, target: Target) {
+        self.page.said = None;
+        if target.surface == Surface::Search || !matches!(self.page.tab, page::TREE_TAB | page::FILES_TAB) {
+            self.refuse(sprawl_shell::search_logic::OVERWRITE_ONLY);
+            return;
+        }
+        if !target.on_scan {
+            return;
+        }
+        let (tree, rows) = if let Some(tile) = target.tile {
+            if !tile.still_shown(self.page.shown_tree()) {
+                self.refuse("The scan changed since that menu was opened, so nothing was done.");
+                return;
+            }
+            (tile.tree, if tile.node == sprawl_core::ROOT { DeleteRows::Nothing } else { DeleteRows::One(tile.node) })
+        } else {
+            let Some(picked) = self.view_delete_rows(self.page.tab) else { return };
+            picked
+        };
+        let nodes = match rows {
+            DeleteRows::Nothing => Vec::new(),
+            DeleteRows::One(n) => vec![n],
+            DeleteRows::Many(nodes) => nodes,
+            DeleteRows::Stale => {
+                self.refuse("Some of what is picked is not a file in this list, so nothing was overwritten. Pick the files again.");
+                return;
+            }
+        };
+        if nodes.is_empty() {
+            self.refuse("Pick the file or folder to overwrite and delete first.");
+            return;
+        }
+        let rows = nodes.into_iter().map(|n| (n, self.view_row_path(tree.path_of(n)))).collect();
+        let scene = self.delete_scene();
+        self.page.deleting.overwrite(&scene, rows);
+        self.delete_settle();
     }
 
     /// A Delete of Search's results `rows` (the picks, or the keyboard's row): only what is
@@ -150,11 +195,11 @@ impl Next {
 
     /// On the window's wakes: the check's answer and the Delete's progress and end; true when
     /// a Delete asked to stop for a close has stopped and the window is to close.
-    pub(crate) fn delete_background(&mut self) -> bool {
+    pub(crate) fn delete_background(&mut self) -> (bool, Option<crate::overwriting::Change>) {
         // nothing in hand (most wakes): no scene is made (it copies the Keep list)
         if !self.page.deleting.card() {
             self.delete_settle();
-            return false;
+            return (false, None);
         }
         let scene = self.delete_scene();
         let polled = self.page.deleting.poll(&scene);
@@ -162,7 +207,7 @@ impl Next {
         if !polled.rescans.is_empty() && polled.rescans_scan == self.page.scan_id {
             self.apply_rescans(&polled.rescans);
         }
-        polled.close
+        (polled.close, polled.overwrite)
     }
 
     /// Esc while a check runs cancels it (1.0.16's `stop_scan`); leaving the tab does too.
@@ -185,8 +230,14 @@ impl Next {
             }
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
+                let overwrite = matches!(self.page.deleting.modals.front(), Some(Modal::Overwrite { .. }));
                 let scene = self.delete_scene();
                 self.page.deleting.answer(&scene, btn);
+                if overwrite && self.page.deleting.run.is_some() {
+                    if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+                        body.clear_marks();
+                    }
+                }
                 self.page.delete_bar.cancel();
                 self.delete_settle();
             }
@@ -229,7 +280,7 @@ impl Next {
     /// double-click time (a press within it of the sheet's first drawing is not counted).
     pub(crate) fn delete_sheet_event(&mut self, event: &Event, now: Instant, double_click: std::time::Duration) -> Option<Btn> {
         let m = self.page.deleting.modals.front_mut()?;
-        let two = matches!(m, Modal::Confirm { .. });
+        let two = matches!(m, Modal::Confirm { .. } | Modal::Overwrite { .. });
         let ui = m.ui();
         // the words' scroll bar first
         let (bars, mut vp) = crate::delete_draw::sheet_bars(ui);
@@ -514,7 +565,7 @@ mod tests {
         let reads = std::rc::Rc::new(std::cell::Cell::new(0));
         n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(KeepReads(reads.clone()));
         for _ in 0..3 {
-            assert!(!n.delete_background());
+            assert!(!n.delete_background().0);
         }
         assert_eq!(reads.get(), 0, "idle: no scene");
         n.page.cursor = Some(0);
@@ -705,5 +756,66 @@ mod tests {
         t.picks.select(Some(sprawl_core::ROOT));
         assert_eq!(t.delete_rows().unwrap().1, DeleteRows::Nothing, "never the root");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct ReviewOnly(PathBuf);
+
+    impl crate::overwriting::Io for ReviewOnly {
+        fn verify(&self, row: &crate::row_action::RowPath) -> Result<(), String> {
+            assert!(row.named_path().starts_with(&self.0));
+            Ok(())
+        }
+
+        fn overwrite(&self, _: &Path, _: &sprawl_advisor::clean::Spare, _: &AtomicBool, _: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
+            panic!("opening the warning must not start an overwrite");
+        }
+    }
+
+    struct ReviewRows(Arc<sprawl_core::Tree>, Vec<usize>);
+
+    impl crate::tabs::Body for ReviewRows {
+        fn paint(&mut self, _: &mut mdshared_ui::gfx::Painter, _: mdshared_ui::gfx::Rect, _: &crate::tabs::Frame) {}
+
+        fn delete_rows(&self) -> Option<(Arc<sprawl_core::Tree>, DeleteRows)> {
+            Some((self.0.clone(), DeleteRows::Many(self.1.clone())))
+        }
+    }
+
+    #[test]
+    fn overwrite_row_menu_uses_tree_and_file_picks_or_just_the_map_tile() {
+        let (mut n, base, _cleanup) = window("overwrite-routes");
+        let tree = n.page.tree.clone().unwrap();
+        let at = |path: &str| sprawl_advisor::find_path(&tree, &base.join(path)).unwrap();
+        let (a, b, d, c) = (at("a.bin"), at("b.bin"), at("d"), at("d\\c.bin"));
+        n.page.deleting.overwrite_io = Arc::new(ReviewOnly(base.clone()));
+        let asked = |n: &Next| match n.page.deleting.modals.front() {
+            Some(Modal::Overwrite { ask, .. }) => ask.rows.iter().map(|(node, _)| *node).collect::<Vec<_>>(),
+            _ => panic!("expected the overwrite warning"),
+        };
+        for (tab, surface, picks) in [
+            (page::TREE_TAB, Surface::Tree, vec![a, d]),
+            (page::FILES_TAB, Surface::Files, vec![a, b]),
+        ] {
+            n.page.tab = tab;
+            n.page.slots[tab] = crate::tabs::Slot::built(ReviewRows(tree.clone(), picks.clone()));
+            let target = n.view_target(surface, vec![tree.path_of(a)], 2, true);
+            n.overwrite_row_menu(target.clone());
+            assert_eq!(asked(&n), picks);
+            n.page.deleting.modals.clear();
+
+            let mut tile = target;
+            tile.tile = Some(MapTile { tree: tree.clone(), node: c });
+            n.overwrite_row_menu(tile.clone());
+            assert_eq!(asked(&n), [c]);
+            n.page.deleting.modals.clear();
+
+            tile.tile = Some(MapTile { tree: Arc::new((*tree).clone()), node: c });
+            n.overwrite_row_menu(tile);
+            assert!(n.page.said.as_deref().is_some_and(|s| s.contains("scan changed")));
+        }
+        n.page.tab = page::SEARCH_TAB;
+        n.overwrite_row_menu(n.view_target(Surface::Search, vec![tree.path_of(a)], 1, true));
+        assert_eq!(n.page.said.as_deref(), Some(sprawl_shell::search_logic::OVERWRITE_ONLY));
+        assert!(!n.page.deleting.modal() && !n.page.deleting.card());
     }
 }

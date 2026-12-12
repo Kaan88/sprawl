@@ -78,6 +78,7 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
     let (title, text, yes, danger) = match m {
         Modal::Notice { title, text, .. } => (title.clone(), text.clone(), None, false),
         Modal::Confirm { ask, text, danger, .. } => (ask.q.title.to_string(), text.clone(), Some(ask.q.yes), *danger),
+        Modal::Overwrite { text, .. } => (crate::overwriting::TITLE.to_string(), text.clone(), Some(crate::overwriting::YES), true),
     };
     let ui = m.ui();
     sheet(p, window, pal, ink, high_contrast, &title, &text, yes, danger, ui, bar);

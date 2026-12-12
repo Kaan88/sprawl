@@ -391,10 +391,14 @@ fn extra_room(h: &win::Handle, plan: &Plan) -> u64 {
 /// Why there isn't room for `extra` more bytes on the drive holding `p`, if there isn't: it must
 /// fit, and a GB must stay free besides.
 fn room_for(p: &Path, extra: u64) -> Option<String> {
+    room_for_with(extra, || free_space(p))
+}
+
+fn room_for_with(extra: u64, free_space: impl FnOnce() -> Option<u64>) -> Option<String> {
     if extra == 0 {
         return None;
     }
-    match free_space(p) {
+    match free_space() {
         Some(free) if extra > free.saturating_sub(FREE_MARGIN) => Some(format!(
             "writing over it needs {} more and the drive has {} free, which isn't enough to spare a GB besides",
             bytes(extra),
@@ -1296,6 +1300,15 @@ mod tests {
 
     fn zeros(dir: &Path) -> usize {
         std::fs::read_dir(dir).unwrap().flatten().count()
+    }
+
+    #[test]
+    fn overwriting_needs_extra_space_plus_a_gib_only_when_it_grows() {
+        assert_eq!(room_for_with(0, || panic!("a non-growing file needs no free-space probe")), None);
+        assert_eq!(room_for_with(64, || Some(FREE_MARGIN + 64)), None);
+        assert!(room_for_with(64, || Some(FREE_MARGIN + 63)).unwrap().contains("isn't enough"));
+        assert!(room_for_with(1, || Some(0)).is_some());
+        assert!(room_for_with(1, || None).unwrap().contains("couldn't be read"));
     }
 
     #[test]

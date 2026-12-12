@@ -103,8 +103,7 @@ pub fn foot_progress(verb: DeleteVerb, so_far: &str) -> String {
 
 /// The running card's title: "Deleting 3 items...".
 pub fn card_title(verb: DeleteVerb, count: usize) -> String {
-    let what = if count == 1 { "1 item".to_string() } else { format!("{count} items") };
-    format!("{} {what}...", verb.doing())
+    format!("{} {}...", verb.doing(), plural(count as u64, "item"))
 }
 
 /// The running card's line under the bar, and the bar's share (0 to 1). `size` writes bytes.

@@ -79,6 +79,9 @@ fn settle(d: &mut Deleting, scene: &Scene) -> Polled {
             all.rescans = p.rescans;
             all.rescans_scan = p.rescans_scan;
         }
+        if p.overwrite.is_some() {
+            all.overwrite = p.overwrite;
+        }
         if d.check.is_none() && d.run.is_none() {
             return all;
         }
@@ -109,12 +112,13 @@ fn title_of(d: &Deleting) -> Option<String> {
     match d.modals.front()? {
         Modal::Notice { title, .. } => Some(title.clone()),
         Modal::Confirm { ask, .. } => Some(ask.q.title.to_string()),
+        Modal::Overwrite { .. } => Some(ow::TITLE.into()),
     }
 }
 
 fn text_of(d: &Deleting) -> String {
     match d.modals.front() {
-        Some(Modal::Notice { text, .. } | Modal::Confirm { text, .. }) => text.clone(),
+        Some(Modal::Notice { text, .. } | Modal::Confirm { text, .. } | Modal::Overwrite { text, .. }) => text.clone(),
         None => String::new(),
     }
 }
@@ -512,4 +516,151 @@ fn a_name_protected_item_is_warned_about_by_hand_and_refused_strictly() {
     d.one(&scene, n, false, Picked::Strict);
     assert!(title_of(&d).as_deref() == Some("Not deleted") && text_of(&d).contains("protected"), "{}", text_of(&d));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[derive(Default)]
+struct OverwriteProbe {
+    base: PathBuf,
+    reject_worker_path: Option<PathBuf>,
+    calls: std::sync::Mutex<Vec<PathBuf>>,
+    writes: std::sync::Mutex<Vec<PathBuf>>,
+    entered: Option<mpsc::Sender<()>>,
+    resume: Option<std::sync::Mutex<mpsc::Receiver<()>>>,
+}
+
+impl ow::Io for OverwriteProbe {
+    fn verify(&self, row: &RowPath) -> Result<(), String> {
+        let path = row.named_path();
+        assert!(path.starts_with(&self.base) && path != self.base);
+        let mut calls = self.calls.lock().unwrap();
+        let worker = calls.iter().filter(|p| *p == path).count() == 2;
+        calls.push(path.to_path_buf());
+        if worker && self.reject_worker_path.as_deref() == Some(path) {
+            return Err("The drive has changed.".into());
+        }
+        Ok(())
+    }
+
+    fn overwrite(&self, path: &Path, spare: &sprawl_advisor::clean::Spare, _: &AtomicBool, progress: &mut dyn FnMut(u64)) -> sprawl_advisor::overwrite::Outcome {
+        assert!(path.starts_with(&self.base) && path != self.base);
+        assert!(spare.since.is_some() && spare.seen.is_some() && !spare.take_new && spare.warned.is_none());
+        if let Some(tx) = &self.entered {
+            tx.send(()).unwrap();
+            self.resume.as_ref().unwrap().lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        self.writes.lock().unwrap().push(path.to_path_buf());
+        progress(10);
+        let damaged = if self.entered.is_some() {
+            (0..15).map(|i| format!("{} damage {i}", path.display())).collect()
+        } else {
+            Vec::new()
+        };
+        sprawl_advisor::overwrite::Outcome { files: 1, bytes: 10, overwritten: 10, damaged, ..Default::default() }
+    }
+}
+
+fn overwrite_picks(scene: &Scene, base: &Path, names: &[&str]) -> Vec<(usize, RowPath)> {
+    names.iter().map(|name| {
+        let path = base.join(name);
+        (node(scene, &path), RowPath::new(path, None))
+    }).collect()
+}
+
+#[test]
+fn overwrite_has_its_own_warning_and_rechecks_the_scan_and_every_pick() {
+    let (base, _cleanup) = temp("overwrite-review");
+    let mut scene = scanned(&base, &["a.bin", "b.bin", "profile\\Default\\Login Data"]);
+    let probe = Arc::new(OverwriteProbe { base: base.clone(), ..Default::default() });
+    let mut d = deleting(Fake::default());
+    d.overwrite_io = probe.clone();
+    d.overwrite(&scene, overwrite_picks(&scene, &base, &["profile"]));
+    assert_eq!(title_of(&d).as_deref(), Some(ow::REFUSED));
+    assert!(text_of(&d).contains("protected"));
+    d.modals.clear();
+
+    let picks = overwrite_picks(&scene, &base, &["a.bin", "b.bin"]);
+    d.overwrite(&scene, picks.clone());
+    assert!(!d.card());
+    assert_eq!(title_of(&d).as_deref(), Some(ow::TITLE));
+    let text = text_of(&d);
+    for line in ["a.bin", "b.bin", "2 items, 20 B", "random data", "named streams", "hard link", "harder to recover"] {
+        assert!(text.contains(line), "missing {line} in {text}");
+    }
+    d.answer(&scene, Btn::No);
+    assert!(!d.modal() && !d.card());
+
+    d.overwrite(&scene, picks.clone());
+    scene.scan_id += 1;
+    click_yes(&mut d, &scene);
+    assert!(text_of(&d).contains("The scan changed while the question was open"));
+    d.modals.clear();
+
+    d.overwrite(&scene, picks.clone());
+    scene.busy = Some("Scan results may be out of date.".into());
+    click_yes(&mut d, &scene);
+    assert!(text_of(&d).contains("out of date"));
+    d.modals.clear();
+    scene.busy = None;
+
+    d.overwrite(&scene, picks);
+    std::fs::remove_file(base.join("b.bin")).unwrap();
+    click_yes(&mut d, &scene);
+    assert!(text_of(&d).contains("no longer there"));
+    assert!(!d.card() && probe.writes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn overwrite_worker_refuses_a_late_volume_change_and_returns_the_affected_branch() {
+    let (base, _cleanup) = temp("overwrite-volume");
+    let scene = scanned(&base, &["d\\a.bin", "b.bin"]);
+    let probe = Arc::new(OverwriteProbe { base: base.clone(), reject_worker_path: Some(base.join("b.bin")), ..Default::default() });
+    let mut d = deleting(Fake::default());
+    d.overwrite_io = probe.clone();
+    d.overwrite(&scene, overwrite_picks(&scene, &base, &["d\\a.bin", "b.bin"]));
+    click_yes(&mut d, &scene);
+    let change = settle(&mut d, &scene).overwrite.unwrap();
+    assert_eq!(change.scan, scene.scan_id);
+    assert_eq!(change.targets, [RowPath::new(base.join("d"), None)]);
+    assert_eq!(change.areas, [base.join("d")]);
+    assert_eq!(*probe.writes.lock().unwrap(), [base.join("d").join("a.bin")]);
+    assert!(text_of(&d).contains("b.bin: not overwritten, The drive has changed"));
+}
+
+#[test]
+fn overwrite_stop_and_close_wait_for_the_current_file_and_report_all_damage() {
+    for close in [false, true] {
+        let (base, _cleanup) = temp("overwrite-stop");
+        let scene = scanned(&base, &["a.bin", "b.bin"]);
+        let (entered, wait) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let probe = Arc::new(OverwriteProbe { base: base.clone(), entered: Some(entered), resume: Some(std::sync::Mutex::new(paused)), ..Default::default() });
+        let mut d = deleting(Fake::default());
+        d.overwrite_io = probe.clone();
+        d.overwrite(&scene, overwrite_picks(&scene, &base, &["a.bin", "b.bin"]));
+        click_yes(&mut d, &scene);
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(d.card_words().unwrap().0, "Overwriting and deleting 2 items...");
+        if close {
+            assert!(d.hold_close(&mut |title, words, button| {
+                assert_eq!((title, button), ("Close Sprawl?", "Stop and close"));
+                assert!(words.contains("An Overwrite and delete is still running"));
+                false
+            }));
+            assert!(!d.run.as_ref().unwrap().stop.load(Ordering::Relaxed));
+            assert!(d.hold_close(&mut |_, _, _| true));
+        } else {
+            d.stop();
+        }
+        assert!(d.card_words().unwrap().0.contains("Stopping"));
+        assert!(!d.poll(&scene).close);
+        resume.send(()).unwrap();
+        let end = settle(&mut d, &scene);
+        assert_eq!(end.close, close);
+        assert_eq!(*probe.writes.lock().unwrap(), [base.join("a.bin")]);
+        assert!(end.overwrite.unwrap().uncertain, "a renamed file can escape a bounded reread at the scan root");
+        assert_eq!(title_of(&d).as_deref(), Some("Some files were damaged"));
+        let text = text_of(&d);
+        assert_eq!(text.matches(" damage ").count(), 15);
+        assert!(text.contains("b.bin: not overwritten, the run was stopped"));
+    }
 }

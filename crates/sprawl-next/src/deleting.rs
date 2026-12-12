@@ -35,6 +35,8 @@ use sprawl_advisor::clean::Surprises;
 use sprawl_core::{Tree, ROOT};
 use sprawl_shell::manual_delete::{self as md, AfterCheck, DeleteBasis, DeleteVerb, Effects, Picked, Question, Take};
 
+use crate::{overwriting as ow, row_action::RowPath};
+
 /// The window as a Delete sees it, made by the window each time it asks (a test makes its own).
 pub struct Scene {
     /// The scan as the views show it: the filter's view when a filter is on.
@@ -80,6 +82,7 @@ struct Check {
 enum RunMsg {
     Progress(u64),
     Done(md::Finished),
+    Overwritten(ow::Finished),
 }
 
 /// A Delete running on its own thread.
@@ -92,6 +95,8 @@ pub struct Run {
     pub done: u64,
     /// The scan it ran on: its rescans go into that scan only.
     scan_id: u64,
+    /// The approved branches, kept in case an overwrite's worker stops without a report.
+    overwrite: Vec<ow::Work>,
 }
 
 /// A button of a drawn sheet.
@@ -220,12 +225,13 @@ pub enum Modal {
     /// A Delete's question. `found`: what its check found (None: the Advisor's, asked at once);
     /// `checked`: when that check began.
     Confirm { ask: Box<Ask>, found: Option<Box<Surprises>>, checked: Instant, text: String, danger: bool, ui: SheetUi },
+    Overwrite { ask: ow::Ask, text: String, ui: SheetUi },
 }
 
 impl Modal {
     pub fn ui(&mut self) -> &mut SheetUi {
         match self {
-            Modal::Notice { ui, .. } | Modal::Confirm { ui, .. } => ui,
+            Modal::Notice { ui, .. } | Modal::Confirm { ui, .. } | Modal::Overwrite { ui, .. } => ui,
         }
     }
 }
@@ -237,6 +243,7 @@ pub struct Polled {
     /// What each path the Delete went through is now, for the scan numbered `rescans_scan`.
     pub rescans: Vec<(PathBuf, Option<Tree>)>,
     pub rescans_scan: u64,
+    pub overwrite: Option<ow::Change>,
     /// A Delete asked to stop for a close has stopped: the window closes now.
     pub close: bool,
 }
@@ -251,6 +258,7 @@ pub struct Deleting {
     /// The footer's words for the window to show (taken once).
     pub foot: Option<String>,
     fx: Arc<dyn Effects>,
+    pub(crate) overwrite_io: Arc<dyn ow::Io>,
     /// Wakes the window when a worker has something (the app's; none in a test).
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Bytes as the window writes them (Options > Sizes in).
@@ -266,14 +274,14 @@ impl Default for Deleting {
 impl Deleting {
     /// The Delete with its effects `fx` (the app's [`md::Live`], a test's own) and the window's wake.
     pub fn with(fx: Arc<dyn Effects>, wake: Arc<dyn Fn() + Send + Sync>) -> Deleting {
-        Deleting { check: None, modals: VecDeque::new(), run: None, close_after: false, foot: None, fx, wake, size: crate::listing::size }
+        Deleting { check: None, modals: VecDeque::new(), run: None, close_after: false, foot: None, fx, overwrite_io: Arc::new(ow::Live), wake, size: crate::listing::size }
     }
 
     /// A Delete running, for a test: nothing runs, its worker is never there.
     #[cfg(test)]
     pub fn pretend_running(&mut self) {
         let (_, rx) = mpsc::channel();
-        self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0 });
+        self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0, overwrite: Vec::new() });
     }
 
     /// A check runs before a question.
@@ -317,6 +325,79 @@ impl Deleting {
         }
         let t = scene.shown.as_ref()?;
         md::node_refusal(t, n, path, named_ok, scene.filtered)
+    }
+
+    fn overwrite_refusal(&self, scene: &Scene, n: usize, row: &RowPath) -> Option<String> {
+        let path = row.named_path();
+        self.refusal(scene, n, path, false)
+            .or_else(|| sprawl_shell::wiping_logic::whole_drive_refusal(path))
+            .or_else(|| self.overwrite_io.verify(row).err())
+    }
+
+    /// Overwrite has its own warning and no consent to take new or protected files.
+    pub(crate) fn overwrite(&mut self, scene: &Scene, rows: Vec<(usize, RowPath)>) {
+        if self.modal() || rows.is_empty() {
+            return;
+        }
+        let Some(tree) = scene.shown.clone() else { return };
+        for (n, row) in &rows {
+            if let Some(why) = self.overwrite_refusal(scene, *n, row) {
+                self.notice(ow::REFUSED, &why);
+                return;
+            }
+        }
+        let picked: Vec<_> = rows.iter().map(|(n, row)| (*n, row.named_path().to_path_buf())).collect();
+        let total = picked.iter().map(|(n, _)| tree.nodes[*n].size).sum();
+        let text = sprawl_shell::wiping_logic::overwrite_question(&tree, &picked, total, &self.size);
+        let ask = ow::Ask { tree, scan: scene.scan_id, rows };
+        self.modals.push_back(Modal::Overwrite { ask, text, ui: SheetUi::new() });
+    }
+
+    fn overwrite_yes(&mut self, scene: &Scene, ask: ow::Ask) {
+        let Some((since, whole)) = scene.began.zip(scene.whole.as_ref()) else {
+            self.notice(ow::REFUSED, "Sprawl doesn't know when this scan was read. Scan again first.");
+            return;
+        };
+        for (n, row) in &ask.rows {
+            let path = row.named_path();
+            let same = scene.scan_id == ask.scan && scene.shown.as_ref().is_some_and(|t| {
+                Arc::ptr_eq(t, &ask.tree) && *n != ROOT && *n < t.nodes.len() && t.path_of(*n) == path
+            });
+            if !same {
+                self.notice(ow::REFUSED, &format!("The scan changed while the question was open, so nothing was overwritten.\n\n{}", path.display()));
+                return;
+            }
+            if let Some(why) = self.overwrite_refusal(scene, *n, row) {
+                self.notice(ow::REFUSED, &why);
+                return;
+            }
+        }
+        let total = ask.rows.iter().map(|(n, _)| ask.tree.nodes[*n].size).sum();
+        let work: Vec<_> = ask.rows.into_iter().map(|(_, row)| {
+            let reread = crate::mutation_reread::shell_target(whole, row.named_path())
+                .map(|(path, bounded)| (row.at(&path), bounded));
+            ow::Work { row, reread }
+        }).collect();
+        let spare = md::check_spare(since, scene.kept.clone(), Some(sprawl_advisor::clean::seen_in(whole.clone())), None);
+        let skipped = self.fx.exclusions();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (flag, fx, io, wake) = (stop.clone(), self.fx.clone(), self.overwrite_io.clone(), self.wake.clone());
+        let queued = work.clone();
+        let started = std::thread::Builder::new().spawn(move || {
+            let finished = ow::run(queued, spare, skipped, &flag, fx.as_ref(), io.as_ref(), &mut |n| {
+                let _ = tx.send(RunMsg::Progress(n));
+                wake();
+            });
+            let _ = tx.send(RunMsg::Overwritten(finished));
+            wake();
+        });
+        if let Err(e) = started {
+            self.notice(ow::REFUSED, &format!("Sprawl couldn't start the overwrite ({e})."));
+            return;
+        }
+        self.run = Some(Run { rx, stop, verb: DeleteVerb::Overwrite, count: work.len(), total, done: 0, scan_id: ask.scan, overwrite: work });
+        self.foot = Some("Overwriting and deleting...".into());
     }
 
     /// Delete one node of the scan on screen (1.0.16's `delete_single`). Nothing while a sheet
@@ -426,10 +507,14 @@ impl Deleting {
     /// The sheet on top answered `btn`.
     pub fn answer(&mut self, scene: &Scene, btn: Btn) {
         let Some(m) = self.modals.pop_front() else { return };
-        let Modal::Confirm { ask, found, checked, .. } = m else { return };
         if btn != Btn::Yes {
             return;
         }
+        let (ask, found, checked) = match m {
+            Modal::Confirm { ask, found, checked, .. } => (ask, found, checked),
+            Modal::Overwrite { ask, .. } => return self.overwrite_yes(scene, ask),
+            Modal::Notice { .. } => return,
+        };
         match found {
             // counted from when the check began: what it saw is that old
             Some(found) if checked.elapsed() > md::RECHECK_AFTER => self.start_check(scene, *ask, Some(*found)),
@@ -489,7 +574,7 @@ impl Deleting {
             wake();
         });
         let verb = if permanent { DeleteVerb::Forever } else { DeleteVerb::Recycle };
-        self.run = Some(Run { rx, stop, verb, count, total, done: 0, scan_id: scene.scan_id });
+        self.run = Some(Run { rx, stop, verb, count, total, done: 0, scan_id: scene.scan_id, overwrite: Vec::new() });
         self.foot = Some(md::foot_start(permanent).into());
     }
 
@@ -525,6 +610,7 @@ impl Deleting {
         }
         let Some(run) = &mut self.run else { return out };
         let mut done = None;
+        let mut overwritten = None;
         let gone = loop {
             match run.rx.try_recv() {
                 Ok(RunMsg::Progress(n)) => {
@@ -534,6 +620,10 @@ impl Deleting {
                 }
                 Ok(RunMsg::Done(f)) => {
                     done = Some(f);
+                    break false;
+                }
+                Ok(RunMsg::Overwritten(f)) => {
+                    overwritten = Some(f);
                     break false;
                 }
                 Err(mpsc::TryRecvError::Empty) => break false,
@@ -554,11 +644,28 @@ impl Deleting {
             if let Some((title, body)) = md::end_message(Vec::new(), f.notes, &late) {
                 self.notice(title, &body);
             }
-        } else if gone {
-            self.run = None;
+        } else if let Some(mut finished) = overwritten {
+            let run = self.run.take().unwrap();
             out.redraw = true;
             out.close = std::mem::take(&mut self.close_after);
-            self.foot = Some(md::STOPPED_UNEXPECTEDLY.into());
+            self.foot = Some(String::new());
+            if !finished.change.areas.is_empty() {
+                finished.change.scan = run.scan_id;
+                out.overwrite = Some(finished.change);
+            }
+            if let Some((title, body)) = md::end_message(finished.damaged, finished.notes, "") {
+                self.notice(title, &body);
+            }
+        } else if gone {
+            let run = self.run.take().unwrap();
+            out.redraw = true;
+            out.close = std::mem::take(&mut self.close_after);
+            self.foot = Some(if run.verb == DeleteVerb::Overwrite {
+                out.overwrite = Some(ow::Change::interrupted(run.scan_id, run.overwrite));
+                "The overwrite stopped unexpectedly. Scan again to see what is there now."
+            } else {
+                md::STOPPED_UNEXPECTEDLY
+            }.into());
         }
         let _ = scene;
         out
@@ -586,13 +693,19 @@ impl Deleting {
     /// The card's last line: what Stop does while a Delete runs; while the check runs its line
     /// under the bar says that (Stop cancels), so only that Sprawl stays usable.
     pub fn card_note(&self) -> &'static str {
-        if self.run.is_some() { md::CARD_NOTE } else { md::CHECK_NOTE }
+        match self.run.as_ref().map(|run| run.verb) {
+            Some(DeleteVerb::Overwrite) => "You can keep using Sprawl meanwhile. Stop finishes the current file, then stops.",
+            Some(_) => md::CARD_NOTE,
+            None => md::CHECK_NOTE,
+        }
     }
 
     /// The card's words: its title, the line under the bar and the bar's share.
     pub fn card_words(&self) -> Option<(String, String, f64)> {
         if let Some(r) = &self.run {
-            let title = if r.stop.load(Ordering::Relaxed) { md::STOPPING.to_string() } else { md::card_title(r.verb, r.count) };
+            let title = if r.stop.load(Ordering::Relaxed) {
+                if r.verb == DeleteVerb::Overwrite { "Stopping after the current file...".into() } else { md::STOPPING.to_string() }
+            } else { md::card_title(r.verb, r.count) };
             let (sub, share) = md::card_sub(r.done, r.total, &self.size);
             return Some((title, sub, share));
         }
@@ -653,7 +766,7 @@ impl Deleting {
             "running" => {
                 let (_tx, rx) = mpsc::channel();
                 let total: u64 = nodes.iter().map(|&n| t.nodes[n].size).sum::<u64>().max(1);
-                self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done: total * 2 / 5, scan_id: scene.scan_id });
+                self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done: total * 2 / 5, scan_id: scene.scan_id, overwrite: Vec::new() });
             }
             "refused" => self.notice("Not deleted", &format!("{}\n\nis protected (it matches ?:\\Windows). Deleting it could break Windows, an app or your profile.", r"C:\Windows\System32")),
             "left" => {

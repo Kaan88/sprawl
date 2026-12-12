@@ -61,7 +61,7 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
+//! Deliberately not here, until 2.1: Wipe free space, the setup
 //! wizard, the AI, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -132,6 +132,7 @@ mod updates_tests;
 mod update_steps_tests;
 pub(crate) mod menus;
 mod mutation_reread;
+mod overwriting;
 pub(crate) mod page;
 mod question;
 mod row_action;
@@ -2512,24 +2513,29 @@ impl Next {
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
-        self.page.slots.iter().any(|s| s.file_op_running()).then_some(why)
+        (self.page.deleting.run.as_ref().is_some_and(|run| run.verb == sprawl_shell::manual_delete::DeleteVerb::Overwrite)
+            || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
     }
 
     /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
     /// scan brought up to date with what a clean-up removed, and the window closed when a
     /// clean-up asked to stop for a close has stopped.
     fn background(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.take_background() {
+        let (close, overwrite) = self.take_background();
+        if let Some(change) = overwrite {
+            self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
+        }
+        if close {
             self.quit_window(cx);
         }
     }
 
     /// [`background`](Self::background) up to the close: true when a clean-up asked to stop
     /// for a close has stopped.
-    fn take_background(&mut self) -> bool {
+    fn take_background(&mut self) -> (bool, Option<overwriting::Change>) {
         let mut rescans = Vec::new();
         // the manual Delete's check and run first (its rescans go in as it ends)
-        let mut close = self.delete_background();
+        let (mut close, overwrite) = self.delete_background();
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -2549,7 +2555,7 @@ impl Next {
             self.page.rereads.supersede(Instant::now());
             self.apply_rescans(&rescans);
         }
-        close
+        (close, overwrite)
     }
 
     /// What the bodies ask the window to say ([`tabs::Body::take_said`]), in the footer, which
@@ -3982,8 +3988,8 @@ impl Next {
             target.paths
         };
         match cmd {
-            // the deletes go through the manual Delete before this (`delete_row_menu`)
-            RowCmd::Off | RowCmd::Delete(_) => RowRun::Nothing,
+            // destructive commands are handled by the manual Delete route in `run_row`
+            RowCmd::Delete(_) | RowCmd::Overwrite => RowRun::Nothing,
             RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             _ if paths.is_empty() => RowRun::Nothing,
@@ -4025,13 +4031,14 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
-        if let RowCmd::Delete(permanent) = cmd {
-            self.delete_row_menu(permanent, target);
-            cx.request_redraw_all();
-            return;
+        match cmd {
+            RowCmd::Delete(permanent) => self.delete_row_menu(permanent, target),
+            RowCmd::Overwrite => self.overwrite_row_menu(target),
+            _ => {
+                let action = self.resolve_row(cmd, target);
+                self.run_row_action(cx, action);
+            }
         }
-        let action = self.resolve_row(cmd, target);
-        self.run_row_action(cx, action);
         cx.request_redraw_all();
     }
 
@@ -11974,7 +11981,7 @@ mod tests {
         let mut n = next();
         n.page.tab = page::SEARCH_TAB;
         n.page.slots[page::FILES_TAB] = tabs::Slot::built(CalledOff(Some("Uncompress didn't finish: the drive is full.".into())));
-        assert!(!n.take_background());
+        assert!(!n.take_background().0);
         assert_eq!(n.page.said.as_deref(), Some("Uncompress didn't finish: the drive is full."));
     }
 
@@ -12700,7 +12707,7 @@ mod tests {
             cl.flow.run_scan = Some(5);
             cl.flow.rescans = vec![(gone.clone(), None)];
             drop(cl);
-            assert!(!n.take_background());
+            assert!(!n.take_background().0);
             n.page.tree.as_ref().unwrap().nodes[0].size
         };
         assert_eq!(ran(&mut n, 5), 20, "into the scan it ran on");
