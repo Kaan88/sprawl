@@ -163,9 +163,9 @@ fn cleanup_for(dir: &Path, version: &str) {
 mod tests {
     use super::*;
 
-    fn fixture(tag: &str) -> (std::path::PathBuf, crate::TestCleanup) {
+    fn fixture(tag: &str) -> (std::path::PathBuf, crate::tests::TestCleanup) {
         let dir = std::env::temp_dir().join(format!("sprawl-recovery-{}-{tag}", std::process::id()));
-        let cleanup = crate::TestCleanup(dir.clone());
+        let cleanup = crate::tests::TestCleanup(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         for name in crate::FILES { std::fs::write(dir.join(name), format!("old {name}")).unwrap(); }
         (dir, cleanup)
