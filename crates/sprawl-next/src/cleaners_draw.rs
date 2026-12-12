@@ -708,7 +708,7 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     lab(d, &mut y, "Where cleaners come from", 10.0);
     let builtin = if have { pg.builtin().len().to_string() } else { String::new() };
     y = rail_row(pg, d, x, y, w, Entry::BuiltIn, Mark::Icon(glyph::SHIELD), "Built in", &builtin, "");
-    let community = if pg.community_enabled() { (pg.community_listed().to_string(), "listed") } else { (String::new(), "Off") };
+    let community = pg.community_rail_status();
     y = rail_row(pg, d, x, y, w, Entry::Community, Mark::Icon(glyph::GLOBE), "Community", &community.0, community.1);
     let proposals = pg.memory.cleaner_proposals.len();
     y = rail_row(pg, d, x, y, w, Entry::Proposed, Mark::Icon(glyph::SPARK), "Proposed by the AI", &proposals.to_string(), "proposed");
@@ -1135,9 +1135,9 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     }
     let Some(defs) = &pg.community_defs else { return y };
     if defs.is_empty() { return y; }
-    let intro = "Review a cleaner’s definition before turning it on. Community cleaners are at least amber and Sprawl never ticks them for you.";
+    let intro = "Review a cleaner’s definition before turning it on. Community cleaners are at least amber. Remembered choices can tick a cleaner you’ve used before.";
     y += 16.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 8.0, view.w - 24.0, intro, t.t2);
-    for def in defs {
+    for def in defs.iter().filter(|def| pg.community_pack_enabled(&def.id)) {
         let open = pg.community_definition.as_deref() == Some(&def.id);
         let row = Rect::new(view.x, y, view.w, 38.0);
         y = row.bottom();

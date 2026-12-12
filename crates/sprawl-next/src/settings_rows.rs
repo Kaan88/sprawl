@@ -570,8 +570,8 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
-        if *name == "Offline and downloads" && !d.env.community_status.is_empty() {
-            r.paragraph(&d.env.community_status);
+        if *name == "Offline and downloads" {
+            r.describe(name, &d.env.community_status);
         }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
             if let Some(status) = d.env.alert_task.status() {
@@ -637,6 +637,18 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn set_community_status(&mut self, status: &str) {
+        for (heading, text) in self.group_help.iter_mut().filter(|(heading, _)| heading == "Offline and downloads") {
+            status.clone_into(text);
+            self.form.describe_group(heading, status);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn group_description(&self, heading: &str) -> Option<&str> {
+        self.group_help.iter().find(|(name, _)| name == heading).map(|(_, text)| text.as_str())
+    }
+
     pub(crate) fn set_alert_status(&mut self, status: &str) {
         for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
             status.clone_into(text);

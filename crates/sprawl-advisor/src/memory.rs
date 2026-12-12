@@ -662,7 +662,11 @@ impl Memory {
     pub fn load_app() -> std::io::Result<Memory> {
         if crate::read_only() { return Ok(Self::fresh()); }
         let appdata = std::env::var_os("APPDATA").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Sprawl's settings folder is unknown (APPDATA is not set)"))?;
-        Self::read_from(Path::new(&appdata), &["Sprawl", "advisor"]).map(|m| m.unwrap_or_else(Memory::fresh))
+        Self::load_app_from(Path::new(&appdata))
+    }
+
+    pub fn load_app_from(appdata: &Path) -> std::io::Result<Memory> {
+        Self::read_from(appdata, &["Sprawl", "advisor"]).map(|m| m.unwrap_or_else(Memory::fresh))
     }
 
     /// The memory below `trusted`, None when there is no file yet.

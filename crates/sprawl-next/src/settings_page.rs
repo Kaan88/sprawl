@@ -573,8 +573,10 @@ impl SettingsPage {
 
     pub(crate) fn refresh_community_status(&mut self, status: String) {
         if self.draft.env.community_status != status {
+            for form in self.built.iter_mut().flatten().chain(self.one.values_mut()) {
+                form.set_community_status(&status);
+            }
             self.draft.env.community_status = status;
-            self.remake();
         }
     }
 
@@ -3400,10 +3402,7 @@ mod tests {
             let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
             assert_eq!(why, Some(None), "{key}");
         }
-        assert_eq!(r.page.find_shown(|b| b.form.rows().iter().find_map(|row| match row {
-            mdshared_ui::settings::Row::Toggle { label, .. } if label == "winapp2.ini · 1 cleaner" => Some(()),
-            _ => None,
-        })), Some(()));
+        assert_eq!(r.page.find_shown(|b| b.group_description("Offline and downloads").map(str::to_string)), Some("winapp2.ini · 1 cleaner".into()));
         // the actions: the provider's rows, the log's Open and Clear, and Forget
         let acts = r.page.find_shown(|b| {
             let mut got = Vec::new();
@@ -3435,6 +3434,24 @@ mod tests {
         for p in sprawl_shell::prefs::PREFS {
             assert!(!crate::settings_data::not_wired_reason(p.key).contains(&["change it in", " Sprawl"].concat()), "{}", p.key);
         }
+    }
+
+    #[test]
+    fn download_status_refresh_preserves_a_keep_path_in_progress() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        let typed = Value::Text(r"C:\Work\Unfinished".into());
+        let id = r.page.find_shown(|b| {
+            let id = b.slots.iter().position(|slot| *slot == Slot::KeepAdd)? as u32 + 1;
+            b.form.set_value(id, typed.clone());
+            Some(id)
+        }).unwrap();
+        r.page.refresh_community_status("Download finished.".into());
+        assert_eq!(r.page.find_shown(|b| b.form.value(id)), Some(typed));
+        open(&mut r, Sec::Ai);
+        r.page.refresh_community_status("Fetching again.".into());
+        assert_eq!(r.page.find_shown(|b| b.group_description("Offline and downloads").map(str::to_string)), Some("Fetching again.".into()));
     }
 
     /// No internal name ever reaches the user: walking every section (with the lists read and

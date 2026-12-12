@@ -1030,12 +1030,12 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     std::fs::write(profile.join(r"Network\Cookies"), b"fixture cookies").unwrap();
     let fixture = Arc::new(Fixture::open(&fx, |_| None).unwrap());
     let read = fixture_reader(fixture.clone(), |job, _| job.roots.clone());
-    let a = read(Job { roots: vec![inside.clone(), outside.clone()], memory: None, community_choice: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new() });
+    let a = read(Job { roots: vec![inside.clone(), outside.clone()], covered_scan: None, memory: None, community_choice: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new() });
     let own = a.own.unwrap();
     assert_eq!(own.roots, 1, "only the folder inside the fixture");
     assert!(a.memory.is_none() && a.procs.is_some_and(|(_, procs)| procs == Some(HashSet::new())), "no memory read, nothing running");
     // nor the machine's programs or its registry lists, privacy cleaners on or not
-    let a = read(Job { roots: vec![local.to_path_buf()], memory: None, community_choice: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new() });
+    let a = read(Job { roots: vec![local.to_path_buf()], covered_scan: None, memory: None, community_choice: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new() });
     let own = a.own.unwrap();
     assert!(own.report.facts.apps.is_empty(), "no installed programs gathered");
     assert!(own.report.registry_counts.is_empty() && !own.report.privacy.iter().any(|f| f.path.starts_with("HKCU")), "no registry list read");
@@ -1048,7 +1048,7 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
-    let a = read(Job { roots: vec![twin.clone()], memory: None, community_choice: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new() });
+    let a = read(Job { roots: vec![twin.clone()], covered_scan: None, memory: None, community_choice: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new() });
     assert!(matches!(a.own, Err(OwnFailed::NoFolders)));
     // its paths shown from C:, whatever their case
     let mut pg = CleanersPage::new();
@@ -2460,7 +2460,6 @@ fn saved_community_choice_and_work_offline_gate_manual_and_automatic_downloads()
     settings.set_bool("offline", false);
     settings.set("tuneCommunityDays", 1);
     pg.settings(&settings);
-    pg.downloads.status.as_mut().unwrap().fetched = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 86_400;
     pg.community_visit();
     assert!(pg.downloads.running(), "the configured one-day interval is due");
     pg.act(&Hit::FetchCommunity);
@@ -2495,6 +2494,123 @@ fn finish_community_download(pg: &mut CleanersPage) {
     }
 }
 
+fn community_settings_on() -> Settings {
+    let mut settings = Settings::default();
+    settings.set_bool(downloads::SETTING, true);
+    settings
+}
+
+fn sample_community_response(url: &str) -> Result<sprawl_advisor::llm::http::Response, String> {
+    let body = if url == community::WINAPP2_URL { "[A Cache]\nFileKey1=%LocalAppData%\\A\\Cache|*.*|RECURSE" } else { "[]" };
+    Ok(sprawl_advisor::llm::http::Response { status: 200, retry_after: None, body: body.into() })
+}
+
+#[test]
+fn pack_changes_invalidate_the_review_even_if_status_cannot_be_saved() {
+    let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-review").unwrap();
+    std::fs::create_dir(scratch.path().join("status.toml")).unwrap();
+    let mut pg = community_page(&community_settings_on());
+    pg.downloads.inject(scratch.path().to_path_buf(), sample_community_response);
+    pg.take(page().own.take().unwrap());
+    pg.cleanup.review_ticks();
+    pg.flow.origin = Some(Origin::Cleaners);
+    pg.flow.remake_advisor = false;
+    pg.act(&Hit::FetchCommunity);
+    finish_community_download(&mut pg);
+    assert!(pg.flow.remake_advisor && !pg.sheet_open());
+    assert!(pg.community_error.as_deref().unwrap().contains("save community download status"));
+}
+
+#[test]
+fn a_failed_fetch_keeps_the_existing_review() {
+    let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-failed").unwrap();
+    let mut pg = community_page(&community_settings_on());
+    pg.downloads.inject(scratch.path().to_path_buf(), |_| Err("source unreachable".into()));
+    pg.take(page().own.take().unwrap());
+    pg.cleanup.review_ticks();
+    pg.flow.origin = Some(Origin::Cleaners);
+    pg.flow.remake_advisor = false;
+    pg.act(&Hit::FetchCommunity);
+    finish_community_download(&mut pg);
+    assert!(!pg.flow.remake_advisor && pg.sheet_open());
+    assert_eq!(pg.downloads.status.as_ref().unwrap().sources[0].error, "source unreachable");
+}
+
+#[test]
+fn another_windows_published_catalogue_and_saved_choices_replace_cached_values() {
+    let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-profile").unwrap();
+    let config = scratch.path().join("Sprawl").join("settings.ini");
+    let advisor = scratch.path().join(r"Sprawl\advisor");
+    let dir = advisor.join("community");
+    std::fs::create_dir_all(&advisor).unwrap();
+    let mut settings = community_settings_on();
+    settings.save_unstamped_to(&config).unwrap();
+    let mut watcher = community_page(&settings);
+    watcher.downloads.inject(dir.clone(), |_| panic!("the saved switch should block fetches"));
+    watcher.downloads.watch_profile(scratch.path().to_path_buf());
+    watcher.refresh_community_profile();
+
+    let mut publisher = community_page(&settings);
+    publisher.downloads.inject(dir, sample_community_response);
+    publisher.act(&Hit::FetchCommunity);
+    finish_community_download(&mut publisher);
+    watcher.community_defs = Some(Vec::new());
+    watcher.flow.remake_advisor = false;
+    std::fs::write(advisor.join("memory.toml"), "community_packs_off = ['winapp2']\n").unwrap();
+    settings.set_bool(downloads::SETTING, false);
+    settings.save_unstamped_to(&config).unwrap();
+    watcher.act(&Hit::FetchCommunity);
+    assert_eq!(watcher.note.as_deref(), Some(downloads::OFF));
+    assert_eq!(watcher.memory.community_packs_off, [Pack::Winapp2]);
+    assert!(watcher.community_defs.is_none() && watcher.flow.remake_advisor);
+    assert_eq!(watcher.downloads.status.as_ref().unwrap().sources[0].imported, 1);
+}
+
+#[test]
+fn community_catalogue_arrives_from_a_worker() {
+    let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-catalogue").unwrap();
+    let mut pg = community_page(&community_settings_on());
+    pg.downloads.inject(scratch.path().to_path_buf(), sample_community_response);
+    pg.act(&Hit::FetchCommunity);
+    finish_community_download(&mut pg);
+    pg.community_catalogue();
+    assert!(pg.community_loading.is_some() && pg.community_defs.is_none());
+    let limit = Instant::now() + Duration::from_secs(5);
+    while pg.community_defs.is_none() {
+        assert!(Instant::now() < limit, "the catalogue worker did not finish");
+        pg.community_catalogue();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pg.community_defs.as_ref().unwrap()[0].id, "winapp2.a-cache");
+}
+
+#[test]
+fn cleaners_read_jobs_reuse_the_covering_unfiltered_inventory() {
+    let mut pg = CleanersPage::new();
+    pg.roots = Some((vec![PathBuf::from(r"C:\Tools\Cache")], Vec::new()));
+    let mut scan = (*crate::clean_flow::tests::tree()).clone();
+    scan.root_path = PathBuf::from(r"C:\Tools");
+    let scan = Arc::new(scan);
+    let began = SystemTime::UNIX_EPOCH;
+    let (sent, jobs) = channel();
+    pg.inline = true;
+    pg.reader = Some(Arc::new(move |job| {
+        sent.send((job.roots, job.covered_scan)).unwrap();
+        Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) }
+    }));
+    pg.select_read_source(Some(&scan), Some(began), false, false);
+    pg.start_read();
+    let (roots, covered) = jobs.try_recv().unwrap();
+    assert!(roots.is_empty());
+    let (tree, stamp) = covered.unwrap();
+    assert!(Arc::ptr_eq(&tree, &scan));
+    assert_eq!(stamp, began);
+    pg.select_read_source(Some(&scan), Some(began), true, false);
+    let (roots, covered) = jobs.try_recv().unwrap();
+    assert_eq!(roots, [PathBuf::from(r"C:\Tools\Cache")]);
+    assert!(covered.is_none());
+}
+
 #[test]
 fn pack_switch_and_definition_toggle_save_and_refresh_cleaner_usage() {
     let mut settings = Settings::default();
@@ -2518,11 +2634,12 @@ fn pack_switch_and_definition_toggle_save_and_refresh_cleaner_usage() {
     assert_eq!(pg.community_definition.as_deref(), Some(def.id.as_str()));
     pg.act(&Hit::CommunityUse(def.id.clone()));
     assert!(pg.community_uses(def));
+    assert_eq!(pg.community_rail_status(), ("1".into(), "listed"), "definitions can be listed without any scan matches");
     assert_eq!(community::for_analysis(&[pack.clone()], &pg.memory.community_on)[0].cleaners.len(), 1);
     pack.cleaners[0].name.push('!');
     assert!(community::for_analysis(&[pack], &pg.memory.community_on)[0].cleaners.is_empty());
-    pg.community_defs = Some(defs.clone());
-    pg.act(&Hit::CommunityDefinition(def.id.clone()));
+    assert_eq!(pg.community_defs.as_ref(), Some(&defs), "saving a choice keeps the checked definitions");
+    assert_eq!(pg.community_definition.as_deref(), Some(def.id.as_str()));
     pg.act(&Hit::CommunityUse(def.id.clone()));
     assert!(!pg.community_uses(def));
 }

@@ -2941,7 +2941,7 @@ impl Body for AdvisorPage {
     }
 }
 
-fn scan_covers_cleaners(tree: Option<&Arc<Tree>>, roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
+pub(crate) fn scan_covers_cleaners(tree: Option<&Arc<Tree>>, roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
     use sprawl_shell::search_places::{current_roots, norm, within};
     let Some(tree) = tree.filter(|tree| tree.method != sprawl_core::ScanMethod::Csv) else { return false };
     let tops = current_roots(Some(tree));
