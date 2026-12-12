@@ -2809,6 +2809,7 @@ impl Body for AdvisorPage {
 
     fn leave(&mut self) {
         self.hide();
+        self.ai.cancel();
         self.visible = false;
         self.goal_focused = false;
         self.pref_focused = false;
@@ -2835,7 +2836,6 @@ impl Body for AdvisorPage {
         // Settings > Cleaning, "Send my own files to the Recycle Bin", is the Cleaners page's
         self.cl.borrow_mut().recycle_on = settings.bool("recycleOwn") != Some(false);
         self.ai_settings = settings.clone();
-        self.ai.cancel();
         self.touch();
     }
 
@@ -2882,6 +2882,18 @@ impl Body for AdvisorPage {
     fn show_ai_proposals(&mut self) {
         self.act(&Hit::Rail(Entry::Remembered));
         self.list_scroll = 0.0;
+    }
+
+    fn clear_ai_conversation(&mut self) {
+        self.ai.clear();
+        self.ai_finding_keys.clear();
+        self.touch();
+    }
+
+    fn update_ai_settings(&mut self, settings: &Settings) {
+        self.ai_settings = settings.clone();
+        self.ai.cancel();
+        self.touch();
     }
 
     fn menu_open(&self) -> bool {
@@ -2944,6 +2956,21 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn update_ai_settings(&mut self, settings: &Settings) {
+        self.0.borrow_mut().update_ai_settings(settings);
+    }
+    fn ai_notes(&mut self) -> Option<usize> {
+        let mut cl = self.0.borrow_mut();
+        cl.memory_ready().then(|| cl.memory.model_notes())
+    }
+
+    fn forget_ai_notes(&mut self) -> Option<Result<usize, String>> {
+        Some(self.0.borrow_mut().forget_ai_notes())
+    }
+
+    fn clear_ai_conversation(&mut self) {
+        self.0.borrow_mut().clear_ai_conversation();
+    }
     fn show_ai_proposals(&mut self) {
         let mut cl = self.0.borrow_mut();
         cl.act(&crate::cleaners_page::Hit::Rail(crate::cleaners_page::Entry::Proposed));

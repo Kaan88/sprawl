@@ -44,7 +44,8 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 ## Follow-ups and notes (mostly 2.1)
 
 - Batch 23a hand check before release. Open AI settings in a 1.0.16 test profile with an Anthropic key and OpenAI-compatible keys on two ports. Verify each key is recognised, Test connection works with a test credential, and forgetting one host leaves the other alone. Automated tests inject credentials and transport.
-- Batch 23 follow-ups. Port Advisor and Cleaners AI, including Ask the AI and Find more, using the same provider settings and offline gate. Port the request log and data recovery actions once their save paths are available. Keep community downloads, rule approvals and uninstaller handoff in their own PRs.
+- Batch 23b hand check before release. With a disposable Windows profile, check streaming replies, web consent and Stop on a hosted provider, plus the in-app Claude Code snapshot tools and the report-only fallback. Verify approved rules appear after a fresh check and the request log opens in Notepad. Automated tests use fixture replies and temporary data.
+- Batch 23 follow-ups. Restore reuse of the saved Find more result on a subsequent scan, and the reply summaries shown directly on a finding or cleaner part. The cleanup review’s **Scan again** action, public MCP, community downloads and uninstaller handoff remain separate.
 - Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
 - Sprawl 25: headless map tests bypass outer App callbacks/native routing; default page reads reduced-motion; CI runs WinUI tests that spawn cmd/children without CREATE_NO_WINDOW.
 - Sprawl 26: dc: test reader reads real exclusions; fixture walks query backing volume; --seconds picker check.

@@ -298,12 +298,15 @@ pub fn request_log_path() -> Option<PathBuf> {
     advisor_dir().map(|d| d.join("requests.log"))
 }
 
+static LOG_EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Append one outgoing request to the log (kept under 20 MB: the old half moves to `.old`).
 /// Through checked handles, also when elevated: the folders on the way are held, the log is
 /// opened as itself (a link at its name is refused, never followed) with one name only, and
 /// it is renamed through its handle.
 pub(crate) fn log_request(what: &str, body: &str) {
-    if crate::read_only() { return; }
+    let _edit = LOG_EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    if request_gate().is_err() { return; }
     let Some(d) = advisor_dir() else { return };
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let _ = crate::store::append_checked(&d, "requests.log", 20 << 20, "requests.log.old", |f| {
@@ -315,11 +318,31 @@ pub(crate) fn log_request(what: &str, body: &str) {
 pub fn clear_request_log() -> std::io::Result<()> {
     crate::require_write()?;
     let Some(d) = advisor_dir() else { return Ok(()) };
+    clear_request_log_in(&d)
+}
+
+fn clear_request_log_in(d: &std::path::Path) -> std::io::Result<()> {
+    let _edit = LOG_EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = Ok(());
     for name in ["requests.log", "requests.log.old", "requests.old"] {
-        if let Err(e) = crate::store::remove_checked(&d, name) { result = Err(e); }
+        if let Err(e) = crate::store::remove_checked(d, name) { result = Err(e); }
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn clear_request_log_removes_the_current_and_rotated_files_only() {
+    let parent = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-ai-log").unwrap();
+    let dir = sprawl_core::local::OwnedDir::create_in(parent.path(), "advisor").unwrap();
+    let logs = ["requests.log", "requests.log.old", "requests.old"];
+    for name in logs.into_iter().chain(["memory.toml"]) {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    clear_request_log_in(dir.path()).unwrap();
+    assert!(logs.iter().all(|name| !dir.path().join(name).exists()));
+    assert_eq!(std::fs::read_to_string(dir.path().join("memory.toml")).unwrap(), "memory.toml");
+    clear_request_log_in(dir.path()).unwrap();
 }
 
 /// POST JSON and parse the JSON answer. Retries twice on rate limits and server errors.

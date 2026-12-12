@@ -625,6 +625,23 @@ fn parse(text: &str) -> Result<Memory, toml::de::Error> {
 }
 
 impl Memory {
+    pub fn model_notes(&self) -> usize {
+        self.labels.iter().filter(|label| label.from == From::Model).count()
+            + self.proposals.len() + self.cleaner_proposals.len()
+    }
+
+    /// Remove the model's folder labels and unapproved proposals. Rules already approved have
+    /// moved to the local pack and are independent of this memory.
+    pub fn forget_model_notes(&mut self) -> usize {
+        let count = self.model_notes();
+        let labels = self.labels.len();
+        self.labels.retain(|label| label.from != From::Model);
+        self.proposals.clear();
+        self.cleaner_proposals.clear();
+        if self.labels.len() != labels { self.rules_changed(); }
+        count
+    }
+
     /// Load without touching the file, even if it doesn't parse.
     pub fn load_readonly() -> Memory {
         file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| parse(&t).ok()).unwrap_or_default()
@@ -2036,6 +2053,12 @@ why = "Built again by the fixture app"
         assert_eq!(pack.rules.len(), 1);
         assert_eq!(pack.cleaners.len(), 1);
         assert!(m.proposals.is_empty() && m.cleaner_proposals.is_empty());
+        let approved = std::fs::read(&path).unwrap();
+        m.labels.push(Label { from: From::Model, pattern: r"C:\SprawlFixtures\ExampleApp\Data".into(), label: "Example".into() });
+        m.add_pref("Explain caches before choosing them", From::Model).unwrap();
+        assert_eq!(m.forget_model_notes(), 1);
+        assert_eq!(m.prefs.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), approved);
     }
 
     #[test]

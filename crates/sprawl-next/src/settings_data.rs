@@ -64,6 +64,7 @@ pub struct Env {
     /// The AI request log's size, and how many folder labels the AI gave.
     pub log: String,
     pub labels: String,
+    pub(crate) ai_log: Option<crate::settings_ai_data::LogIo>,
     /// Sprawl runs as administrator.
     pub elevated: bool,
     /// The five permissions as their store (HKLM, `sprawl_shell::admin_store`) holds them, read
@@ -128,6 +129,7 @@ impl Env {
             history: Some(Counted::stand_in(38, 412 << 20, vec![PathBuf::from("C:\\Work"), PathBuf::from("D:\\Photos"), PathBuf::from("E:\\Archive")], Vec::new())),
             log: "214 KiB".into(),
             labels: "31 folder labels".into(),
+            ai_log: None,
             elevated: false,
             admin: Vec::new(),
             admin_io: AdminIo::NONE,

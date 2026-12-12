@@ -19,6 +19,30 @@ impl From<Hit> for super::Hit {
 }
 
 impl CleanersPage {
+    pub fn forget_ai_notes(&mut self) -> Result<usize, String> {
+        use crate::settings_ai_data::UNAVAILABLE;
+        if !self.policy.persist || !self.policy.profile || sprawl_advisor::read_only() {
+            return Err(UNAVAILABLE.into());
+        }
+        if !self.memory_ready() {
+            return Err("Couldn't read the saved AI labels and proposals.".into());
+        }
+        let before = self.memory.clone();
+        let count = self.memory.forget_model_notes();
+        if count > 0 && !self.save_keep_edit(before) {
+            return Err(format!("Couldn't save Advisor's memory ({}).", self.save_error().unwrap_or("unknown error")));
+        }
+        if let Some(own) = &mut self.own { own.derived.proposals.clear(); }
+        self.ai_matches = None;
+        Ok(count)
+    }
+
+    pub fn clear_ai_conversation(&mut self) {
+        self.ai_count = None;
+        self.ai.clear();
+        self.touch();
+    }
+
     pub(super) fn rules_need_read(&self) -> bool {
         self.checked_rules_gen.is_some_and(|read| read < self.memory.rules_gen)
     }

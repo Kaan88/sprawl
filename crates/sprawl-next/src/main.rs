@@ -125,6 +125,7 @@ pub(crate) mod views_body;
 pub(crate) mod settings_data;
 mod settings_host;
 mod settings_ai;
+mod settings_ai_data;
 #[allow(dead_code)]
 pub(crate) mod settings_page;
 #[allow(dead_code)]

@@ -320,6 +320,13 @@ impl Next {
         }
         let mut env = env(&self.page);
         env.ai_io = env.ai_io.or(self.ai_io);
+        if self.ai_io.is_some() {
+            env.ai_log = Some(crate::settings_ai_data::LogIo::SYSTEM);
+        }
+        if let Some(log) = env.ai_log {
+            env.log = log.describe();
+            env.labels = self.ai_notes_line();
+        }
         // the Keep list as the Advisor's memory has it (read now, when no read has: 1.0.16's
         // `memory_ready`); a picture's stand-ins stay
         if env.kept.is_none() {
@@ -421,6 +428,7 @@ impl Next {
             }
             Outcome::PutBack(offer) => self.settings_put_back(&offer),
             Outcome::ClearRecent => self.settings_clear_recent(),
+            Outcome::AiData(action) => self.settings_ai_data(action),
             other => other,
         };
         effect(self, out);
@@ -430,6 +438,40 @@ impl Next {
     fn keep_list(&mut self) -> Option<Vec<String>> {
         let body = self.page.slots.get_mut(crate::page::CLEANERS_TAB).and_then(|s| s.body())?;
         body.keep_list().map(|k| k.iter().map(|p| p.display().to_string()).collect())
+    }
+
+    fn ai_notes_line(&mut self) -> String {
+        self.page.slots[crate::page::CLEANERS_TAB].body().and_then(|b| b.ai_notes()).map_or_else(
+            || "Couldn't read the saved AI labels and proposals.".into(),
+            |n| sprawl_shell::format::plural(n as u64, "saved AI item"),
+        )
+    }
+
+    fn settings_ai_data(&mut self, action: crate::settings_ai_data::Action) -> Outcome {
+        use crate::settings_ai_data::{Action, UNAVAILABLE};
+        let Some(log) = self.settings_open.as_ref().and_then(|sp| {
+            if sp.draft.store == Store::Never { None } else { sp.draft.env.ai_log }
+        }) else { return Outcome::None };
+        let mut labels = None;
+        let result = match action {
+            Action::OpenLog => log.open(),
+            Action::ClearLog => log.clear(),
+            Action::Forget => {
+                let result = self.page.slots[crate::page::CLEANERS_TAB].body().and_then(|b| b.forget_ai_notes())
+                    .unwrap_or_else(|| Err(UNAVAILABLE.into()));
+                if result.is_ok() {
+                    for slot in &mut self.page.slots {
+                        if let Some(body) = slot.body() { body.clear_ai_conversation(); }
+                    }
+                    labels = Some(self.ai_notes_line());
+                }
+                result.map(|n| format!("Forgot {}. Approved rules and cleaners stay.", sprawl_shell::format::plural(n as u64, "saved AI item")))
+            }
+        };
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.ai_data_done(result, log.describe(), labels);
+        }
+        Outcome::Redraw
     }
 
     /// Settings' Keep list Add or Remove: made and saved at once by the Cleaners tab's memory
@@ -512,7 +554,7 @@ impl Next {
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
             Outcome::Quit => return self.quit_window(cx),
-            Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
+            Outcome::Saved(_) | Outcome::Keep(_) | Outcome::AiData(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
             Outcome::CopyTheme(_) | Outcome::PasteTheme | Outcome::PickColour(_) => {
                 if matches!(out, Outcome::PickColour(_)) {
@@ -638,6 +680,11 @@ impl Next {
         let saved = with_saved(&self.page.settings, written, keys);
         if self.ai_io.is_some() && keys.contains(&"offline") {
             sprawl_advisor::OFFLINE.store(saved.offline(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if keys.iter().any(|&key| matches!(key, "ai" | "aiWebLookup" | "offline" | crate::settings_ai::CLI_ADMIN_KEY)) {
+            for slot in &mut self.page.slots {
+                if let Some(body) = slot.body() { body.update_ai_settings(&saved); }
+            }
         }
         let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
         if stored.contains(&"decimal") {

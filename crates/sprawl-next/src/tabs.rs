@@ -472,6 +472,14 @@ pub trait Body {
 
     fn show_ai_proposals(&mut self) {}
 
+    fn ai_notes(&mut self) -> Option<usize> { None }
+
+    fn forget_ai_notes(&mut self) -> Option<Result<usize, String>> { None }
+
+    fn clear_ai_conversation(&mut self) {}
+
+    fn update_ai_settings(&mut self, _settings: &Settings) {}
+
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).
     fn sheet_open(&self) -> bool {

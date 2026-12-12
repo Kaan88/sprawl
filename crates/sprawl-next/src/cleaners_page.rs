@@ -745,7 +745,7 @@ impl CleanersPage {
             return;
         }
         let Some(reader) = self.reader.clone() else { return };
-        self.ai_count = None;
+        if self.ai_count.take().is_some() { self.ai.cancel(); }
         self.ai.invalidate(None);
         #[cfg(test)]
         assert!(!self.policy.profile, "a Cleaners test tried live root or exclusion discovery");
@@ -2803,8 +2803,6 @@ impl CleanersPage {
     /// they are on), and its ticks go (1.0.16's `privacy_settings_changed`).
     pub fn settings(&mut self, settings: &Settings) {
         self.ai_settings = settings.clone();
-        self.ai_count = None;
-        self.ai.cancel();
         let privacy = settings.bool(sprawl_advisor::privacy::SETTING) == Some(true);
         self.usual_ticks = settings.bool(USUAL_TICKS_KEY) != Some(false);
         self.recycle_on = settings.bool("recycleOwn") != Some(false);
@@ -3083,6 +3081,13 @@ impl Body for CleanersPage {
 
     fn apply_settings(&mut self, settings: &Settings) {
         self.settings(settings);
+    }
+
+    fn update_ai_settings(&mut self, settings: &Settings) {
+        self.ai_settings = settings.clone();
+        self.ai_count = None;
+        self.ai.cancel();
+        self.touch();
     }
 
     fn settle(&mut self) -> bool {

@@ -98,6 +98,7 @@ pub enum Outcome {
     Mode(usize),
     /// Open the settings' folder (Roaming) or the history's (Local).
     Open(Act),
+    AiData(crate::settings_ai_data::Action),
     /// Copy theme: put this line on the clipboard (the window does, then [`SettingsPage::say`]s).
     CopyTheme(String),
     /// Paste theme: the window reads the clipboard and gives its text to
@@ -415,6 +416,16 @@ impl SettingsPage {
     /// Says something under the bar (an answer to Open), in the quiet or the warning ink.
     pub fn say(&mut self, text: &str, bad: bool) {
         self.note = Some((text.to_string(), bad));
+    }
+
+    pub fn ai_data_done(&mut self, result: Result<String, String>, log: String, labels: Option<String>) {
+        self.draft.env.log = log;
+        if let Some(labels) = labels { self.draft.env.labels = labels; }
+        match result {
+            Ok(text) => self.say(&text, false),
+            Err(why) => self.say(&why, true),
+        }
+        self.remake();
     }
 
     /// The window's answer to a Keep list edit ([`Outcome::Keep`]): what it says (`changed`:
@@ -1884,6 +1895,14 @@ impl SettingsPage {
                 Outcome::Redraw
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal | Act::OpenBrowserBackups)) => Outcome::Open(*a),
+            Slot::Act(Act::AiData(action)) => {
+                if self.draft.env.ai_log.is_none() || self.draft.store == Store::Never {
+                    self.say(crate::settings_ai_data::UNAVAILABLE, false);
+                    Outcome::Redraw
+                } else {
+                    Outcome::AiData(*action)
+                }
+            }
             Slot::Act(Act::ClearRecent) => {
                 self.note = None;
                 Outcome::ClearRecent
@@ -3457,18 +3476,15 @@ mod tests {
         let acts = r.page.find_shown(|b| {
             let mut got = Vec::new();
             for (i, slot) in b.slots.iter().enumerate() {
-                if let Slot::Act(Act::NotWired(what)) = slot {
-                    let ai = ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
-                    if ai {
-                        got.push((what.to_string(), b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
-                    }
+                if let Slot::Act(Act::AiData(action)) = slot {
+                    got.push((*action, b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
                 }
             }
             Some(got)
         }).unwrap();
         assert_eq!(acts.len(), 3, "{acts:?}");
         for (what, why) in &acts {
-            assert_eq!(why.as_deref(), Some(sprawl_shell::later::AI), "{what}");
+            assert_eq!(why.as_deref(), Some(crate::settings_ai_data::UNAVAILABLE), "{what:?}");
         }
         // nowhere is the user sent to "Sprawl" to change a setting
         for sec in Sec::ALL {
@@ -3517,14 +3533,26 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 10, "{seen} unwired buttons walked");
+        assert!(seen > 0, "checked the remaining unwired buttons");
         // a press on one that still got through says its row's reason and changes nothing
         let draft = r.page.draft.get("programFolders").to_string();
-        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP), ("PfB_logOpen", sprawl_shell::later::AI)] {
+        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP)] {
             let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
             assert!(r.page.note().is_some_and(|(t, _)| t == said), "{what}");
         }
         assert_eq!(r.page.draft.get("programFolders"), draft);
+    }
+
+    #[test]
+    fn ai_data_actions_route_while_working_offline() {
+        use crate::settings_ai_data::{Action, LogIo};
+        let mut settings = Settings::default();
+        settings.set_bool("offline", true);
+        let env = Env { ai_log: Some(LogIo::FIXTURE), ..Env::default() };
+        let mut p = SettingsPage::new(settings, env, Store::File("fixture.ini".into()), 0);
+        for action in [Action::OpenLog, Action::ClearLog, Action::Forget] {
+            assert_eq!(p.pressed(Some(&Slot::Act(Act::AiData(action))), None), Outcome::AiData(action));
+        }
     }
 
     /// A long list of program folders is shown a page at a time, and the pages turn.
