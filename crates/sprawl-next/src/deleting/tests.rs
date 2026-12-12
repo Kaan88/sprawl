@@ -113,13 +113,14 @@ fn title_of(d: &Deleting) -> Option<String> {
         Modal::Notice { title, .. } => Some(title.clone()),
         Modal::Confirm { ask, .. } => Some(ask.q.title.to_string()),
         Modal::Overwrite { .. } => Some(ow::TITLE.into()),
+        _ => panic!("expected a Delete sheet"),
     }
 }
 
 fn text_of(d: &Deleting) -> String {
     match d.modals.front() {
         Some(Modal::Notice { text, .. } | Modal::Confirm { text, .. } | Modal::Overwrite { text, .. }) => text.clone(),
-        None => String::new(),
+        _ => String::new(),
     }
 }
 

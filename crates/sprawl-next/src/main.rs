@@ -61,7 +61,7 @@
 //! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
 //! 1.0.16's did.
 //!
-//! Free-space wiping, AI, and Search's rename (F2) are pending for 2.1.
+//! Advisor and Cleaners AI and Search's rename (F2) are pending for 2.1.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -148,6 +148,7 @@ pub(crate) mod views_body;
 #[allow(dead_code)]
 pub(crate) mod settings_data;
 mod settings_host;
+mod settings_ai;
 mod setup;
 #[allow(dead_code)]
 pub(crate) mod settings_page;
@@ -157,6 +158,7 @@ pub(crate) mod settings_rows;
 pub(crate) mod settings_theme;
 mod welcome;
 mod winicon;
+mod wiping;
 
 use std::path::{Path, PathBuf};
 use sprawl_shell::search_logic::{MAX_EXPLORE_PICKS, MAX_OPEN};
@@ -314,6 +316,7 @@ pub(crate) enum Msg {
     /// menu's write failed.
     HistoryLanded(Result<HistoryWrite, String>),
     HistoryRecovered(Result<(), String>),
+    WipeRecovered(sprawl_shell::wiping_logic::WipeLeftovers),
     SettingsSaveFailed(settings_data::SaveAttempt, String),
     SettingsSavedLate(settings_data::SaveAttempt, Settings, Option<u64>),
     SetupChoices(u64, setup::ProfileChoices),
@@ -347,6 +350,7 @@ pub(crate) enum Msg {
     HistoryReady,
     /// Settings' History on disk worker is done (a count, or a clear and the count after it).
     HistoryDisk,
+    SettingsAi,
     /// The folder watcher saw changes (sent once until they are taken: [`Next::drain_changes`]).
     Changed,
     /// What the History writer said, and the generation of the scan it saved.
@@ -606,6 +610,7 @@ struct Next {
     settings_community_read_id: u64,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    ai_io: Option<settings_ai::Io>,
     /// Restart as Administrator's questions to the system and its launch: the system's only in the
     /// window `main` makes for a real run; every other `Next` (tests, pictures, timed runs) has
     /// the one that starts nothing.
@@ -1350,6 +1355,7 @@ impl Next {
             settings_alert_read_id: 0,
             settings_community_read_id: 0,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            ai_io: None,
             mcp: None,
             filter_job: None,
             elevate: ElevateIo::NONE,
@@ -1402,6 +1408,12 @@ impl Next {
     /// screen (nothing is done, as there); Err while the filter box's text is still being
     /// worked out, so what is written is never a view the box no longer asks for.
     fn export_scope(&self) -> Result<Option<Arc<Tree>>, &'static str> {
+        if self.page.deleting.wipe.is_some() {
+            return Err(wiping::EXPORT_BUSY);
+        }
+        if self.export_running() {
+            return Err("Export CSV: the last export is still being written.");
+        }
         if self.page.tree.is_none() {
             return Ok(None);
         }
@@ -1815,7 +1827,11 @@ impl Next {
     }
 
     fn file_operation_running(&self) -> bool {
-        self.page.deleting.running_overwrite() || self.export.as_ref().is_some_and(|export| !export.is_finished())
+        self.page.deleting.running_overwrite() || self.page.deleting.wipe.is_some() || self.export_running()
+    }
+
+    fn export_running(&self) -> bool {
+        self.export.as_ref().is_some_and(|export| !export.is_finished())
     }
 
     /// The answer on screen is not the one to act on from now: a newer search is to come (the
@@ -2547,29 +2563,23 @@ impl Next {
     /// else None.
     fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
         (self.page.deleting.running_overwrite()
+            || self.page.deleting.wipe.is_some()
             || self.page.slots.iter().any(|s| s.file_op_running())).then_some(why)
     }
 
-    /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
-    /// scan brought up to date with what a clean-up removed, and the window closed when a
-    /// clean-up asked to stop for a close has stopped.
-    fn background(&mut self, cx: &mut Cx<'_, Msg>) {
-        let (close, overwrite) = self.take_background();
-        if let Some(change) = overwrite {
-            self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
-        }
-        if close {
-            self.quit_window(cx);
-        } else if self.settings_open.is_some() {
+    /// Refresh Settings after worker changes and review any request to finish closing.
+    fn settle_background(&mut self, close: bool, effect: impl FnOnce(&mut Self, settings_page::Outcome)) {
+        if !close && self.settings_open.is_some() {
             let status = self.community_status();
             if let (Some(sp), Some(status)) = (&mut self.settings_open, status) {
                 sp.refresh_community_status(status);
             }
         }
+        self.close_after_operation(close, effect);
     }
 
-    /// [`background`](Self::background) up to the close: true when a clean-up asked to stop
-    /// for a close has stopped.
+    /// Poll file workers and apply cleanup observations. Return a request to finish closing
+    /// and any overwrite changes that need freshness rereads first.
     fn take_background(&mut self) -> (bool, Option<overwriting::Change>) {
         let mut rescans = Vec::new();
         // the manual Delete's check and run first (its rescans go in as it ends)
@@ -3270,6 +3280,11 @@ impl Next {
                     sp.history_poll();
                 }
             }
+            Msg::SettingsAi => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.ai_poll();
+                }
+            }
             other => return Some(other),
         }
         None
@@ -3282,6 +3297,7 @@ impl Next {
             Msg::HistoryLanded(landed) => self.history_landed(landed),
             Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
             Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
+            Msg::WipeRecovered(found) => self.wipe_recovered(found),
             Msg::SettingsSaveFailed(attempt, why) => {
                 if !self.late_setup_failed(&attempt, &why) {
                     if let Some(sp) = self.settings_open.as_mut() {
@@ -3591,6 +3607,10 @@ impl Next {
     }
 
     fn export_file_types(&mut self, documents: &Path, stamp: &str) {
+        if self.page.deleting.wipe.is_some() {
+            self.refuse(wiping::EXPORT_BUSY);
+            return;
+        }
         let Some(tree) = self.page.shown_tree() else { return };
         let rows = self.page.scan_cache.borrow_mut().export_type_rows(tree);
         self.page.said = Some(commands_logic::save_types(documents, stamp, &rows));
@@ -3616,6 +3636,10 @@ impl Next {
     /// its ticks; then already elevated, a copy that may not elevate, or the UAC prompt (`owner`
     /// its window). True when the elevated copy started: this window then closes.
     fn restart_admin(&mut self, owner: isize) -> bool {
+        if self.page.deleting.wipe.is_some() {
+            self.refuse(wiping::RESTART_BUSY);
+            return false;
+        }
         if let Some(why) = self.page.slots.iter().find_map(|s| s.restart_refusal()) {
             self.refuse(why);
             return false;
@@ -3623,7 +3647,7 @@ impl Next {
         let coverage = self.page.header.coverage.as_ref().map(|(c, _)| &c.roots[..]);
         let roots = sprawl_shell::elevate::restart_roots(coverage, self.page.tree.as_deref());
         // a Delete of the window's own (Tree View, File View, the Advisor's direct one)
-        if self.page.deleting.run.is_some() {
+        if self.page.deleting.is_running() {
             if let Some(why) = sprawl_shell::elevate::admin_restart_refusal(false, true, false, false) {
                 self.refuse(why);
                 return false;
@@ -3798,27 +3822,23 @@ impl Next {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
                 // front end, nothing with no scan on screen. One export at a time, into a file
                 // of its own (never over an earlier one), waited for at close.
-                if self.export.as_ref().is_some_and(|e| !e.is_finished()) {
-                    self.refuse("Export CSV: the last export is still being written.");
-                } else {
-                    match self.export_scope() {
-                        Ok(Some(tree)) => {
-                            if let Some(proxy) = self.proxy.clone() {
-                                self.export = Some(std::thread::spawn(move || {
-                                    let (path, res) = export_new(&user_dir("Documents"), &stamp(), &tree);
-                                    let failed = res.is_err();
-                                    let line = commands_logic::save_result(&path, res);
-                                    proxy.send(Msg::Said(if failed { Err(line) } else { Ok(line) }));
-                                }));
-                                if self.page.searching && !self.page.ui.reads.dates.is_empty() {
-                                    self.search();
-                                    self.watch_search_reads(cx);
-                                }
+                match self.export_scope() {
+                    Ok(Some(tree)) => {
+                        if let Some(proxy) = self.proxy.clone() {
+                            self.export = Some(std::thread::spawn(move || {
+                                let (path, res) = export_new(&user_dir("Documents"), &stamp(), &tree);
+                                let failed = res.is_err();
+                                let line = commands_logic::save_result(&path, res);
+                                proxy.send(Msg::Said(if failed { Err(line) } else { Ok(line) }));
+                            }));
+                            if self.page.searching && !self.page.ui.reads.dates.is_empty() {
+                                self.search();
+                                self.watch_search_reads(cx);
                             }
                         }
-                        Ok(None) => {}
-                        Err(why) => self.refuse(why),
                     }
+                    Ok(None) => {}
+                    Err(why) => self.refuse(why),
                 }
             }
             Cmd::Exit => return self.quit_window(cx),
@@ -3854,6 +3874,7 @@ impl Next {
             Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
             Cmd::Delete(permanent) => self.delete_command(permanent),
+            Cmd::WipeFree => self.wipe_command(),
         }
         cx.request_redraw_all();
     }
@@ -5022,6 +5043,9 @@ impl Next {
     }
 
     fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, startup_scan: Option<Source>) {
+        if self.ai_io.is_some() {
+            sprawl_advisor::ELEVATED_CLAUDE_CODE.store((self.admin_io.get)(settings_ai::CLI_ADMIN_KEY), Ordering::Relaxed);
+        }
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
@@ -5034,6 +5058,13 @@ impl Next {
             self.place = Saver::new().with_saved(saved);
         }
         self.marks.step("place restored");
+        let proxy = cx.proxy();
+        let _ = wiping::start_recovery(
+            self.saves && !clean_flow::process_sealed(),
+            sprawl_advisor::overwrite::sweep_wipe_mounts_report,
+            wiping::inspect_leftovers,
+            move |found| { proxy.send(Msg::WipeRecovered(found)); },
+        );
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
         if self.page.on_search() {
@@ -5200,7 +5231,9 @@ impl Next {
         if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
             return;
         }
-        if self.page.deleting.overwrite_report_pending() && self.delete_event(cx, &event) {
+        // The file-operation sheet stays in front of Settings and help, and the wipe's Stop
+        // remains available while using them.
+        if (self.settings_open.is_none() || self.page.deleting.wipe.is_some() || self.page.deleting.modal()) && self.delete_event(cx, &event) {
             return;
         }
         // the Settings page, when open, has every event but the title row's
@@ -5220,10 +5253,6 @@ impl Next {
                     return;
                 }
             }
-        }
-        // the manual Delete's question or message takes every event; its card, the presses on it
-        if self.delete_event(cx, &event) {
-            return;
         }
         // the update bar, when no popup is over it
         self.updater.owner = winicon::hwnd(cx.window());
@@ -5709,7 +5738,13 @@ impl App for Next {
                     self.page.welcome = welcome;
                 }
                 Msg::Welcome(..) => return,
-                Msg::Prepared => self.background(cx),
+                Msg::Prepared => {
+                    let (close, overwrite) = self.take_background();
+                    if let Some(change) = overwrite {
+                        self.reread_after_mutation(cx, change.scan, change.targets, &change.areas, change.uncertain);
+                    }
+                    self.settle_background(close, |next, out| next.settings_outcome(cx, out));
+                }
                 Msg::McpFilters => {
                     if self.take_mcp_filter() {
                         self.apply_filter(false);
@@ -5849,11 +5884,8 @@ impl App for Next {
             let view = View { caret_on: active, bar_active: false, ..view };
             settings_host::paint(&self.page, sp, p, &view);
             let ime = sp.ime_rect();
-            if self.page.paint_overwrite_report(p, &view) {
-                cx.set_ime_focus(None);
-            } else {
-                cx.set_ime_focus(ime);
-            }
+            let modal = self.page.paint_settings_file_operation(p, &view, cx.now());
+            cx.set_ime_focus(if modal { None } else { ime });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
@@ -7032,6 +7064,9 @@ fn main() {
     // the one window that may restart elevated and write the administrator permissions (a timed
     // run keeps the seams that do nothing)
     if policy.profile {
+        sprawl_advisor::use_offline_check(|| Settings::load().offline());
+        sprawl_advisor::config::record_key_host();
+        app.ai_io = Some(settings_ai::Io::SYSTEM);
         if let Ok(exe) = std::env::current_exe() {
             sprawl_advisor::llm::set_mcp_exe(exe);
         }
@@ -7824,6 +7859,69 @@ mod tests {
         });
         let disk = Settings::load_from(&file);
         assert_eq!((disk.get("oAuto"), disk.get("oHeader"), disk.get("keepMe")), (Some("0"), Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn discarding_settings_during_a_pending_save_closes_the_draft_once() {
+        use settings_page::Outcome;
+
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-discard-pending-save").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(25), Some(gate));
+        sp.draft.set("oHeader", "0");
+        assert_eq!(sp.save(), Outcome::Redraw, "the gated save is still outstanding");
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.ask_close(), Outcome::Redraw);
+        n.settings_open = Some(sp);
+
+        // An operation can delay quitting the window. Its next close attempt skips Settings.
+        n.route_settings_outcome(&WINDOW, Outcome::DiscardAndQuit, |n, effect| {
+            assert_eq!(effect, Outcome::DiscardAndQuit);
+            assert!(n.settings_open.is_none());
+            n.close_after_operation(true, |_, effect| assert_eq!(effect, Outcome::Quit));
+        });
+        release.send(()).unwrap();
+        let Msg::SettingsSavedLate(attempt, written, scope) = inbox.recv_timeout(SETTINGS_FLUSH).unwrap() else {
+            panic!("expected the save that was submitted before Discard");
+        };
+        n.late_settings_saved(&WINDOW, attempt, &written, scope);
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.get("oHeader"), Some("0"));
+        assert_ne!(saved.get("decimal"), Some("1"));
+        assert!(!n.page.show_header);
+        assert!(n.settings_open.is_none());
+    }
+
+    #[test]
+    fn discarding_settings_restores_the_saved_appearance_before_quit_is_offered() {
+        use settings_page::Outcome;
+        use sprawl_shell::theme_options::Picks;
+
+        let mut n = next();
+        n.page.settings.remember(settings_data::MODE_KEY, "2");
+        let saved = Picks::from_settings(|k| n.page.settings.get(k));
+        let (preview, _) = sprawl_shell::theme_options::preset(1).unwrap();
+        assert_ne!(preview, saved);
+        let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::Never, 0, &n.page, true);
+        sp.draft.set(settings_data::MODE_KEY, "1");
+        assert_eq!(sp.ask_close(), Outcome::Redraw);
+        n.settings_open = Some(sp);
+        n.page.set_looks(preview);
+        n.mode = 1;
+        n.route_settings_outcome(&WINDOW, Outcome::DiscardAndQuit, |n, effect| {
+            assert_eq!(effect, Outcome::DiscardAndQuit);
+            assert_eq!(n.mode, 2);
+            assert_eq!(n.page.looks, saved);
+            // The user declines the operation's close prompt and stays in the window.
+        });
+        assert!(n.settings_open.is_none());
+        assert_eq!(n.page.looks, saved);
     }
 
     #[test]
@@ -9730,6 +9828,89 @@ mod tests {
         }).unwrap();
         n.history_store = search_ui::HistoryStore::Disk(path);
         (n, dir, file, inbox)
+    }
+
+    #[test]
+    fn startup_reports_both_leftovers_and_remembers_scratch_until_it_is_gone() {
+        use sprawl_shell::wiping_logic::{wipe_scratch, WipeLeftovers};
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-next-wipe-recovery").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let scratch = dir.path().join("EFSTMPWP");
+        std::fs::create_dir(&scratch).unwrap();
+        let work = scratch.join("fixture");
+        std::fs::write(&work, b"small scratch fixture").unwrap();
+        let disk = dir.path().join("ext4.vhdx");
+        let send = |n: &mut Next, roots, shrink| {
+            let found = WipeLeftovers { scratch: wipe_scratch(roots), shrink, shrink_record: None, mounts: Vec::new() };
+            assert!(n.dispatch_search_message(&WINDOW, Msg::WipeRecovered(found), |_| {}).is_none());
+        };
+        let roots = [dir.path().to_path_buf()];
+        send(&mut n, &roots, vec![disk]);
+        assert!(matches!(n.page.deleting.modals.get(1), Some(deleting::Modal::Recovery { title: "A virtual disk may still be attached", text, .. })
+            if text.contains("ext4.vhdx") && text.contains("Detach VHD")));
+        assert!(matches!(n.page.deleting.modals.front(), Some(deleting::Modal::Recovery { title: "A free-space wipe left its temporary files", text, .. })
+            if text.contains("almost full") && text.contains("EFSTMPWP")));
+        n.writer.as_ref().unwrap().flush(Duration::from_secs(5)).unwrap();
+        assert!(Settings::load_from(&file).get("wipeLeftTold").is_none());
+        n.answer_delete_sheet(deleting::Btn::No, false, |_, _| panic!("Esc closed the window"));
+        n.answer_delete_sheet(deleting::Btn::No, true, |_, _| panic!("OK closed the window"));
+        assert!(!n.page.deleting.modal() && work.is_file());
+
+        send(&mut n, &roots, Vec::new());
+        assert_eq!(n.page.deleting.modals.len(), 1);
+        n.answer_delete_sheet(deleting::Btn::No, true, |_, _| panic!("OK closed the window"));
+        n.writer.as_ref().unwrap().flush(Duration::from_secs(5)).unwrap();
+        let saved = Settings::load_from(&file);
+        assert!(saved.get("wipeLeftTold").is_some_and(|s| s.len() == 49));
+        n.page.settings = saved;
+        send(&mut n, &roots, Vec::new());
+        assert!(!n.page.deleting.modal());
+
+        // A fresh folder at the same letter and name is news without an intervening absent check.
+        std::fs::rename(&scratch, dir.path().join("older-fixture")).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        send(&mut n, &roots, Vec::new());
+        assert_eq!(n.page.deleting.modals.len(), 1);
+        n.answer_delete_sheet(deleting::Btn::No, true, |_, _| panic!("OK closed the window"));
+        std::fs::remove_dir(&scratch).unwrap();
+        send(&mut n, &roots, Vec::new());
+        n.writer.as_ref().unwrap().flush(Duration::from_secs(5)).unwrap();
+        assert!(!n.page.deleting.modal());
+        assert_eq!(Settings::load_from(&file).get("wipeLeftTold").unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn automatic_wipe_close_and_result_close_both_review_unsaved_settings() {
+        for note in [None, Some("Private mount needs review")] {
+            let mut n = next();
+            let mut settings = settings_host::build(Settings::default(), settings_data::Env::demo(), settings_data::Store::Never, 0, &n.page, true);
+            settings.draft.set("oHeader", "0");
+            assert!(settings.draft.dirty());
+            n.settings_open = Some(settings);
+            let (tx, result) = std::sync::mpsc::channel();
+            let outcome = sprawl_advisor::clean::Outcome { notes: note.map(str::to_owned).into_iter().collect(), ..Default::default() };
+            tx.send(sprawl_advisor::overwrite::Wiped { outcome, ok: true, left_before_start: false, scratch_left: None }).unwrap();
+            n.page.deleting.wipe = Some(wiping::Run { letter: "E:".into(), stop: Arc::default(), close_after: true, result, cleanup: Default::default(), pending: None, mount_cleanup: Default::default() });
+            let mut asked = false;
+            let mut review = |_: &mut Next, out| {
+                assert_eq!(out, settings_page::Outcome::Redraw);
+                asked = true;
+            };
+            let (close, overwrite) = n.take_background();
+            assert!(overwrite.is_none());
+            if note.is_some() {
+                n.settle_background(close, |_, _| panic!("closed before the wipe result was read"));
+                n.answer_delete_sheet(deleting::Btn::Yes, true, &mut review);
+            } else {
+                n.settle_background(close, &mut review);
+            }
+            assert!(asked);
+            let settings = n.settings_open.as_ref().unwrap();
+            assert!(settings.closing() && settings.draft.dirty());
+        }
     }
 
     #[test]

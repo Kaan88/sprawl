@@ -34,6 +34,9 @@ use mdshared_ui::keys::KeyName;
 use sprawl_advisor::clean::Surprises;
 use sprawl_core::{Tree, ROOT};
 use sprawl_shell::manual_delete::{self as md, AfterCheck, DeleteBasis, DeleteVerb, Effects, Picked, Question, Take};
+use sprawl_shell::wiping_logic;
+
+use crate::wiping;
 
 use crate::{overwriting as ow, row_action::RowPath};
 
@@ -136,7 +139,7 @@ pub struct SheetUi {
 }
 
 impl SheetUi {
-    fn new() -> SheetUi {
+    pub(crate) fn new() -> SheetUi {
         SheetUi { swallow: true, ..SheetUi::default() }
     }
 
@@ -230,17 +233,25 @@ impl SheetUi {
 pub enum Modal {
     /// A message with OK (1.0.16's `tell`).
     Notice { title: String, text: String, overwrite_report: bool, ui: SheetUi },
+    Recovery { title: &'static str, text: String, ack: wiping::RecoveryAck, ui: SheetUi },
     /// A Delete's question. `found`: what its check found (None: the Advisor's, asked at once);
     /// `checked`: when that check began.
     Confirm { ask: Box<Ask>, found: Option<Box<Surprises>>, checked: Instant, text: String, danger: bool, ui: SheetUi },
     Overwrite { ask: ow::Ask, text: String, ui: SheetUi },
+    ConfirmWipe { approval: wiping::Approval, ui: SheetUi },
+    WipeResult { title: &'static str, text: String, close: bool, ui: SheetUi },
 }
 
 impl Modal {
     pub fn ui(&mut self) -> &mut SheetUi {
         match self {
-            Modal::Notice { ui, .. } | Modal::Confirm { ui, .. } | Modal::Overwrite { ui, .. } => ui,
+            Self::Notice { ui, .. } | Self::Recovery { ui, .. } | Self::Confirm { ui, .. }
+            | Self::Overwrite { ui, .. } | Self::ConfirmWipe { ui, .. } | Self::WipeResult { ui, .. } => ui,
         }
+    }
+
+    pub fn two_buttons(&self) -> bool {
+        matches!(self, Self::Confirm { .. } | Self::Overwrite { .. } | Self::ConfirmWipe { .. } | Self::WipeResult { close: true, .. })
     }
 }
 
@@ -261,6 +272,7 @@ pub struct Deleting {
     check: Option<Check>,
     pub modals: VecDeque<Modal>,
     pub run: Option<Run>,
+    pub wipe: Option<wiping::Run>,
     /// Asked to stop for a close: the window closes when it has.
     pub close_after: bool,
     /// The footer's words for the window to show (taken once).
@@ -282,7 +294,7 @@ impl Default for Deleting {
 impl Deleting {
     /// The Delete with its effects `fx` (the app's [`md::Live`], a test's own) and the window's wake.
     pub fn with(fx: Arc<dyn Effects>, wake: Arc<dyn Fn() + Send + Sync>) -> Deleting {
-        Deleting { check: None, modals: VecDeque::new(), run: None, close_after: false, foot: None, fx, overwrite_io: Arc::new(ow::Live), wake, size: crate::listing::size }
+        Deleting { check: None, modals: VecDeque::new(), run: None, wipe: None, close_after: false, foot: None, fx, overwrite_io: Arc::new(ow::Live), wake, size: crate::listing::size }
     }
 
     /// A Delete running, for a test: nothing runs, its worker is never there.
@@ -303,9 +315,17 @@ impl Deleting {
         !self.modals.is_empty()
     }
 
-    /// The card at the bottom right: a check or a Delete running.
+    /// The card at the bottom right: a check, Delete or free-space wipe running.
     pub fn card(&self) -> bool {
-        self.check.is_some() || self.run.is_some()
+        self.check.is_some() || self.is_running()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run.is_some() || self.wipe.is_some()
+    }
+
+    pub fn wipe_modal(&self) -> bool {
+        self.modals.iter().any(|m| matches!(m, Modal::ConfirmWipe { .. } | Modal::WipeResult { .. }))
     }
 
     /// A message over the window (1.0.16's `tell`).
@@ -339,10 +359,18 @@ impl Deleting {
         if let Some(why) = &scene.busy {
             return Some(why.clone());
         }
-        if self.run.is_some() {
+        if self.is_running() {
             return Some(md::BUSY.into());
         }
         self.check.is_some().then(|| md::CHECKING.into())
+    }
+
+    pub fn wipe_busy(&self, scene: &Scene) -> Option<String> {
+        self.busy(scene).map(|why| match why.as_str() {
+            md::BUSY => wiping::BUSY.into(),
+            md::READING_TIMES => wiping::READING_TIMES.into(),
+            _ => why,
+        })
     }
 
     /// Why node `n` (at `path`) of the scan on screen may not be deleted now (1.0.16's
@@ -531,15 +559,18 @@ impl Deleting {
         }
     }
 
-    /// The card's Stop: a check is cancelled; a Delete stops after the item it is on.
+    /// The card's Stop cancels a check, stops cipher, or stops a Delete after the item it is on.
     pub fn stop(&mut self) {
         self.cancel_check();
         if let Some(r) = &self.run {
             r.stop.store(true, Ordering::Relaxed);
         }
+        if let Some(wipe) = &self.wipe {
+            wipe.stop.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// The sheet on top answered `btn`.
+    /// The sheet on top answered `btn`. True when a reviewed result allows closing.
     pub fn answer(&mut self, scene: &Scene, btn: Btn) -> bool {
         let Some(m) = self.modals.pop_front() else { return false };
         if matches!(m, Modal::Notice { overwrite_report: true, .. }) {
@@ -548,18 +579,70 @@ impl Deleting {
         if btn != Btn::Yes {
             return false;
         }
-        let (ask, found, checked) = match m {
-            Modal::Confirm { ask, found, checked, .. } => (ask, found, checked),
-            Modal::Overwrite { ask, .. } => { self.overwrite_yes(scene, ask); return false; }
-            Modal::Notice { .. } => return false,
-        };
-        match found {
-            // counted from when the check began: what it saw is that old
-            Some(found) if checked.elapsed() > md::RECHECK_AFTER => self.start_check(scene, *ask, Some(*found)),
-            Some(found) => self.yes(scene, *ask, md::take_of(&found)),
-            None => self.yes(scene, *ask, Take::default()),
+        match m {
+            Modal::Confirm { ask, found, checked, .. } => match found {
+                // counted from when the check began: what it saw is that old
+                Some(found) if checked.elapsed() > md::RECHECK_AFTER => self.start_check(scene, *ask, Some(*found)),
+                Some(found) => self.yes(scene, *ask, md::take_of(&found)),
+                None => self.yes(scene, *ask, Take::default()),
+            },
+            Modal::Overwrite { ask, .. } => self.overwrite_yes(scene, ask),
+            Modal::ConfirmWipe { approval, .. } => self.start_wipe(scene, approval),
+            Modal::WipeResult { close, .. } => return close,
+            Modal::Notice { .. } | Modal::Recovery { .. } => {}
         }
         false
+    }
+
+    fn start_wipe(&mut self, scene: &Scene, approval: wiping::Approval) {
+        if let Some(why) = self.wipe_busy(scene) {
+            self.notice("Not wiped", &format!("{why}\n\nNothing was wiped."));
+            return;
+        }
+        match wiping::Run::start(approval, self.wake.clone()) {
+            Ok(run) => {
+                self.foot = Some(run.title());
+                self.wipe = Some(run);
+            }
+            Err(why) => self.notice(why.title, &why.text),
+        }
+    }
+
+    fn poll_wipe(&mut self) -> Polled {
+        let Some(run) = &mut self.wipe else { return Polled::default() };
+        if run.pending.is_none() {
+            let result = run.result.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty)) { return Polled::default(); }
+            run.pending = Some(result);
+        }
+        if run.cleanup.strong_count() != 0 {
+            self.foot = Some(run.title());
+            return Polled { redraw: true, ..Polled::default() };
+        }
+        let mut result = run.pending.take().unwrap();
+        let late_mount = run.mount_cleanup.take_note();
+        if let (Ok(wiped), Some(note)) = (&mut result, &late_mount) {
+            wiped.outcome.notes.push(note.clone());
+        }
+        let close = run.close_after;
+        self.wipe = None;
+        self.foot = Some(String::new());
+        let (title, mut text) = match result {
+            Ok(wiped) if !close || wiping_logic::says_before_closing(&wiped) => wiping_logic::wipe_words_after_cleanup(&wiped),
+            Err(_) => (
+                "Free space wipe ended unexpectedly",
+                [
+                    "The wipe worker stopped without reporting the result. Check the drive after Windows has stopped cipher and inspect any EFSTMPWP folder it left behind.",
+                    late_mount.as_deref().unwrap_or(""),
+                ].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n\n"),
+            ),
+            _ => return Polled { redraw: true, close: true, ..Polled::default() },
+        };
+        if close {
+            text.push_str("\n\nChoose Close Sprawl to continue closing the window.");
+        }
+        self.modals.push_back(Modal::WipeResult { title, text, close, ui: SheetUi::new() });
+        Polled { redraw: true, ..Polled::default() }
     }
 
     /// "Yes": every node checked again (the same scan, each still where it was, each still
@@ -620,6 +703,9 @@ impl Deleting {
     /// On the window's wakes: a check's answer (asked about once it is here) and a Delete's
     /// progress and end (1.0.16's `delete_check_poll` and `delete_poll`).
     pub fn poll(&mut self, scene: &Scene) -> Polled {
+        if self.wipe.is_some() {
+            return self.poll_wipe();
+        }
         let mut out = Polled::default();
         if let Some(c) = &self.check {
             match c.rx.try_recv() {
@@ -717,6 +803,21 @@ impl Deleting {
     /// when it has ([`Polled::close`]). True when the window stays open for now. A check is
     /// only a look: it is cancelled and the window closes.
     pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
+        if self.wipe_modal() || (self.wipe.is_some() && self.modal()) {
+            return true;
+        }
+        if let Some(wipe) = &mut self.wipe {
+            if wipe.pending.is_some() {
+                return !ask("Close Sprawl?", "Windows hasn't confirmed that cipher stopped. Sprawl is holding the private mount and other protections while it checks. If you close now, restart Sprawl as administrator to check the mount, and inspect EFSTMPWP after cipher has stopped.", "Close anyway");
+            }
+            let (title, text, button) = wiping::CLOSE_QUESTION;
+            if !wipe.close_after && ask(title, text, button) {
+                wipe.stop.store(true, Ordering::Relaxed);
+                wipe.close_after = true;
+                self.foot = Some("Stopping cipher, then closing...".into());
+            }
+            return true;
+        }
         self.cancel_check();
         if self.defer_close_for_overwrite_report() {
             return true;
@@ -737,6 +838,9 @@ impl Deleting {
     /// The card's last line: what Stop does while a Delete runs; while the check runs its line
     /// under the bar says that (Stop cancels), so only that Sprawl stays usable.
     pub fn card_note(&self) -> &'static str {
+        if self.wipe.is_some() {
+            return "Sprawl checks the reviewed volume before running Windows' cipher. The wipe can take hours.";
+        }
         match self.run.as_ref().map(|run| run.verb) {
             Some(DeleteVerb::Overwrite) => "You can keep using Sprawl meanwhile. Stop finishes the current file, then stops.",
             Some(_) => md::CARD_NOTE,
@@ -746,6 +850,9 @@ impl Deleting {
 
     /// The card's words: its title, the line under the bar and the bar's share.
     pub fn card_words(&self) -> Option<(String, String, f64)> {
+        if let Some(wipe) = &self.wipe {
+            return Some((wipe.title(), String::new(), 0.0));
+        }
         if let Some(r) = &self.run {
             let title = if r.stop.load(Ordering::Relaxed) {
                 if r.verb == DeleteVerb::Overwrite { "Stopping after the current file...".into() } else { md::STOPPING.to_string() }

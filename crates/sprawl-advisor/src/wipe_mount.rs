@@ -380,33 +380,33 @@ pub(super) fn cipher_args(path: &Path) -> io::Result<String> {
     Ok(format!("\"/w:{raw}\""))
 }
 
-pub(super) fn sweep(data: Option<&Path>, system: Option<&SystemVolume>) {
+pub(super) fn sweep(data: Option<&Path>, system: Option<&SystemVolume>, mut unresolved: impl FnMut(&Path, &io::Error)) {
     for site in host_sites(data, system) {
-        if let Err(e) = sweep_site(&site) { eprintln!("Sprawl couldn't check for leftover mounts in {}: {e}", site.parent.join(site.namespace).display()); }
+        if let Err(e) = sweep_site(&site, &mut unresolved) { eprintln!("Sprawl couldn't check for leftover mounts in {}: {e}", site.parent.join(site.namespace).display()); }
     }
 }
 
-fn sweep_site(site: &HostSite) -> io::Result<()> {
+fn sweep_site(site: &HostSite, unresolved: &mut impl FnMut(&Path, &io::Error)) -> io::Result<()> {
     let host = match Host::open(site, false, None) {
         Ok(host) => Arc::new(host),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    sweep_host(host)
+    sweep_host(host, unresolved)
 }
 
-fn sweep_host(host: Arc<Host>) -> io::Result<()> {
+fn sweep_host(host: Arc<Host>, unresolved: &mut impl FnMut(&Path, &io::Error)) -> io::Result<()> {
     for f in fs::read_dir(&host.path)? {
         let Ok(f) = f else { continue; };
         let file = f.file_name();
         let Some((file, name)) = file.to_str().and_then(|f| f.strip_suffix(".lease").filter(|s| valid_name(s)).map(|s| (f, s))) else { continue; };
-        let result = sweep_one(host.clone(), file, name);
+        let result = sweep_one(host.clone(), file, name, unresolved);
         if let Err(e) = result { eprintln!("Sprawl left private wipe mount {} alone: {e}", host.path.join(name).display()); }
     }
     Ok(())
 }
 
-fn sweep_one(host: Arc<Host>, file: &str, name: &str) -> io::Result<()> {
+fn sweep_one(host: Arc<Host>, file: &str, name: &str, unresolved: &mut impl FnMut(&Path, &io::Error)) -> io::Result<()> {
     let lease = match host.dir.open_in(file, READ_DATA | WRITE_DATA | DELETE, SHARE_READ, Disposition::Open, Kind::File, true) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(32) => return Ok(()),
@@ -417,10 +417,15 @@ fn sweep_one(host: Arc<Host>, file: &str, name: &str) -> io::Result<()> {
     if !sweep_matches(&record, local::full_identity(&hold)?, binding(&hold)?.as_ref(), &host.volume) {
         return Ok(());
     }
-    let anchor = host.dir.open_dir_itself(name, READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE | SHARE_DELETE)?;
-    let mut mount = NativeMount::from_owned(host, name.to_owned(), hold, anchor, record)?;
-    mount.lease = Some(lease);
-    mount.remove_owned()
+    let path = host.path.join(name);
+    let result = (|| {
+        let anchor = host.dir.open_dir_itself(name, READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE | SHARE_DELETE)?;
+        let mut mount = NativeMount::from_owned(host, name.to_owned(), hold, anchor, record)?;
+        mount.lease = Some(lease);
+        mount.remove_owned()
+    })();
+    if let Err(error) = &result { unresolved(&path, error); }
+    result
 }
 
 fn sweep_matches(record: &Record, id: (u64, u128), mounted: Option<&Volume>, host: &Volume) -> bool {
@@ -527,7 +532,9 @@ mod tests {
         let malformed = "mount-1-2-6";
         drop(host.dir.create_empty_directory(malformed).unwrap());
         fs::write(tmp.path().join(lease_name(malformed)), "incomplete record").unwrap();
-        sweep_host(host).unwrap();
+        let mut unresolved = Vec::new();
+        sweep_host(host, &mut |path, _| unresolved.push(path.to_path_buf())).unwrap();
+        assert_eq!(unresolved, [tmp.path().join("mount-1-2-5")]);
         assert!(tmp.path().join(unrecorded).is_dir(), "no lease means no ownership");
         assert!(!tmp.path().join("mount-1-2-4").exists(), "the recorded, detached empty folder was removed");
         assert!(!tmp.path().join("mount-1-2-4.lease").exists());

@@ -157,13 +157,17 @@ pub fn wipe_question(letter: &str, review: &overwrite::WipeReview, plan: &overwr
 /// The limits a free-space wipe can't promise, each detected: solid-state (or a drive Windows
 /// can't tell about), a copy-on-write volume. The shadow-copy line is added by the question.
 pub fn wipe_limits(root: &Path) -> Vec<String> {
+    wipe_media_limits(overwrite::solid_state(root), overwrite::filesystem(root).as_deref())
+}
+
+fn wipe_media_limits(solid_state: Option<bool>, filesystem: Option<&str>) -> Vec<String> {
     let mut limits = Vec::new();
-    match overwrite::solid_state(root) {
+    match solid_state {
         Some(true) => limits.push("This drive is solid-state: it moves writes around, so deleted files' data may stay in cells the free-space wipe never reaches. The drive maker's secure erase, or keeping the drive encrypted with BitLocker, is the stronger answer.".to_string()),
         None => limits.push("Sprawl couldn't tell whether this drive is solid-state. If it is, it moves writes around, so deleted files' data may stay in cells the free-space wipe never reaches: the drive maker's secure erase, or BitLocker, is the stronger answer.".to_string()),
         Some(false) => {}
     }
-    if overwrite::filesystem(root).is_some_and(|fs| fs.eq_ignore_ascii_case("ReFS")) {
+    if filesystem.is_some_and(|fs| fs.eq_ignore_ascii_case("ReFS")) {
         limits.push("This volume is ReFS, which copies data when it changes: writing over the free space may land in new places, leaving the old data.".to_string());
     }
     limits
@@ -175,20 +179,81 @@ static WIPE_LEFT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new
 /// The disk files a shrink in an earlier Sprawl never finished with, still held at this start.
 static SHRINK_LEFT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// Both startup checks, ready to be handed to the window together.
+pub struct WipeLeftovers {
+    pub scratch: Vec<WipeScratch>,
+    pub shrink: Vec<PathBuf>,
+    pub shrink_record: Option<sprawl_advisor::remedies::ShrinkRecovery>,
+    pub mounts: Vec<String>,
+}
+
+pub struct WipeScratch {
+    pub path: PathBuf,
+    pub identity: Option<(u64, u128)>,
+}
+
+impl WipeScratch {
+    fn token(&self) -> Option<String> {
+        let (volume, file) = self.identity?;
+        Some(format!("{volume:016x}:{file:032x}"))
+    }
+}
+
+/// Inspect the scratch entry itself through a handle, without following a reparse point.
+/// An entry Windows cannot identify is still reported and cannot be marked as already seen.
+pub fn wipe_scratch(roots: &[PathBuf]) -> Vec<WipeScratch> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    overwrite::leftover_scratch(roots).into_iter().map(|path| {
+        let identity = options.open(&path).ok().and_then(|file| sprawl_core::local::full_identity(&file).ok());
+        WipeScratch { path, identity }
+    }).collect()
+}
+
+/// New paths, identities still acknowledged, and identities to persist after the user reads
+/// the notice. A legacy path-only acknowledgement cannot identify a current scratch entry.
+pub fn scratch_news(found: &[WipeScratch], told: &str) -> (Vec<PathBuf>, String, String) {
+    let mut news = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut present = std::collections::BTreeSet::new();
+    for item in found {
+        let token = item.token();
+        let known = token.as_ref().is_some_and(|id| told.split('|').any(|previous| previous == id));
+        if !known { news.push(item.path.clone()); }
+        if let Some(token) = token {
+            if known { seen.insert(token.clone()); }
+            present.insert(token);
+        }
+    }
+    let join = |ids: std::collections::BTreeSet<String>| ids.into_iter().collect::<Vec<_>>().join("|");
+    (news, join(seen), join(present))
+}
+
+/// Inspect fixed-drive scratch names and the earlier shrink record. Cipher's scratch is
+/// reported for manual inspection because its name alone does not establish ownership.
+pub fn inspect_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf>) -> WipeLeftovers {
+    let scratch = wipe_scratch(&fixed_drives());
+    let shrink_record = sprawl_advisor::remedies::review_shrink_recovery();
+    let shrink = shrink_record.as_ref().map_or_else(Vec::new, |review| review.disks.clone());
+    WipeLeftovers { scratch, shrink, shrink_record, mounts: Vec::new() }
+}
+
 /// At start, off the window's thread: is cipher's `EFSTMPWP` at the top of a fixed drive? A
 /// wipe whose Sprawl was closed, ended or crashed leaves it there with the drive's free space
 /// in it, and nothing said so (the wipe's marker goes when its process does). Only the folder's
 /// name is asked for, on drives Windows calls fixed (`fixed_drives`, asked on that thread).
 pub fn look_for_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
     std::thread::spawn(|| {
-        let roots: Vec<PathBuf> = fixed_drives();
-        let found = overwrite::leftover_scratch(&roots);
-        let disk = sprawl_advisor::remedies::shrink_left_attached();
+        let scratch = overwrite::leftover_scratch(&fixed_drives());
+        let shrink = sprawl_advisor::remedies::shrink_left_attached();
         if let Ok(mut slot) = SHRINK_LEFT.lock() {
-            *slot = disk;
+            *slot = shrink;
         }
         if let Ok(mut slot) = WIPE_LEFT.lock() {
-            *slot = Some(found);
+            *slot = Some(scratch);
         }
     });
 }
@@ -226,9 +291,21 @@ pub fn says_before_closing(w: &sprawl_advisor::overwrite::Wiped) -> bool {
 
 /// The card after a wipe: its title says what really happened, and the body is what cipher said.
 pub fn wipe_words(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
+    wipe_result_words(w, false)
+}
+
+pub fn wipe_words_after_cleanup(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
+    wipe_result_words(w, true)
+}
+
+fn wipe_result_words(w: &sprawl_advisor::overwrite::Wiped, confirmed: bool) -> (&'static str, String) {
     let o = &w.outcome;
     let mut title = "Free space wiped";
-    let mut words = if o.tool_unconfirmed {
+    let mut words = if o.tool_unconfirmed && confirmed {
+        title = "Free space wipe ended after a delay";
+        let end = if o.timed_out { "The wipe ran out of time. " } else { "" };
+        format!("{end}Windows has confirmed that cipher stopped. Check the drive for any temporary files listed below. The free space may be partly overwritten.")
+    } else if o.tool_unconfirmed {
         title = "Free space wipe: end not confirmed";
         if o.stopped {
             "Stop was requested, but Windows hasn't confirmed that cipher ended. It may still be running."
@@ -306,6 +383,37 @@ mod tests {
         assert!(unknown[0].contains("couldn't tell"));
         assert!(overwrite_limits_with(None, ROOT, &tree.root_path, |_| (Some(false), Some("NTFS".into()))).is_empty());
         assert!(whole_drive_refusal(Path::new(r"X:\")).is_some());
+    }
+
+    #[test]
+    fn a_confirmed_delayed_timeout_reports_both_the_timeout_and_the_end() {
+        let wipe = Wiped { outcome: Outcome { timed_out: true, tool_unconfirmed: true, ..Default::default() },
+            ok: false, left_before_start: false, scratch_left: None };
+        let (_, body) = wipe_words_after_cleanup(&wipe);
+        assert!(body.contains("ran out of time") && body.contains("Windows has confirmed that cipher stopped"));
+        assert!(!body.contains("may still be running"));
+    }
+
+    #[test]
+    fn a_scratch_acknowledgement_requires_both_volume_and_entry_identity() {
+        let scratch = |identity| WipeScratch { path: PathBuf::from(r"E:\EFSTMPWP"), identity };
+        let (_, _, told) = scratch_news(&[scratch(Some((1, 1)))], "");
+        assert!(scratch_news(&[scratch(Some((1, 1)))], &told).0.is_empty());
+        for identity in [Some((2, 1)), Some((1, 2)), None] {
+            assert_eq!(scratch_news(&[scratch(identity)], &told).0, [PathBuf::from(r"E:\EFSTMPWP")]);
+        }
+        assert_eq!(scratch_news(&[scratch(Some((1, 1)))], r"E:\EFSTMPWP").0.len(), 1);
+    }
+
+    #[test]
+    fn free_space_wipe_warns_about_ssd_unknown_media_and_refs() {
+        assert!(wipe_media_limits(Some(false), Some("NTFS")).is_empty());
+        let ssd = wipe_media_limits(Some(true), Some("refs"));
+        assert_eq!(ssd.len(), 2);
+        assert!(ssd[0].contains("This drive is solid-state") && ssd[1].contains("ReFS"));
+        let unknown = wipe_media_limits(None, None);
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("couldn't tell whether this drive is solid-state"));
     }
 
     #[test]

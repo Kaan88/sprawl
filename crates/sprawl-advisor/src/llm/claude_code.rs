@@ -44,7 +44,7 @@ pub(crate) fn args(model: &str, mcp: Option<&Path>, effort: Option<&str>) -> Vec
         a.push("--allowedTools".into());
         a.push("mcp__sprawl".into());
     }
-    if !model.is_empty() && !model.starts_with('-') && model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+    if valid_model(model) {
         a.push("--model".into());
         a.push(model.into());
     }
@@ -53,6 +53,10 @@ pub(crate) fn args(model: &str, mcp: Option<&Path>, effort: Option<&str>) -> Vec
         a.push(e.into());
     }
     a
+}
+
+pub(super) fn valid_model(model: &str) -> bool {
+    !model.is_empty() && !model.starts_with('-') && model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 /// A new, empty folder to run it in, so no CLAUDE.md or settings are picked up: an
@@ -156,6 +160,12 @@ impl ClaudeCode {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // in a job with everything it starts (a .cmd shim starts node): Stop, the time limit and
         // every return end them all (0x0800_0000: CREATE_NO_WINDOW)
+        if crate::offline() {
+            return Err(crate::OFFLINE_MSG.into());
+        }
+        if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(super::STOPPED.into());
+        }
         let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Claude Code: {e}"))?;
         let mut stdin = run.child.stdin.take().ok_or("no stdin")?;
         let prompt = self.prompt.clone();

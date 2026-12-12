@@ -194,7 +194,7 @@ impl Next {
         if let Some(foot) = self.page.deleting.foot.take() {
             self.page.said = (!foot.is_empty()).then_some(foot);
         }
-        let running = self.page.deleting.run.is_some();
+        let running = self.page.deleting.is_running();
         if running != self.delete_file_op {
             self.delete_file_op = running;
             if let Some(b) = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body()) {
@@ -240,9 +240,7 @@ impl Next {
             }
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
-                if self.delete_answer(btn) {
-                    self.close_window(cx);
-                }
+                self.answer_delete_sheet(btn, !is_escape(event), |next, out| next.settings_outcome(cx, out));
             }
             cx.request_redraw_all();
             return true;
@@ -279,18 +277,31 @@ impl Next {
         }
     }
 
-    fn delete_answer(&mut self, btn: Btn) -> bool {
+    pub(crate) fn answer_delete_sheet(&mut self, btn: Btn, acknowledged: bool, effect: impl FnOnce(&mut Self, crate::settings_page::Outcome)) {
+        self.page.delete_bar.cancel();
+        if matches!(self.page.deleting.modals.front(), Some(Modal::Notice { overwrite_report: true, .. })) && !acknowledged {
+            return;
+        }
+        if matches!(self.page.deleting.modals.front(), Some(Modal::Recovery { .. })) {
+            if let Some(Modal::Recovery { ack, .. }) = self.page.deleting.modals.pop_front() {
+                if acknowledged && btn == Btn::No { self.acknowledge_wipe_recovery(ack); }
+            }
+            return;
+        }
         let overwrite = matches!(self.page.deleting.modals.front(), Some(Modal::Overwrite { .. }));
-        let scene = self.delete_scene();
+        let scene = if matches!(self.page.deleting.modals.front(), Some(Modal::ConfirmWipe { .. })) {
+            self.wipe_scene()
+        } else {
+            self.delete_scene()
+        };
         let close = self.page.deleting.answer(&scene, btn);
         if overwrite && self.page.deleting.running_overwrite() {
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
                 body.clear_marks();
             }
         }
-        self.page.delete_bar.cancel();
         self.delete_settle();
-        close
+        self.close_after_operation(close, effect);
     }
 
     /// An event on the sheet: the button it answers, if any. `double_click`: the system's
@@ -300,7 +311,7 @@ impl Next {
         if matches!(m, Modal::Notice { overwrite_report: true, .. }) && is_escape(event) {
             return None;
         }
-        let two = matches!(m, Modal::Confirm { .. } | Modal::Overwrite { .. });
+        let two = m.two_buttons();
         let ui = m.ui();
         // the words' scroll bar first
         let (bars, mut vp) = crate::delete_draw::sheet_bars(ui);
@@ -435,7 +446,7 @@ mod tests {
         assert_eq!(n.delete_sheet_event(&Event::Press { x, y, button: Button::Left, clicks: 1 }, now, dc), None);
         let btn = n.delete_sheet_event(&Event::Release { x, y, button: Button::Left }, now, dc);
         assert_eq!(btn, Some(Btn::Yes));
-        assert!(!n.delete_answer(Btn::Yes));
+        n.answer_delete_sheet(Btn::Yes, true, |_, _| panic!("confirming a file operation closed the window"));
     }
 
     /// While a Delete runs, the Cleaners tab's shared page is told (its ticks frozen, no
@@ -948,16 +959,18 @@ mod tests {
                 let mut frame = mdshared_text::Bitmap::new(900, 700);
                 let mut gfx = mdshared_ui::gfx::Gfx::new();
                 let mut painter = mdshared_ui::gfx::Painter::new(&mut frame, &mut gfx, 1.0);
-                assert!(n.page.paint_overwrite_report(&mut painter, &view));
+                assert!(n.page.paint_settings_file_operation(&mut painter, &view, Instant::now()));
                 assert!(n.page.help_card.is_some() && n.settings_open.is_some());
                 let key = |name| Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), repeat: false, text: None });
                 let delay = Duration::from_millis(500);
                 let now = Instant::now() + delay;
                 assert_eq!(n.delete_sheet_event(&key(KeyName::Escape), now, delay), None);
                 let btn = n.delete_sheet_event(&key(KeyName::Enter), now, delay).expect("OK on the painted report");
-                assert!(n.delete_answer(btn));
+                let mut close_reviewed = false;
+                n.answer_delete_sheet(btn, true, |_, _| close_reviewed = true);
+                assert!(close_reviewed, "the acknowledgement resumes the close");
             } else {
-                assert!(!n.delete_answer(Btn::No));
+                n.answer_delete_sheet(Btn::No, true, |_, _| panic!("Stop without close closed the window"));
             }
             if !close {
                 n.poll_search_reads();
