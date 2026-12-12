@@ -866,7 +866,12 @@ impl Next {
             // the report was made with the old list (1.0.16 ran the Advisor again)
             let _ = self.page.slots.iter_mut().any(|s| s.program_folders_changed());
         }
+        let search_sort = self.page.sort();
         self.page.apply_saved(&saved, &stored);
+        if self.page.sort() != search_sort {
+            self.search();
+            self.save_table();
+        }
         if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
             self.search_settings_changed();
         }

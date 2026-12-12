@@ -66,6 +66,8 @@ pub enum Slot {
     Ai(AiField),
     /// A fixed drive Search may read (its root, `D:\`).
     Drive(String),
+    /// One optional Search results column.
+    SearchColumn(usize),
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
     /// place in the whole list.
     Item(&'static str, usize),
@@ -522,6 +524,13 @@ impl<'a> Rows<'a> {
                     self.add(Slot::Drive(root.clone()), |id| Row::toggle(id, label, value));
                 }
                 self.pages("searchDrivesOn", "Drives", range, env.drives.len(), pages);
+            }
+            "searchColumns" => {
+                self.note("Search columns. Name is always shown.");
+                let hidden = sprawl_shell::search_logic::hidden_from(d.get("searchColumns"));
+                for (i, label) in [(1, "Size"), (2, "Allocated"), (3, "Modified"), (4, "Folder")] {
+                    self.add(Slot::SearchColumn(i), |id| Row::toggle(id, label, hidden & (1 << i) == 0));
+                }
             }
             "recentSearches" => {
                 // 1.0.16's `PfB_recentClear`: the recent searches go, the pinned ones stay
@@ -989,8 +998,10 @@ impl Built {
         // the drives follow the list the draft keeps
         let on: Vec<String> = d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
         for (i, slot) in self.slots.iter().enumerate() {
-            if let Slot::Drive(root) = slot {
-                self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
+            match slot {
+                Slot::Drive(root) => { self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase()))); }
+                Slot::SearchColumn(column) => { self.form.set_value(i as u32 + 1, Value::Bool(sprawl_shell::search_logic::hidden_from(d.get("searchColumns")) & (1 << column) == 0)); }
+                _ => {},
             }
         }
     }
@@ -999,6 +1010,11 @@ impl Built {
 /// The new `searchDrivesOn` value after `slot` was switched to `on`.
 pub fn list_after(d: &Draft, slot: &Slot, on: bool) -> Option<(&'static str, String)> {
     match slot {
+        Slot::SearchColumn(i) => {
+            let hidden = sprawl_shell::search_logic::hidden_from(d.get("searchColumns"));
+            let hidden = if on { hidden & !(1 << i) } else { hidden | (1 << i) };
+            Some(("searchColumns", sprawl_shell::search_logic::hidden_to(hidden)))
+        }
         Slot::Drive(root) => {
             let changes = [(root, on)];
             Some(("searchDrivesOn", wizard_logic::search_drives_draft(Some(&d.get("searchDrivesOn").to_string()), changes)))
@@ -1076,5 +1092,33 @@ mod tests {
         let id = b.id_of("programFolders").unwrap();
         assert_eq!(b.form.disabled_reason(id), Some(sprawl_shell::later::PROGRAM_FOLDERS));
         assert_eq!(unwired_reason("PfB_progAdd: the folder dialog and checked_program_folder"), sprawl_shell::later::PROGRAM_FOLDERS);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn search_column_switches_follow_the_draft() {
+    let mut d = Draft::new(Default::default(), Default::default(), crate::settings_data::Store::Never);
+    for i in 1..=4 {
+        let (key, value) = list_after(&d, &Slot::SearchColumn(i), false).unwrap();
+        d.set(key, value);
+    }
+    assert_eq!(d.get("searchColumns"), "size,alloc,modified,folder");
+    let mut rows = build(&d, Sec::Search, None, 0);
+    rows.refresh(&d, true);
+    for (index, slot) in rows.slots.iter().enumerate() {
+        if matches!(slot, Slot::SearchColumn(_)) {
+            assert_eq!(rows.form.value(index as u32 + 1), Some(Value::Bool(false)));
+        }
+    }
+    let (key, value) = list_after(&d, &Slot::SearchColumn(2), true).unwrap();
+    d.set(key, value);
+    assert_eq!(d.get("searchColumns"), "size,modified,folder");
+    d.restore_all();
+    rows.refresh(&d, true);
+    for (index, slot) in rows.slots.iter().enumerate() {
+        if matches!(slot, Slot::SearchColumn(_)) {
+            assert_eq!(rows.form.value(index as u32 + 1), Some(Value::Bool(true)));
+        }
     }
 }

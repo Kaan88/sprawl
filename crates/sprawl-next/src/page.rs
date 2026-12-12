@@ -107,9 +107,28 @@ impl StripLine {
 /// The footer's line before anything else is said there.
 const FOOT_TIP: &str = "Tip: press F1 for the shortcuts, or right-click a row for its menu.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
-/// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
-/// `searchColsHidden` is left as it is.
+/// as the toolkit's table writes them. Visibility also uses `searchColsHidden`.
 pub const TABLE_KEY: &str = "nextSearchColumns";
+
+const SEARCH_COLUMNS: [(u32, usize); 4] = [(COL_SIZE, 1), (COL_ALLOC, 2), (COL_MODIFIED, 3), (COL_FOLDER, 4)];
+
+fn apply_search_columns(table: &mut Table, value: &str) {
+    let hidden = sprawl_shell::search_logic::hidden_from(value);
+    for (id, bit) in SEARCH_COLUMNS {
+        if let Some(index) = table.index_of(id) { table.set_shown(index, hidden & (1 << bit) == 0); }
+    }
+    if table.sort().is_some_and(|sort| table.index_of(sort.column).is_some_and(|index| !table.is_shown(index))) {
+        table.set_sort(Some(Sort { column: COL_NAME, descending: false }));
+    }
+}
+
+pub fn search_columns_hidden(table: &Table) -> String {
+    let mut hidden = 0;
+    for (id, bit) in SEARCH_COLUMNS {
+        if table.index_of(id).is_some_and(|index| !table.is_shown(index)) { hidden |= 1 << bit; }
+    }
+    sprawl_shell::search_logic::hidden_to(hidden)
+}
 
 /// Sprawl's icons, as code points of Windows' icon font (the WinUI front end's own).
 pub mod icon {
@@ -550,6 +569,9 @@ impl Page {
         if let Some(saved) = settings.get(TABLE_KEY) {
             table.apply_setting(saved);
         }
+        if let Some(hidden) = settings.get("searchColsHidden") { apply_search_columns(&mut table, hidden); }
+        let mut page_settings = settings.clone();
+        page_settings.remember("searchColsHidden", search_columns_hidden(&table));
         let logo = mdshared_text::image::decode(include_bytes!("../../../assets/sprawl-256.png"), mdshared_text::image::Limits::new(256, 256 * 256)).ok();
         let ticks = Ticks::from(settings, false);
         let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings, ticks), menus::help(settings)]).with_menu_look(menu_look()).joined(true);
@@ -606,7 +628,7 @@ impl Page {
             said: None,
             rereads: Default::default(),
             logo,
-            settings: settings.clone(),
+            settings: page_settings,
             header: Header::new(ticks.auto_scan),
             show_header: ticks.header,
             explorer_menu: false,
@@ -631,6 +653,10 @@ impl Page {
         }
     }
 
+    pub fn apply_search_column_visibility(&mut self, hidden: &str) {
+        apply_search_columns(&mut self.table, hidden);
+    }
+
     /// Something the drawing shows changed that the stamp does not read itself.
     pub fn touch(&mut self) {
         self.rev = self.rev.wrapping_add(1);
@@ -642,10 +668,12 @@ impl Page {
         if let Some(saved) = settings.get(TABLE_KEY) {
             self.table.apply_setting(saved);
         }
+        if let Some(hidden) = settings.get("searchColsHidden") { apply_search_columns(&mut self.table, hidden); }
         let ticks = Ticks::from(settings, self.explorer_menu);
         self.show_header = ticks.header;
         self.header.auto_scan = ticks.auto_scan;
         self.settings = settings.clone();
+        self.settings.remember("searchColsHidden", search_columns_hidden(&self.table));
         self.looks = Picks::from_settings(|k| settings.get(k));
         (self.pal, self.ink) = look::colors_in(&self.looks, self.dark, self.high_contrast);
         crate::listing::set_units(settings.get("units").unwrap_or("uDyn"));
@@ -673,6 +701,7 @@ impl Page {
                 self.table.apply_setting(saved);
             }
         }
+        if has("searchColsHidden") { apply_search_columns(&mut self.table, settings.get("searchColsHidden").unwrap_or("")); }
         let ticks = Ticks::from(settings, self.explorer_menu);
         if has("oHeader") {
             self.show_header = ticks.header;
@@ -2423,6 +2452,23 @@ mod tests {
         assert!(!page.set_hits(Hits { gen: 1, ..Hits::default() }, 2) && page.row_menu.is_some(), "an old answer changes nothing");
         assert!(page.set_hits(Hits { gen: 2, ..Hits::default() }, 2));
         assert!(page.row_menu.is_none(), "a new answer closes a menu on a result");
+    }
+
+    #[test]
+    fn search_column_preferences_apply_live_and_on_restart() {
+        let mut settings = Settings::default();
+        settings.remember("searchColsHidden", "size,folder");
+        let mut page = Page::new(true, false, &settings, false);
+        assert_eq!(search_columns_hidden(&page.table), "size,folder");
+        assert_eq!(page.sort(), (By::Name, false));
+        let name = page.table.index_of(COL_NAME).unwrap();
+        assert!(page.table.is_shown(name));
+        settings.remember("searchColsHidden", "alloc,modified");
+        page.apply_saved(&settings, &["searchColsHidden"]);
+        assert_eq!(search_columns_hidden(&page.table), "alloc,modified");
+        settings.remember("searchColsHidden", "");
+        page.apply_saved(&settings, &["searchColsHidden"]);
+        assert_eq!(search_columns_hidden(&page.table), "");
     }
 
     #[test]

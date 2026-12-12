@@ -1967,7 +1967,7 @@ impl SettingsPage {
                     self.remake();
                 }
             }
-            Slot::Drive(_) => {
+            Slot::Drive(_) | Slot::SearchColumn(_) => {
                 if let Some((key, v)) = settings_rows::list_after(&self.draft, slot, matches!(value, Value::Bool(true))) {
                     self.draft.set(key, v);
                     self.edits += 1;
@@ -3599,21 +3599,19 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
         open(&mut r, Sec::Ai);
         assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
-        // Show treemap is saved and acts (as Options > Show > Map); the Search columns' switches
-        // are not shown in 2.0 (the results table's column menu shows and hides them), and
-        // Results keeps its other row
+        // Show treemap and the Search column switches are available.
         open(&mut r, Sec::General);
         let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
         assert_eq!(why, None);
         open(&mut r, Sec::Search);
-        assert!(r.page.row_rect("searchColumns").is_none());
+        assert!(r.page.row_rect("searchColumns").is_some());
         assert!(r.page.row_rect("searchMaxHits").is_some());
         let labels = r.page.find_shown(|b| Some(b.form.rows().iter().filter_map(|row| match row {
             mdshared_ui::settings::Row::Toggle { label, .. } => Some(label.clone()),
             _ => None,
         }).collect::<Vec<_>>())).unwrap();
-        assert!(labels.iter().all(|l| !l.contains("column")), "{labels:?}");
-        assert_eq!(settings_rows::count(Sec::Search), 5);
+        assert!(["Size", "Allocated", "Modified", "Folder"].iter().all(|label| labels.iter().any(|l| l == label)), "{labels:?}");
+        assert_eq!(settings_rows::count(Sec::Search), 6);
     }
 
     #[test]
@@ -3863,6 +3861,18 @@ mod tests {
         assert!(notes(&mut r.page).iter().all(|l| l != settings_rows::NOT_READ && l != settings_rows::BACKUPS_NOT_READ && l != "Couldn't read the Keep list."));
     }
 
+    #[test]
+    fn search_column_rows_fit_the_smallest_window() {
+        for scale in [1.0, 1.5] {
+            let mut r = Rig::new(crate::page::MIN_SIZE, scale, true);
+            open(&mut r, Sec::Search);
+            r.page.group = 2;
+            r.draw();
+            assert!(r.page.row_rect("searchColumns").is_some());
+            assert!(!r.page.scrolls(), "Search results rows fit at scale {scale}");
+        }
+    }
+
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
     /// group fits, their pages turn, and Save persists the selected fixed drives.
     #[test]
@@ -4069,7 +4079,6 @@ mod tests {
             open(&mut r, sec);
             assert_eq!(r.page.geo.chevrons, 0, "{sec:?}: no chevron in the wide rail");
         }
-        // (Search, without the column switches 2.0 leaves out, fits the smallest window whole)
         for sec in [Sec::History, Sec::Cleaning, Sec::Theme] {
             let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
             open(&mut r, sec);

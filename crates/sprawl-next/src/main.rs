@@ -4549,6 +4549,12 @@ impl Next {
     fn choose_column(&mut self, choice: ColumnChoice) {
         self.page.col_menu = None;
         if self.page.table.apply_choice(choice) {
+            let sort = self.page.sort();
+            let hidden = page::search_columns_hidden(&self.page.table);
+            self.page.apply_search_column_visibility(&hidden);
+            if self.page.sort() != sort { self.search(); }
+            self.settings_applied.insert("searchColumns", settings_data::next_save_sequence());
+            self.keep("searchColsHidden", hidden);
             self.save_table();
         }
     }
