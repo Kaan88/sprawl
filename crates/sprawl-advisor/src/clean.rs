@@ -3277,9 +3277,6 @@ pub(crate) mod win {
         fn SetEndOfFile(h: H) -> i32;
         fn ReOpenFile(h: H, access: u32, share: u32, flags: u32) -> H;
         fn DeviceIoControl(h: H, code: u32, inbuf: *const c_void, inlen: u32, outbuf: *mut c_void, outlen: u32, returned: *mut u32, overlapped: *mut c_void) -> i32;
-        fn FindFirstStreamW(name: *const u16, level: u32, data: *mut c_void, flags: u32) -> H;
-        fn FindNextStreamW(find: H, data: *mut c_void) -> i32;
-        fn FindClose(find: isize) -> i32;
         pub(super) fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
         fn GetModuleHandleW(name: *const u16) -> H;
@@ -3552,60 +3549,7 @@ pub(crate) mod win {
         Ok((h, info))
     }
 
-    /// The names of the file's named data streams, each as Windows writes it (":name:$DATA"),
-    /// the unnamed one (its ordinary content) left out. An empty list for a file with none, and
-    /// for a volume that has no named streams at all (FAT32, exFAT): there the call answers
-    /// "unsupported" rather than "no streams", which is not a problem to report. The volume's
-    /// flags are asked through `h`, the open handle, so a FAT volume mounted inside a folder of
-    /// another drive is told right.
-    pub(crate) fn streams(p: &Path, h: &Handle) -> std::io::Result<Vec<String>> {
-        // WIN32_FIND_STREAM_DATA { LARGE_INTEGER StreamSize; WCHAR cStreamName[MAX_PATH + 36] }
-        #[repr(C)]
-        struct Data {
-            size: i64,
-            name: [u16; 296],
-        }
-        let has_streams = volume_has_streams(h);
-        let w = wide(p);
-        let mut data = Data { size: 0, name: [0; 296] };
-        // SAFETY: `data` is one WIN32_FIND_STREAM_DATA; level 0 is FindStreamInfoStandard.
-        let find = unsafe { FindFirstStreamW(w.as_ptr(), 0, (&mut data as *mut Data).cast(), 0) };
-        if find as isize == -1 {
-            let e = std::io::Error::last_os_error();
-            if no_named_streams(e.raw_os_error(), has_streams) {
-                return Ok(Vec::new());
-            }
-            return Err(e);
-        }
-        let find = Handle(find);
-        let mut names = Vec::new();
-        loop {
-            let n = data.name.iter().position(|&c| c == 0).unwrap_or(data.name.len());
-            let name = String::from_utf16_lossy(&data.name[..n]);
-            if !name.is_empty() && name != "::$DATA" {
-                names.push(name);
-            }
-            // SAFETY: the find handle came from FindFirstStreamW; `data` is its buffer.
-            if unsafe { FindNextStreamW(find.0, (&mut data as *mut Data).cast()) } == 0 {
-                let e = std::io::Error::last_os_error();
-                // ERROR_HANDLE_EOF: the last stream has been listed
-                if e.raw_os_error() != Some(38) {
-                    return Err(e);
-                }
-                break;
-            }
-        }
-        // SAFETY: `find` is an open find handle, closed once by FindClose (not CloseHandle).
-        let h = std::mem::ManuallyDrop::new(find);
-        unsafe { FindClose(h.0 as isize) };
-        Ok(names)
-    }
-
-    /// Whether a file-listing error means there are no named streams to list: exFAT and FAT32
-    /// answer `FindFirstStreamW` with "invalid parameter", "invalid function" or "not supported",
-    /// which is only "no streams" on a volume whose flags lack FILE_NAMED_STREAMS; a volume that
-    /// has them must not have a real failure pass for an empty list. A folder answers "end of
-    /// file", which is always no streams.
+    /// Only a volume that advertises no streams can treat unsupported queries as empty.
     pub(crate) fn no_named_streams(code: Option<i32>, volume_has_streams: Option<bool>) -> bool {
         match code {
             Some(38) => true,
@@ -3623,6 +3567,61 @@ pub(crate) mod win {
         // SAFETY: only `flags` is written; the other buffers are null and of length 0.
         let ok = unsafe { GetVolumeInformationByHandleW(h.0, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) };
         (ok != 0).then_some(flags & FILE_NAMED_STREAMS != 0)
+    }
+
+    /// Data streams on the object named by the held handle. A truncated inventory, an invalid
+    /// name or an unrecognized filesystem response cannot authorize removing the object.
+    pub(crate) fn data_stream_names(h: &Handle) -> std::io::Result<Vec<String>> {
+        let has_streams = volume_has_streams(h);
+        if has_streams == Some(false) {
+            return Ok(Vec::new());
+        }
+        let mut data = vec![0u64; 512];
+        loop {
+            if unsafe { GetFileInformationByHandleEx(h.0, 7, data.as_mut_ptr().cast(), std::mem::size_of_val(data.as_slice()) as u32) } != 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if no_named_streams(err.raw_os_error(), has_streams) {
+                return Ok(Vec::new());
+            }
+            match err.raw_os_error() {
+                Some(122 | 234) if data.len() < 8192 => data.resize(data.len() * 2, 0),
+                _ => return Err(err),
+            }
+        }
+        let bytes = std::mem::size_of_val(data.as_slice());
+        let mut offset = 0;
+        let mut names = Vec::new();
+        loop {
+            // FILE_STREAM_INFO has a 24-byte header followed by the UTF-16 stream name.
+            let invalid = || std::io::Error::other("Windows returned an incomplete stream inventory");
+            if offset + 24 > bytes {
+                return Err(invalid());
+            }
+            let header = data[offset / 8];
+            let next = header as u32 as usize;
+            let length = (header >> 32) as usize;
+            if length == 0 || !length.is_multiple_of(2) || length > bytes - offset - 24 {
+                return Err(invalid());
+            }
+            // SAFETY: offset is aligned, the header is 24 bytes, and length is bounded and even.
+            let name = unsafe { std::slice::from_raw_parts(data.as_ptr().add(offset / 8 + 3).cast::<u16>(), length / 2) };
+            let name = String::from_utf16(name).map_err(|_| invalid())?;
+            if name != "::$DATA" {
+                if !name.starts_with(':') || !name.ends_with(":$DATA") || name.contains('\0') {
+                    return Err(invalid());
+                }
+                names.push(name);
+            }
+            if next == 0 {
+                return Ok(names);
+            }
+            if !next.is_multiple_of(8) || next < 24 + length || next > bytes - offset {
+                return Err(invalid());
+            }
+            offset += next;
+        }
     }
 
     /// Tests: whether the volume holding the open item can hold junctions and links
@@ -4104,12 +4103,10 @@ pub(crate) mod win {
 
     /// Delete exactly the opened item (an empty folder, a file, a link), read-only or not.
     pub(crate) fn delete(h: &Handle) -> std::io::Result<()> {
-        // POSIX semantics (the name goes at once) and read-only ignored: Windows 10 1809 and later
-        let flags: u32 = 0x1 | 0x2 | 0x10;
-        if unsafe { SetFileInformationByHandle(h.0, 21, (&flags as *const u32).cast(), 4) } != 0 {
-            return Ok(());
-        }
-        let first = std::io::Error::last_os_error();
+        let first = match mark_posix_delete(h) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
         // 87 (an older Windows, or a volume without it): clear read-only, then delete on close
         if first.raw_os_error() != Some(87) && first.raw_os_error() != Some(1) {
             return Err(first);
@@ -4122,6 +4119,18 @@ pub(crate) mod win {
         }
         let yes: u8 = 1;
         if unsafe { SetFileInformationByHandle(h.0, 4, (&yes as *const u8).cast(), 1) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Mark for POSIX unlink. The caller must keep writer-excluding handles until this
+    /// delete handle has closed and the name is out of the namespace.
+    pub(crate) fn mark_posix_delete(h: &Handle) -> std::io::Result<()> {
+        // FileDispositionInfoEx, DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+        let flags: u32 = 0x1 | 0x2 | 0x10;
+        if unsafe { SetFileInformationByHandle(h.0, 21, (&flags as *const u32).cast(), 4) } != 0 {
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
@@ -4150,7 +4159,7 @@ pub(crate) mod win {
 
     /// Mark the opened item to be deleted when its handle closes (`on`), or take the mark back.
     /// Not POSIX semantics: the name stays until the handle closes, so the mark can be undone.
-    pub(super) fn mark_delete(h: &Handle, on: bool) -> std::io::Result<()> {
+    pub(crate) fn mark_delete(h: &Handle, on: bool) -> std::io::Result<()> {
         // FILE_DISPOSITION_INFO_EX: DELETE and IGNORE_READONLY, or DO_NOT_DELETE (0)
         let flags: u32 = if on { 0x1 | 0x10 } else { 0 };
         if unsafe { SetFileInformationByHandle(h.0, 21, (&flags as *const u32).cast(), 4) } != 0 {

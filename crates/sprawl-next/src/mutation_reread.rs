@@ -254,11 +254,16 @@ fn read_now(path: &Path) -> Read {
 
 /// The row's containing branch, bounded by its own live scan root (including combined scans).
 /// A bounded read at the root cannot discover a sibling created by a shell extension.
-fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
-    let mut node = sprawl_advisor::find_path(tree, path)?;
+pub(crate) fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
+    let node = sprawl_advisor::find_path(tree, path)?;
     if tree.path_of(node) != path {
         return None;
     }
+    Some(indexed_target(tree, node, path))
+}
+
+/// A confirmed row already names its exact node, including its case on a case-sensitive drive.
+pub(crate) fn indexed_target(tree: &Tree, mut node: usize, path: &Path) -> (PathBuf, bool) {
     let mut root = ROOT;
     if tree.root_path == Path::new(sprawl_core::MULTIPLE) {
         while let Some(parent) = tree.nodes[node].parent {
@@ -271,7 +276,16 @@ fn shell_target(tree: &Tree, path: &Path) -> Option<(PathBuf, bool)> {
     }
     let target = shellmenu::rescan_target(path, &tree.path_of(root));
     let bounded = target == path;
-    Some((target, bounded))
+    (target, bounded)
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_reread_uses_the_exact_node_even_for_case_only_siblings() {
+    let tree = crate::listing::tests::tree_of(&[("data", 0, 0, true), ("Data", 0, 0, true), ("a.bin", 1, 8, false), ("a.bin", 2, 8, false)]);
+    let selected = tree.path_of(4);
+    assert!(shell_target(&tree, &selected).is_none(), "a case-folding search could not recover that row");
+    assert_eq!(indexed_target(&tree, 4, &selected), (tree.path_of(2), false));
 }
 
 impl Next {
@@ -367,8 +381,22 @@ impl Next {
         let mut staged: Option<Tree> = None;
         let mut equivalent = false;
         let mixed_scan = tree.method != sprawl_core::ScanMethod::Walk || tree.root_path == Path::new(sprawl_core::MULTIPLE);
-        for (path, result) in round.results {
+        let mut observations = round.results.into_iter().peekable();
+        while let Some((path, result)) = observations.next() {
             let current = staged.as_ref().unwrap_or(tree);
+            if matches!(&result, Read::Gone) {
+                let mut paths = vec![path];
+                while observations.peek().is_some_and(|(_, read)| matches!(read, Read::Gone)) {
+                    paths.push(observations.next().unwrap().0);
+                }
+                let (gone, uncertain) = sprawl_shell::tree_edit::gone_nodes(current, paths.iter().map(PathBuf::as_path), true);
+                self.page.rereads.stale_scan |= round.last && uncertain;
+                if !gone.is_empty() {
+                    self.page.rereads.approximate |= mixed_scan;
+                    sprawl_shell::tree_edit::detach_many(staged.get_or_insert_with(|| (**tree).clone()), gone, None);
+                }
+                continue;
+            }
             let existing = sprawl_advisor::find_path(current, &path);
             if existing.is_some_and(|n| current.path_of(n) != path) {
                 self.page.rereads.stale_scan |= round.last;
@@ -395,11 +423,6 @@ impl Next {
                         self.page.rereads.stale_scan |= round.last;
                     }
                 }
-                (Some(n), Read::Gone) if n != ROOT => {
-                    self.page.rereads.approximate |= mixed_scan;
-                    sprawl_shell::tree_edit::detach(staged.get_or_insert_with(|| (**tree).clone()), n);
-                }
-                (None, Read::Gone) => {} // An earlier round may already have removed it.
                 _ => self.page.rereads.stale_scan |= round.last,
             }
         }
