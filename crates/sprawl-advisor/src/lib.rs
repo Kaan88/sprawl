@@ -105,6 +105,11 @@ pub mod live {
 pub static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OFFLINE_CHECK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OFFLINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// What a refused request says while working offline.
 pub const OFFLINE_MSG: &str = "Sprawl is working offline (Settings > AI and connections).";
 
@@ -137,6 +142,10 @@ pub fn use_offline_check(check: fn() -> bool) {
 }
 
 pub fn offline() -> bool {
+    #[cfg(test)]
+    if let Some(offline) = TEST_OFFLINE.get() {
+        return read_only() || offline;
+    }
     offline_with(read_only(), OFFLINE_CHECK.get().copied(), || OFFLINE.load(std::sync::atomic::Ordering::Relaxed))
 }
 

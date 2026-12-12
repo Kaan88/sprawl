@@ -1,8 +1,9 @@
 //! An AI command-line program (Claude Code, Codex) and everything it starts, in one Windows
 //! job: the program starts suspended, joins the job, and only then runs, so no helper it starts
-//! can be outside it. Stop, a timeout, or dropping the job (any return, Sprawl closing) ends
+//! can be outside it. Stop, Work offline, a timeout, or dropping the job (any return, Sprawl closing) ends
 //! them all.
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 type H = *mut core::ffi::c_void;
 
@@ -20,12 +21,14 @@ extern "system" {
 pub(crate) struct Contained {
     pub(crate) child: Child,
     job: H,
+    last_offline_check: Instant,
 }
 
 // the job handle is only used by the thread that owns this
 unsafe impl Send for Contained {}
 
 const CREATE_SUSPENDED: u32 = 0x4;
+pub(super) const OFFLINE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Start `cmd` (with `flags`, such as CREATE_NO_WINDOW) inside a new job that ends everything
 /// in it when closed. Refused, with nothing left running, when the job can't be made or joined.
@@ -55,7 +58,7 @@ pub(crate) fn spawn(cmd: &mut Command, flags: u32) -> Result<Contained, String> 
             return Err(e.to_string());
         }
     };
-    let mut c = Contained { child, job };
+    let mut c = Contained { child, job, last_offline_check: Instant::now() };
     // SAFETY: valid handles; the process hasn't run a single instruction of its own yet
     if unsafe { AssignProcessToJobObject(job, c.child.as_raw_handle()) } == 0 {
         let e = std::io::Error::last_os_error();
@@ -102,6 +105,18 @@ fn resume(pid: u32) -> bool {
 }
 
 impl Contained {
+    /// Check the shared setting while a turn runs. The front end may read it from disk.
+    pub(super) fn stop_if_offline(&mut self) -> Result<(), String> {
+        if self.last_offline_check.elapsed() >= OFFLINE_POLL_INTERVAL {
+            self.last_offline_check = Instant::now();
+            if crate::offline() {
+                self.end();
+                return Err(crate::OFFLINE_MSG.into());
+            }
+        }
+        Ok(())
+    }
+
     /// End the program and everything it started, and wait for the program.
     pub(crate) fn end(&mut self) {
         // SAFETY: the job handle is ours until drop
@@ -109,6 +124,26 @@ impl Contained {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(test)]
+pub(super) fn assert_turn_stops_when_offline(
+    turn: impl FnOnce(&mut Contained, &mut dyn FnMut()) -> Result<super::Turn, String>,
+) {
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let mut cmd = Command::new(sys.join("cmd.exe"));
+    cmd.args(["/d", "/c", "ping", "-n", "6", "127.0.0.1", ">nul"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::TEST_OFFLINE.set(Some(false));
+    let mut run = spawn(&mut cmd, 0x0800_0000).unwrap();
+    let result = turn(&mut run, &mut || crate::TEST_OFFLINE.set(Some(true)));
+    crate::TEST_OFFLINE.set(None);
+
+    assert_eq!(result.unwrap_err(), crate::OFFLINE_MSG);
+    assert!(!run.child.try_wait().unwrap().expect("the process was reaped").success());
 }
 
 impl Drop for Contained {

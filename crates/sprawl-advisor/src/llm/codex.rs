@@ -504,6 +504,10 @@ impl Codex {
             return Err(crate::OFFLINE_MSG.into());
         }
         let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Codex: {e}"))?;
+        self.run_turn(&mut run, tick)
+    }
+
+    fn run_turn(&mut self, run: &mut super::contain::Contained, tick: &mut dyn FnMut()) -> Result<Turn, String> {
         let mut stdin = run.child.stdin.take().ok_or("no stdin")?;
         let prompt = self.prompt.clone();
         let stop_writer = self.stop.clone();
@@ -567,6 +571,7 @@ impl Codex {
                     return Err(super::STOPPED.into());
                 }
                 Ok(None) if start.elapsed() < Duration::from_secs(900) => {
+                    run.stop_if_offline()?;
                     std::thread::sleep(Duration::from_millis(500));
                     tick();
                 }
@@ -644,6 +649,12 @@ impl Chat for Codex {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn going_offline_ends_a_running_turn() {
+        let mut chat = super::Codex::new(std::path::Path::new("unused"), "", "", "");
+        super::super::contain::assert_turn_stops_when_offline(|run, tick| chat.run_turn(run, tick));
+    }
+
     #[test]
     fn as_administrator_only_when_allowed() {
         assert!(super::elevated_refusal(true, false).is_some_and(|w| w.contains("Settings > Scanning")));
