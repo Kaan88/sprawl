@@ -39,6 +39,7 @@ pub struct Cleanup {
     /// External commands shown as runnable in the review, not just ticked.
     reviewed_tools: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<clean::ReviewedExternal, String>>>,
     reviewed_compressions: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<sprawl_advisor::remedies::ReviewedCompression, String>>>,
+    reviewed_shrinks: std::cell::RefCell<std::collections::HashMap<PathBuf, Result<sprawl_advisor::remedies::ReviewedShrink, String>>>,
     /// Privacy edits as the confirmation last showed them, by the finding's path
     /// ([`Cleanup::note_edit_review`]): the database and the rows its Preview showed (the ceiling
     /// the run takes), or why it said the edit would be held back. Only an edit shown with rows
@@ -256,6 +257,7 @@ impl Cleanup {
     pub fn begin_review(&mut self) {
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
+        self.reviewed_shrinks.get_mut().clear();
         self.reviewed_edits.get_mut().clear();
         self.drawn_edits.get_mut().clear();
         self.review = true;
@@ -267,6 +269,7 @@ impl Cleanup {
         self.review = false;
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
+        self.reviewed_shrinks.get_mut().clear();
         self.reviewed_edits.get_mut().clear();
         self.drawn_edits.get_mut().clear();
         self.confirmation_selection = None;
@@ -284,6 +287,7 @@ impl Cleanup {
         self.privacy_ok = false;
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
+        self.reviewed_shrinks.get_mut().clear();
         self.reviewed_edits.get_mut().clear();
         self.drawn_edits.get_mut().clear();
         self.confirmation_selection = Some(next);
@@ -301,6 +305,7 @@ impl Cleanup {
                 self.privacy_ok = false;
                 self.reviewed_tools.get_mut().clear();
                 self.reviewed_compressions.get_mut().clear();
+                self.reviewed_shrinks.get_mut().clear();
                 // what a confirmation showed of each privacy edit was under the old terms
                 self.reviewed_edits.get_mut().clear();
                 self.drawn_edits.get_mut().clear();
@@ -933,7 +938,7 @@ fn credit_tool(out: &mut Outcome, before: Option<u64>, after: Option<u64>) {
 }
 
 pub fn key(p: &std::path::Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    p.to_string_lossy().into_owned()
 }
 
 /// Why a part whose application must be closed can't be cleaned now, or None when it can:
@@ -994,7 +999,8 @@ fn untickable_with<P: AsRef<Path>>(f: &Finding, counted: bool, home: impl FnOnce
     // a tool's own clean-up acts on the account running it: only the user's own folders (a
     // compress acts on the files named, for every account alike)
     if matches!(action, Action::Tool { .. }) && !sprawl_advisor::remedies::is_compress(&action) && !machine_wide(f) {
-        let mine = home().is_some_and(|home| PathBuf::from(key(&f.path)).starts_with(PathBuf::from(home.as_ref().to_string_lossy().to_lowercase())));
+        let mine = home().is_some_and(|home| PathBuf::from(f.path.to_string_lossy().to_lowercase())
+            .starts_with(PathBuf::from(home.as_ref().to_string_lossy().to_lowercase())));
         if !mine {
             return Some("Another account's");
         }
@@ -1024,7 +1030,7 @@ pub fn second_try(f: &Finding, counted: bool) -> bool {
     if matches!(&f.source, Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == sprawl_advisor::dupes::LIKELY || id == clean::RECYCLE_BIN_RULE) {
         return false;
     }
-    if second_try_place_refused(&PathBuf::from(key(&f.path))) {
+    if second_try_place_refused(&PathBuf::from(f.path.to_string_lossy().to_lowercase())) {
         return false;
     }
     // what the deletion checks would refuse anyway gets no box (they run again at the click,
@@ -1406,6 +1412,17 @@ impl WorkerKeeps {
 /// as in 1.0.16).
 type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>, Option<clean::Shown>);
 
+fn mutation_paths<'a>(path: &'a Path, action: &'a Action) -> impl Iterator<Item = &'a Path> {
+    let (first, members) = match action {
+        Action::Set { files, .. } => (None, files.as_slice()),
+        Action::Edit { file, .. } => (Some(file.as_path()), &[][..]),
+        Action::Link { keep, copies } => (Some(keep.as_path()), copies.as_slice()),
+        _ => (None, &[][..]),
+    };
+    let path = (!matches!(action, Action::Reg { .. })).then_some(path);
+    path.into_iter().chain(first).chain(members.iter().map(PathBuf::as_path))
+}
+
 /// A privacy part's work: flagged so, or one that edits, deletes a browser's set or removes
 /// registry values, whatever its flag says.
 fn privacy_work(w: &Work) -> bool {
@@ -1421,9 +1438,16 @@ pub struct PlannedRun {
     /// The plan's items as the review had them ([`Cleanup::plan_keys`]): with the work's own,
     /// they are the run's [`clean::Spare::plan_roots`].
     roots: Vec<PathBuf>,
+    scan_volumes: Option<Vec<crate::drives::VolumeStamp>>,
 }
 
 impl PlannedRun {
+    pub fn bind_scan_volumes(&mut self, volumes: &[crate::drives::VolumeStamp], probe: impl FnMut(&Path) -> Option<crate::drives::VolumeStamp>) -> Result<(), String> {
+        crate::drives::verify_scan_volumes(volumes, self.work.iter().flat_map(|w| mutation_paths(&w.0, &w.1)), probe)?;
+        self.scan_volumes = Some(volumes.to_vec());
+        Ok(())
+    }
+
     /// The rows, one per piece of work, in the order they run.
     pub fn items(&self) -> &[Item] {
         &self.items
@@ -2005,6 +2029,11 @@ impl Cleanup {
         let mut picked = Vec::new();
         let mut reviewed = self.reviewed_tools.borrow_mut();
         for (i, f) in all {
+            let shrink_error = if sprawl_advisor::remedies::shrinks(&f) {
+                self.reviewed_shrinks.borrow_mut().entry(f.path.clone())
+                    .or_insert_with(|| sprawl_advisor::remedies::ReviewedShrink::review(&f.path))
+                    .as_ref().err().cloned()
+            } else { None };
             let compression_error = compression_command(&f).and_then(|command| {
                 // Redraws must not replace the identity that was shown at review.
                 let mut receipts = self.reviewed_compressions.borrow_mut();
@@ -2020,7 +2049,7 @@ impl Cleanup {
                     policy.as_ref().map_err(String::clone).and_then(|policy| clean::review_external(&f, policy))
                 }).as_ref().err().cloned()
             });
-            if let Some(why) = compression_error.or(tool_error).or_else(|| held_here(&f, bin_on)) {
+            if let Some(why) = shrink_error.or(compression_error).or(tool_error).or_else(|| held_here(&f, bin_on)) {
                 held.push((f, why));
             } else {
                 picked.push((i, f));
@@ -2129,7 +2158,7 @@ impl Cleanup {
         // reads the setting once per Clean and passes that to both.
         if self.confirmation_selection.as_ref().map(|c| c.3) != Some(bin_on) {
             held.push("the Recycle Bin setting isn't the one the review was confirmed for: review the items and confirm again".into());
-            return PlannedRun { work, items, roots: sel.roots.to_vec() };
+            return PlannedRun { work, items, roots: sel.roots.to_vec(), scan_volumes: None };
         }
         // the privacy sets after the rest, checked the same way (their own set checks inside)
         for f in ticked {
@@ -2194,6 +2223,18 @@ impl Cleanup {
                 };
                 Some(receipt.clone())
             } else { None };
+            let shown = if sprawl_advisor::remedies::is_shrink(&action) {
+                let receipts = self.reviewed_shrinks.borrow();
+                let Some(Ok(receipt)) = receipts.get(&f.path).filter(|_| self.review) else {
+                    held.push(not_cleaned(&f.title, "review the virtual disk again before shrinking"));
+                    continue;
+                };
+                if let Err(why) = receipt.confirm(&f.path) {
+                    held.push(not_cleaned(&f.title, &why));
+                    continue;
+                }
+                Some(clean::Shown::Shrink(receipt.clone()))
+            } else { None };
             // its application must be closed: checked now, and again just before it runs
             let gate = part_gate(&f);
             if let Some((app, Closed::Must)) = app_open(&f) {
@@ -2201,7 +2242,7 @@ impl Cleanup {
                 continue;
             }
             let recycle = goes_to_bin(&f, bin_on);
-            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression, None));
+            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression, shown));
             items.push(Item {
                 path: f.path.clone(),
                 title: f.title.clone(),
@@ -2225,7 +2266,7 @@ impl Cleanup {
                 fate: outcome(&f, bin_on),
             });
         }
-        PlannedRun { work, items, roots: sel.roots.to_vec() }
+        PlannedRun { work, items, roots: sel.roots.to_vec(), scan_volumes: None }
     }
 
     /// What ran no longer counts as ticked (only the items that started: a stopped batch's
@@ -2259,6 +2300,10 @@ trait Effects: Send + 'static {
     fn still_open(&self, path: &Path, app: &str, exes: &[String]) -> Option<String>;
     /// [`sprawl_advisor::memory::refresh_keeps`].
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String>;
+    fn exclusions(&self) -> Result<Vec<PathBuf>, String>;
+    fn volume_stamp(&self, path: &Path) -> Option<crate::drives::VolumeStamp> {
+        crate::drives::volume_stamp(path)
+    }
     /// The item's clean-up itself: a reviewed external command, a reviewed compression, or
     /// Sprawl's own run.
     #[allow(clippy::too_many_arguments)]
@@ -2291,6 +2336,10 @@ impl Effects for Live {
 
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         sprawl_advisor::memory::refresh_keeps(keep)
+    }
+
+    fn exclusions(&self) -> Result<Vec<PathBuf>, String> {
+        sprawl_advisor::exclusions::for_overwrite()
     }
 
     fn execute(
@@ -2339,7 +2388,7 @@ impl Running {
 
     /// [`Running::start`] with the worker's effects given.
     fn start_with(plan: PlannedRun, held: Vec<String>, mut spare: clean::Spare, fx: impl Effects) -> Running {
-        let PlannedRun { work, items, roots } = plan;
+        let PlannedRun { work, items, roots, scan_volumes } = plan;
         // each item is judged in the whole plan, whatever order they run in: one the scan can't
         // tell for sure stays beside another of them ([`clean::plan_crowded`])
         spare.plan_roots = Some(Arc::new(roots.into_iter().chain(work.iter().map(|w| w.0.clone())).collect()));
@@ -2347,6 +2396,16 @@ impl Running {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         std::thread::spawn(move || {
+            if let Some(volumes) = scan_volumes.as_deref() {
+                if let Err(why) = crate::drives::verify_scan_volumes(volumes, work.iter().flat_map(|w| mutation_paths(&w.0, &w.1)), |path| fx.volume_stamp(path)) {
+                    for i in 0..work.len() {
+                        let out = Outcome { problems: vec![why.clone()], ..Outcome::default() };
+                        let _ = tx.send(Msg::Finished(i, out, None));
+                    }
+                    let _ = tx.send(Msg::End);
+                    return;
+                }
+            }
             // each volume's Recycle Bin, found once; what this run sends counts against its room
             let mut bins: std::collections::HashMap<String, Result<sprawl_advisor::recycle::Bin, String>> = Default::default();
             let mut compression_batch = sprawl_advisor::remedies::CompressionBatch::default();
@@ -2393,6 +2452,18 @@ impl Running {
                 if let Some(keep) = spare.kept_path(&path) {
                     let mut out = Outcome::default();
                     out.problems.push(format!("Not cleaned after review. {}.", sprawl_advisor::memory::keep_reason(keep)));
+                    let _ = tx.send(Msg::Finished(i, out, None));
+                    continue;
+                }
+                let checked = sprawl_advisor::exclusions::check_cleanup(mutation_paths(&path, &action), || fx.exclusions())
+                    .and_then(|()| {
+                        scan_volumes.as_deref().map_or(Ok(()), |volumes| {
+                            crate::drives::verify_scan_volumes(volumes, mutation_paths(&path, &action), |p| fx.volume_stamp(p))
+                        })
+                    });
+                if let Err(why) = checked {
+                    let mut out = Outcome::default();
+                    out.problems.push(why);
                     let _ = tx.send(Msg::Finished(i, out, None));
                     continue;
                 }
@@ -4256,6 +4327,8 @@ mod run_tests {
         privacy_on: bool,
         /// [`KeepSteps`].
         keeps: Arc<Mutex<KeepSteps>>,
+        skipped: Arc<Mutex<std::collections::VecDeque<Result<Vec<PathBuf>, String>>>>,
+        stamp: Option<crate::drives::VolumeStamp>,
         calls: Arc<Mutex<Vec<String>>>,
         /// What each execution was handed: the item, its action, the receipts, the Keep list.
         execs: Arc<Mutex<Vec<String>>>,
@@ -4304,6 +4377,14 @@ mod run_tests {
                 }
                 _ => Ok(()),
             }
+        }
+
+        fn exclusions(&self) -> Result<Vec<PathBuf>, String> {
+            self.skipped.lock().unwrap().pop_front().unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn volume_stamp(&self, _: &Path) -> Option<crate::drives::VolumeStamp> {
+            self.stamp.clone()
         }
 
         fn execute(
@@ -4366,7 +4447,7 @@ mod run_tests {
             work.push((p.clone(), Action::Remove, gate, false, privacy, None, None, None));
             items.push(Item { privacy, ..row(&p, Fate::Gone) });
         }
-        PlannedRun { work, items, roots: Vec::new() }
+        PlannedRun { work, items, roots: Vec::new(), scan_volumes: None }
     }
 
     /// Poll until the worker ends: the labels, in order.
@@ -4415,6 +4496,57 @@ mod run_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_tick_selects_only_its_case_exact_finding() {
+        let base = Path::new(r"C:\fixture");
+        let findings = ["Cache", "cache"].map(|name| finding(&base.join(name), Risk::Green, Remedy::Delete, Action::Remove));
+        let mut cleanup = Cleanup::default();
+        cleanup.toggle(key(&findings[1].path));
+        let picked = cleanup.ticked_findings_in(&findings, |_| true);
+        assert_eq!(picked.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn cleanup_rereads_skipped_folders_before_every_item() {
+        let (dir, _cleanup) = fixture("live-exclusions");
+        let fake = Fake::default();
+        fake.skipped.lock().unwrap().extend([
+            Ok(Vec::new()), Ok(vec![dir.join("second").join("private")]), Err("settings unavailable".into()),
+        ]);
+        let plan = planned(&dir, &["first", "second", "third"]);
+        let mut run = Running::start_with(plan, vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(fake.ran(), ["first"]);
+        assert!(problems(&run.items()[1])[0].contains("excluded folder"));
+        assert!(problems(&run.items()[2])[0].contains("couldn't be read"));
+    }
+
+    #[test]
+    fn cleanup_refuses_a_changed_scan_volume_at_confirmation() {
+        use crate::drives::{drive_root, VolumeStamp};
+        let (dir, _cleanup) = fixture("cleanup-volume");
+        let mut plan = planned(&dir, &["first", "second"]);
+        let reviewed = VolumeStamp { root: drive_root(&dir).unwrap(), identity: Some((100, "reviewed".into())), network: None };
+        let replacement = VolumeStamp { identity: Some((200, "replacement".into())), ..reviewed.clone() };
+        assert!(plan.bind_scan_volumes(std::slice::from_ref(&reviewed), |_| Some(replacement.clone())).unwrap_err().contains("has changed"));
+    }
+
+    #[test]
+    fn cleanup_refuses_a_changed_scan_volume_at_worker_start() {
+        use crate::drives::{drive_root, VolumeStamp};
+        let (dir, _cleanup) = fixture("cleanup-worker-volume");
+        let mut plan = planned(&dir, &["first", "second"]);
+        let reviewed = VolumeStamp { root: drive_root(&dir).unwrap(), identity: Some((100, "reviewed".into())), network: None };
+        let replacement = VolumeStamp { identity: Some((200, "replacement".into())), ..reviewed.clone() };
+        plan.bind_scan_volumes(std::slice::from_ref(&reviewed), |_| Some(reviewed.clone())).unwrap();
+        let fake = Fake { stamp: Some(replacement), ..Fake::default() };
+        let mut run = Running::start_with(plan, vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert!(fake.ran().is_empty());
+        assert!(fake.calls.lock().unwrap().is_empty(), "the worker must refuse before preparing its first item");
+        assert!(run.items().iter().all(|item| problems(item)[0].contains("has changed")));
+    }
+
     /// A privacy part's work carries what its review showed of it to the worker, which hands it
     /// to the executor; a privacy part the review didn't hold is bound to nothing it can run
     /// ("missing"); the rest run unbound, as an unbound run (1.0.16's) runs every part.
@@ -4440,7 +4572,7 @@ mod run_tests {
     fn a_privacy_action_is_bound_by_what_it_does_and_never_starts_unbound() {
         let (dir, _cleanup) = fixture("unbound");
         let p = folder(&dir, "reg");
-        let mk = || PlannedRun { work: vec![(p.clone(), Action::Reg { part: "registry.explorer/runmru".into() }, None, false, false, None, None, None)], items: vec![row(&p, Fate::Gone)], roots: Vec::new() };
+        let mk = || PlannedRun { work: vec![(p.clone(), Action::Reg { part: "registry.explorer/runmru".into() }, None, false, false, None, None, None)], items: vec![row(&p, Fate::Gone)], roots: Vec::new(), scan_volumes: None };
         // bound by its action, flag or not
         let mut plan = mk();
         plan.bind_privacy(&Default::default());
@@ -4549,7 +4681,7 @@ mod run_tests {
             (plain.clone(), Action::Remove, None, false, false, None, None, None),
         ];
         let items = vec![row(&tool.path, Fate::Tool), row(&packed.path, Fate::Compress), row(&plain, Fate::Gone)];
-        let mut run = Running::start_with(PlannedRun { work, items, roots: Vec::new() }, vec![], clean::Spare::default(), fake.clone());
+        let mut run = Running::start_with(PlannedRun { work, items, roots: Vec::new(), scan_volumes: None }, vec![], clean::Spare::default(), fake.clone());
         finish(&mut run);
         assert_eq!(*fake.execs.lock().unwrap(), [
             format!("tool: Tool {{ command: {command:?} }}, external Some({described:?}), compression None, keep []"),

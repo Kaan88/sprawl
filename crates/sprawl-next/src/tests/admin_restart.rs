@@ -201,7 +201,7 @@ fn a_restart_from_the_advisor_opens_it_again_with_its_ticks_waiting() {
     let (n, source) = start(vec![PathBuf::from(r"D:\Data")]);
     assert_eq!(n.page.tab, page::ADVISOR_TAB);
     assert!(matches!(source, Some(Source::Folder(ref f)) if f == Path::new(r"D:\Data")), "the folder is scanned again");
-    assert_eq!(carried.borrow_mut().take(), Some((HashSet::from([r"d:\data\cache".to_string()]), 4)));
+    assert_eq!(carried.borrow_mut().take(), Some((HashSet::from([r"D:\Data\Cache".to_string()]), 4)));
     // 1.0.16: only with a folder to scan
     let (n, _) = start(Vec::new());
     assert_ne!(n.page.tab, page::ADVISOR_TAB);

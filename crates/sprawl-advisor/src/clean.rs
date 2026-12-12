@@ -930,6 +930,8 @@ pub enum Shown {
     Rows(u64),
     /// A registry part: the fingerprint of its values ([`crate::regclean::fingerprint`]).
     Values(u64),
+    /// A virtual disk and its ancestor chain, checked again with pins for the job.
+    Shrink(crate::remedies::ReviewedShrink),
 }
 
 /// [`run_with`] for a privacy part bound to what its review showed (`shown`, see [`Shown`]);
@@ -961,6 +963,7 @@ fn shown_refusal(action: &Action, shown: Option<&Shown>) -> Option<&'static str>
         (_, None) => None,
         (_, Some(Shown::Missing)) => Some("left alone: it wasn't in the review that confirmed this clean-up. Review it again"),
         (Action::Set { .. }, Some(Shown::Files(_))) | (Action::Edit { .. }, Some(Shown::Rows(_))) | (Action::Reg { .. }, Some(Shown::Values(_))) => None,
+        (_, Some(Shown::Shrink(_))) if crate::remedies::is_shrink(action) => None,
         _ => Some("left alone: what the review showed of it isn't what it is. Review it again"),
     }
 }
@@ -1035,10 +1038,22 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Resul
         // reads before its settings files), asked with the very same binding where it would
         // clear, and run only when its whole answer is that folder, held meanwhile.
         Action::Tool { command } if crate::remedies::is_shrink(action) => {
+            let Some(Shown::Shrink(reviewed)) = shown else {
+                o.problem(path, "left alone: the virtual disk needs to be reviewed before shrinking");
+                return o;
+            };
             // The attachment signal only authorizes recovery for the very path in this command.
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
                 #[cfg(not(test))]
                 run_recorded_shrink(path, &mut o, || crate::remedies::prepare_shrink(path), |out, pins| {
+                    let pinned = match reviewed.pin(path) {
+                        Ok(pinned) => pinned,
+                        Err(why) => {
+                            out.problem(path, why);
+                            return ToolRun::NotStarted;
+                        }
+                    };
+                    let pins = pins.also(pinned);
                     let run = tool_with_limit(command, stop, out, &[], pins.clone(), Duration::from_secs(3600));
                     recover_shrink(path, out, |recovery| {
                         tool_with(&crate::remedies::detach_command(path), &AtomicBool::new(false), recovery, &[], pins);
@@ -1046,7 +1061,10 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Resul
                     run
                 });
                 #[cfg(test)]
-                o.problem(path, "a shrink in tests needs a fixture record and tool");
+                match reviewed.pin(path) {
+                    Ok(_) => o.problem(path, "a shrink in tests needs a fixture record and tool"),
+                    Err(why) => o.problem(path, why),
+                }
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }
@@ -1074,7 +1092,8 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Resul
                     Some(Shown::Rows(n)) => (*rows).min(*n),
                     _ => *rows,
                 };
-                crate::privacy::edit::run(p, file, ceiling, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
+                crate::privacy::edit::run(p, file, ceiling, spare, stop, &places, now.as_ref(), &crate::inuse::in_use,
+                    crate::exclusions::for_overwrite, &mut o, progress)
             }
             (Some(_), None) => o.problem(path, "left alone: this account's AppData folders couldn't be worked out"),
             _ => o.problem(path, "left alone: not a privacy part Sprawl knows"),

@@ -128,12 +128,15 @@ fn sprawl_checkout(dir: &Path) -> bool {
         && dir.join(r"crates\sprawl\Cargo.toml").is_file()
 }
 
-/// Refresh a verb only when both strings match the preview writer and name the same exe.
+/// Refresh a verb only when its label, command and icon match the preview writer.
 fn refresh_preview_in(hive: &mut impl Hive, exe: &str, installs: &[PathBuf], is_checkout: impl Fn(&Path) -> bool) {
     let Some(here) = Path::new(exe).parent().filter(|dir| dir.is_absolute() && !preview_exe(exe)) else {
         return;
     };
     for key in MENU_KEYS {
+        if hive.read(key, None).as_deref() != Some(TEXT) {
+            continue;
+        }
         let command = format!(r"{key}\command");
         let Some(old_command) = hive.read(&command, None) else { continue };
         let Some(preview) = old_command.strip_prefix('"').and_then(|v| v.strip_suffix("\" \"%V\"")) else { continue };
@@ -732,7 +735,9 @@ mod tests {
         ] {
             let command_values = command.as_deref().map(|value| (None, value));
             let icon_values = icon.as_deref().map(|value| (Some("Icon"), value));
-            let mut h = FakeHive::with(&[(DRIVE, icon_values.as_slice()), (&cmd, command_values.as_slice())]);
+            let mut values = vec![(None, TEXT)];
+            values.extend(icon_values);
+            let mut h = FakeHive::with(&[(DRIVE, &values), (&cmd, command_values.as_slice())]);
             let before = h.all();
             refresh_preview_in(&mut h, EXE, &install, |_| false);
             assert_eq!(h.all(), before);
@@ -741,10 +746,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_refresh_requires_the_original_display_name() {
+        let preview = r"C:\Program Files\Sprawl\sprawl-next.exe";
+        let cmd = format!(r"{DRIVE}\command");
+        for label in [None, Some("Scan this drive"), Some("")] {
+            let mut values = vec![(Some("Icon"), icon_value(preview))];
+            values.extend(label.map(|text| (None, text.into())));
+            let values: Vec<_> = values.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            let mut hive = FakeHive::with(&[(DRIVE, &values), (&cmd, &[(None, &command_line(preview))])]);
+            refresh_preview_in(&mut hive, EXE, &[], |_| false);
+            assert!(hive.steps.is_empty(), "{label:?}");
+        }
+    }
+
+    #[test]
     fn a_refused_preview_command_write_keeps_the_pair_for_the_next_startup() {
         let preview = r"C:\Program Files\Sprawl\sprawl-next.exe";
         let cmd = format!(r"{DRIVE}\command");
-        let mut h = FakeHive::with(&[(DRIVE, &[(Some("Icon"), &icon_value(preview))]), (&cmd, &[(None, &command_line(preview))])]);
+        let mut h = FakeHive::with(&[(DRIVE, &[(None, TEXT), (Some("Icon"), &icon_value(preview))]), (&cmd, &[(None, &command_line(preview))])]);
         h.refuse_set.push(cmd.clone());
         refresh_preview_in(&mut h, EXE, &[], |_| false);
         assert_eq!(h.value(DRIVE, Some("Icon")), Some(icon_value(preview).as_str()));

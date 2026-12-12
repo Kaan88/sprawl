@@ -177,11 +177,16 @@ fn codex_home() -> Option<PathBuf> {
 /// One of Codex's own commands that sends nothing (`mcp list`, `features list`, `debug
 /// prompt-input`), run in `dir` with `home` as its Codex home: what it printed, or why not.
 fn probe(exe: &Path, dir: &Path, home: &Path, sub: &[&str], extra: &[String], tail: &[&str], stopped: &dyn Fn() -> bool) -> Result<String, String> {
-    use std::io::Read;
+    if crate::offline() { return Err(crate::OFFLINE_MSG.into()); }
     let mut cmd = Command::new(exe);
     cmd.args(sub).args(common()).args(extra).args(tail).current_dir(dir).env("CODEX_HOME", home);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut run = super::contain::spawn(&mut cmd, 0x0800_0000).map_err(|e| format!("couldn't start Codex ({e})"))?;
+    probe_output(&mut run, stopped)
+}
+
+fn probe_output(run: &mut super::contain::Contained, stopped: &dyn Fn() -> bool) -> Result<String, String> {
+    use std::io::Read;
     let mut out = run.child.stdout.take().ok_or("no stdout")?;
     let mut err = run.child.stderr.take().ok_or("no stderr")?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -204,6 +209,7 @@ fn probe(exe: &Path, dir: &Path, home: &Path, sub: &[&str], extra: &[String], ta
             run.end();
             return Err(super::STOPPED.into());
         }
+        run.stop_if_offline()?;
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(v) => break Ok(v),
             Err(_) if asked.elapsed() < Duration::from_secs(30) => continue,
@@ -216,6 +222,7 @@ fn probe(exe: &Path, dir: &Path, home: &Path, sub: &[&str], extra: &[String], ta
             run.end();
             return Err(super::STOPPED.into());
         }
+        run.stop_if_offline()?;
         match run.child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) if waited.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(50)),
@@ -653,6 +660,24 @@ mod tests {
     fn going_offline_ends_a_running_turn() {
         let mut chat = super::Codex::new(std::path::Path::new("unused"), "", "", "");
         super::super::contain::assert_turn_stops_when_offline(|run, tick| chat.run_turn(run, tick));
+    }
+
+    #[test]
+    fn going_offline_ends_a_codex_probe() {
+        use std::process::{Command, Stdio};
+        let sys = crate::clean::system_dir().unwrap();
+        let mut cmd = Command::new(sys.join("cmd.exe"));
+        cmd.args(["/d", "/c", "ping", "-n", "4", "127.0.0.1", ">nul"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut run = super::super::contain::spawn(&mut cmd, 0x0800_0000).unwrap();
+        crate::TEST_OFFLINE.set(Some(false));
+        let result = super::probe_output(&mut run, &|| {
+            crate::TEST_OFFLINE.set(Some(true));
+            false
+        });
+        crate::TEST_OFFLINE.set(None);
+        assert_eq!(result.unwrap_err(), crate::OFFLINE_MSG);
+        assert!(!run.child.try_wait().unwrap().unwrap().success());
     }
 
     #[test]

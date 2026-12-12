@@ -465,6 +465,7 @@ pub struct AdvisorPage {
     pub load_memory: fn() -> Result<Memory, String>,
     /// The whole scan on screen (never a filtered view), when it began, and whether a scan runs.
     pub whole: Option<Arc<Tree>>,
+    volumes: Vec<sprawl_shell::drives::VolumeStamp>,
     pub began: Option<SystemTime>,
     pub scanning: bool,
     /// The report on show, and the tree it was made from.
@@ -623,6 +624,7 @@ impl AdvisorPage {
             poll_run: poll_run_now,
             load_memory: || Memory::load_app().map_err(|e| e.to_string()),
             whole: None,
+            volumes: Vec::new(),
             began: None,
             scanning: false,
             report: None,
@@ -723,7 +725,7 @@ impl AdvisorPage {
         }
         let (tree, report, began) = (self.analysed.as_ref()?, self.report.as_ref()?, self.began?);
         self.whole.as_ref().filter(|w| Arc::ptr_eq(w, tree))?;
-        Some(Active { tree, report, began, privacy_on: false, bin_on: self.cl.borrow().recycle_on })
+        Some(Active { tree, volumes: &self.volumes, report, began, privacy_on: false, bin_on: self.cl.borrow().recycle_on })
     }
 
     /// The rows on show are about to change (a report installed, the scan replaced): a press
@@ -1037,7 +1039,7 @@ impl AdvisorPage {
         self.ticks_owed = false;
         // the report as it was made: of the scan it read (1.0.16 binds it as it arrives)
         let (Some(tree), Some(r), Some(began)) = (self.analysed.as_ref(), self.report.as_ref(), self.began) else { return };
-        let act = Active { tree, report: r, began, privacy_on: false, bin_on: cl.recycle_on };
+        let act = Active { tree, volumes: &self.volumes, report: r, began, privacy_on: false, bin_on: cl.recycle_on };
         clean_flow::sync(&mut cl.cleanup, Some(&act));
         // ticks for a new report: the user's own that still apply, else none (Sprawl never
         // ticks a delete by itself)
@@ -1739,7 +1741,7 @@ impl AdvisorPage {
         }
         let (tree, report, began) = (self.analysed.as_ref()?, self.report.as_ref()?, self.began?);
         self.whole.as_ref().filter(|w| Arc::ptr_eq(w, tree))?;
-        Some(Active { tree, report, began, privacy_on: false, bin_on })
+        Some(Active { tree, volumes: &self.volumes, report, began, privacy_on: false, bin_on })
     }
 
     /// Review: the sheet over the page, for the ticks (1.0.16's AdvClean).
@@ -2778,6 +2780,9 @@ impl AdvisorPage {
         self.visible = true;
         self.cl.borrow_mut().community_visit();
         let (whole, began, scanning, filtered) = frame_scan(f);
+        if self.volumes != f.volumes {
+            self.volumes = f.volumes.to_vec();
+        }
         self.scan(whole, began, scanning, filtered);
         self.cl.borrow_mut().flow.window_scan = f.scan_id;
         let mut changed = self.poll_analysis();

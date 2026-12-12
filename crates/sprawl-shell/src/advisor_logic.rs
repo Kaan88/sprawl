@@ -120,13 +120,12 @@ pub fn paths_of(f: &Finding) -> Vec<std::path::PathBuf> {
 /// too). Running both would take the same files twice, or take what `f` needs from under it:
 /// `f` doesn't run. An item nobody ticked covers nothing.
 pub fn covered_by_ticked(all: &[Finding], f: &Finding, ticked: &std::collections::HashSet<String>) -> bool {
-    let own = f.path.to_string_lossy().to_lowercase();
     let paths = paths_of(f);
     all.iter()
         .filter(|g| matches!(g.remedy, Remedy::Delete | Remedy::Command) && g.command.is_some())
         .filter(|g| {
-            let k = g.path.to_string_lossy().to_lowercase();
-            k != own && ticked.contains(&k)
+            ticked.contains(&crate::cleanup_logic::key(&g.path))
+                && !g.path.as_os_str().eq_ignore_ascii_case(f.path.as_os_str())
         })
         .any(|g| paths.iter().any(|p| sprawl_advisor::finding::within(p, &g.path)))
 }

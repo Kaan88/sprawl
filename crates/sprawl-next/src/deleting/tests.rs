@@ -22,6 +22,7 @@ struct Fake {
     keeps: std::sync::Mutex<Vec<PathBuf>>,
     bin: Option<PathBuf>,
     hold: Option<Arc<std::sync::Mutex<()>>>,
+    keeps_read: AtomicBool,
 }
 
 impl Effects for Fake {
@@ -29,6 +30,7 @@ impl Effects for Fake {
         Vec::new()
     }
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        self.keeps_read.store(true, Ordering::Relaxed);
         if let Some(hold) = &self.hold {
             drop(hold.lock());
         }
@@ -60,7 +62,7 @@ fn scanned(base: &Path, names: &[&str]) -> Scene {
     std::thread::sleep(Duration::from_millis(30));
     let began = SystemTime::now();
     let tree = Arc::new(sprawl_core::scan(base, |_| {}).unwrap());
-    Scene { shown: Some(tree.clone()), whole: Some(tree), filtered: false, began: Some(began), kept: Vec::new(), busy: None, scan_id: 1 }
+    Scene { shown: Some(tree.clone()), whole: Some(tree), filtered: false, began: Some(began), kept: Vec::new(), busy: None, scan_id: 1, volumes: sprawl_shell::drives::volume_stamp(base).into_iter().collect() }
 }
 
 fn node(scene: &Scene, path: &Path) -> usize {
@@ -288,6 +290,46 @@ fn each_item_is_refused_again_at_the_yes() {
     assert!(d.run.is_none() && base.join("a.bin").exists(), "nothing goes when one is refused");
     assert!(text_of(&d).contains("It changed since the scan") && text_of(&d).ends_with("Nothing was deleted."), "{}", text_of(&d));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn on_scan_delete_refuses_a_changed_volume_at_confirmation_and_worker_start() {
+    use sprawl_shell::drives::VolumeStamp;
+    struct Stamps(std::sync::Mutex<std::collections::VecDeque<VolumeStamp>>);
+    impl search_delete::Checks for Stamps {
+        fn stamp(&self, _: &Path) -> Option<VolumeStamp> {
+            self.0.lock().unwrap().pop_front()
+        }
+    }
+    let (base, _cleanup) = temp("volume-stamp");
+    let path = base.join("a.bin");
+    let mut scene = scanned(&base, &["a.bin"]);
+    // Model a listing without file IDs, as on FAT32 or exFAT.
+    let mut tree = (**scene.shown.as_ref().unwrap()).clone();
+    let n = node(&scene, &path);
+    tree.nodes[n].id = 0;
+    let tree = Arc::new(tree);
+    scene.shown = Some(tree.clone());
+    scene.whole = Some(tree);
+    let reviewed = scene.volumes[0].clone();
+    let mut changed = reviewed.clone();
+    changed.identity.as_mut().unwrap().0 ^= 1;
+    for changes_during_confirmation in [true, false] {
+        let effects = Arc::new(Fake { keeps: std::sync::Mutex::new(vec![path.clone()]), ..Default::default() });
+        let mut d = Deleting::with(effects.clone(), Arc::new(|| {}));
+        let mut stamps = std::collections::VecDeque::from([changed.clone()]);
+        if !changes_during_confirmation {
+            stamps.push_front(reviewed.clone());
+        }
+        d.search_checks = Arc::new(Stamps(std::sync::Mutex::new(stamps)));
+        d.one(&scene, n, true, Picked::Strict);
+        click_yes(&mut d, &scene);
+        assert_eq!(d.run.is_none(), changes_during_confirmation);
+        settle(&mut d, &scene);
+        assert!(!effects.keeps_read.load(Ordering::Relaxed), "the worker must refuse before preparing its first item");
+        assert!(path.exists());
+        assert!(text_of(&d).contains("has changed"), "{}", text_of(&d));
+    }
 }
 
 /// A yes more than a minute after the check began checks again first; with nothing more found

@@ -381,19 +381,24 @@ fn run_dir() -> Result<sprawl_core::local::OwnedDir, String> {
     let runs = sprawl_core::local::directory(&temp)
         .and_then(|t| t.child("sprawl-claude-runs", true))
         .map_err(|e| format!("couldn't make a folder for Claude Code in {} ({e})", temp.display()))?;
-    // only Sprawl's own run folders (`run-<pid>-<nanos>-<try>`), and never through a link: as
-    // administrator a swapped-in junction would aim this delete elsewhere
-    let ours = |n: &str| n.strip_prefix("run-").is_some_and(|r| r.split('-').count() == 3 && r.split('-').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())));
-    let plain = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 == 0); // FILE_ATTRIBUTE_REPARSE_POINT
-    if let Ok(rd) = std::fs::read_dir(&runs.path) {
-        for e in rd.flatten().filter(|e| ours(&e.file_name().to_string_lossy()) && plain(&e.path())) {
-            if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 86_400) {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
-    }
+    prune_runs(&runs, std::time::SystemTime::now());
     let at = runs.path.display().to_string();
     sprawl_core::local::OwnedDir::create_under(runs, "run").map_err(|e| format!("couldn't make a folder for Claude Code in {at} ({e})"))
+}
+
+fn prune_runs(runs: &sprawl_core::local::Directory, now: std::time::SystemTime) {
+    // The listing supplies names only. Both the age check and the removal use
+    // the folder opened relative to the held run directory.
+    let Ok(names) = runs.names() else { return };
+    for name in names {
+        let Some(rest) = name.strip_prefix("run-") else { continue };
+        if rest.split('-').count() != 3 || !rest.split('-').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        let _ = runs.remove_tree_if(&name, |meta| {
+            Ok(now.duration_since(meta.modified()?).is_ok_and(|age| age.as_secs() > 86_400))
+        });
+    }
 }
 
 /// A file made new in a run folder: never one that was there already, nor a link put there.
@@ -1076,5 +1081,25 @@ mod tests {
         let tree = Tree::default();
         let err = run(&tree, std::time::SystemTime::now(), &AiConfig::default(), &[], None, None, &Memory::default(), "", Stop::default(), &mut |_| {}).unwrap_err();
         assert!(err.contains("AI is off"));
+    }
+    #[test]
+    fn stale_run_pruning_leaves_subdirectories_and_other_names() {
+        use std::time::{Duration, SystemTime};
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-prune-runs");
+        let stale = base.join("run-1-2-3");
+        let nested = base.join("run-1-2-4").join("sub");
+        let unrelated = base.join("a-different-folder");
+        for dir in [&stale, &nested, &unrelated] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file"), b"fixture").unwrap();
+        }
+        let runs = sprawl_core::local::directory(&base).unwrap();
+        let now = SystemTime::now();
+        super::prune_runs(&runs, now);
+        assert!(stale.is_dir(), "the held folder is still young");
+        super::prune_runs(&runs, now + Duration::from_secs(90_000));
+        assert!(!stale.exists());
+        assert!(nested.join("file").exists(), "stale cleanup stays at the first level");
+        assert!(unrelated.join("file").exists());
     }
 }

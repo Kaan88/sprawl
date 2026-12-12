@@ -278,6 +278,7 @@ impl RenameFolders {
 /// source. A link is an entry in its own right. None means the visitor refused an entry.
 pub fn review_rename_folder(source: &File, mut visit: impl FnMut(&Path) -> bool) -> io::Result<Option<RenameFolders>> {
     use crate::attr::{DIRECTORY, REPARSE_POINT};
+    let (volume, _) = full_identity(source)?;
     let mut folders = vec![(source.try_clone()?, source.metadata()?.modified()?)];
     let mut pending = vec![(0, PathBuf::new())];
     let mut buffer = Vec::new();
@@ -306,7 +307,7 @@ pub fn review_rename_folder(source: &File, mut visit: impl FnMut(&Path) -> bool)
         for (name, id) in children {
             let (child, _) = open_rel(&folders[at].0, &name, READ_DATA | READ_ATTRIBUTES, SHARE_READ, Disposition::Open, Kind::Folder)?;
             check_plain(&child, Kind::Folder)?;
-            if id != 0 && identity(&child)?.1 != id {
+            if !matches_listed_identity(full_identity(&child)?, volume, id) {
                 return Err(io::Error::other("A directory entry changed during the check"));
             }
             pending.push((folders.len(), relative.join(name)));
@@ -561,13 +562,28 @@ impl Directory {
     /// another name (a hard link) is left, and so is any folder inside. The folder goes when it
     /// is empty; anything left in it means the folder stays too.
     pub fn remove_tree(&self, name: &str) -> io::Result<()> {
+        self.remove_tree_if(name, |_| Ok(true))
+    }
+
+    /// Check the held folder itself before removing any of its direct files.
+    pub fn remove_tree_if(&self, name: &str, allowed: impl FnOnce(&std::fs::Metadata) -> io::Result<bool>) -> io::Result<()> {
         let (h, _) = open_rel(self.handle()?, name, DELETE | READ_DATA | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, Disposition::Open, Kind::Folder)?;
         check_plain(&h, Kind::Folder)?;
-        let path = self.path.join(name);
-        for e in std::fs::read_dir(&path)? {
-            let e = e?;
-            let n = e.file_name().into_string().map_err(|_| io::Error::other("Not a plain name"))?;
-            let (f, _) = open_rel(&h, &n, DELETE | READ_DATA | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, Disposition::Open, Kind::File)?;
+        if !allowed(&h.metadata()?)? {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        if !crate::walk::dir::list(&h, &mut Vec::new(), &mut |wide, _, _, _, _, _| {
+            if wide != [b'.' as u16] && wide != [b'.' as u16, b'.' as u16] {
+                names.push(String::from_utf16(wide));
+            }
+            true
+        }) {
+            return Err(io::Error::other("The folder couldn't be listed through its handle"));
+        }
+        for name in names {
+            let name = name.map_err(|_| io::Error::other("Not a plain name"))?;
+            let (f, _) = open_rel(&h, &name, DELETE | READ_DATA | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, Disposition::Open, Kind::File)?;
             check_plain(&f, Kind::File)?;
             if links_of_handle(&f)? != 1 { return Err(io::Error::other("A file in the folder has other names")); }
             dispose(&f)?;
@@ -749,6 +765,20 @@ pub fn full_identity(f: &File) -> io::Result<(u64, u128)> {
         return Err(io::Error::last_os_error());
     }
     Ok((b[0], (b[2] as u128) << 64 | b[1] as u128))
+}
+
+/// The walk lists a short ID only when its high half was zero.
+pub(crate) fn matches_listed_identity(opened: (u64, u128), volume: u64, listed: u64) -> bool {
+    listed != 0 && opened == (volume, u128::from(listed))
+}
+
+#[cfg(test)]
+#[test]
+fn a_listed_id_never_matches_just_the_low_half() {
+    assert!(matches_listed_identity((7, 42), 7, 42));
+    assert!(!matches_listed_identity((7, (1 << 64) | 42), 7, 42));
+    assert!(!matches_listed_identity((8, 42), 7, 42));
+    assert!(!matches_listed_identity((7, 0), 7, 0));
 }
 
 impl OwnedDir {

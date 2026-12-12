@@ -35,6 +35,7 @@ use sprawl_shell::cleanup_logic::{counts_as_space, key, Cleanup, Running, SavedS
 /// a filtered view of it) and when it began, or the Cleaners tab's own read.
 pub struct Active<'a> {
     pub tree: &'a Arc<Tree>,
+    pub volumes: &'a [sprawl_shell::drives::VolumeStamp],
     pub report: &'a Report,
     /// When the read began: anything newer is left alone.
     pub began: SystemTime,
@@ -49,6 +50,9 @@ pub struct Active<'a> {
 pub trait World {
     /// A picture's run, a timed run, or a Sprawl that writes nothing.
     fn read_only(&self) -> bool;
+    fn bind_scan_volumes(&self, plan: &mut sprawl_shell::cleanup_logic::PlannedRun, volumes: &[sprawl_shell::drives::VolumeStamp]) -> Result<(), String> {
+        plan.bind_scan_volumes(volumes, sprawl_shell::drives::volume_stamp)
+    }
     /// The protected "Clean-up commands from your own folders" switch, loaded into the
     /// executor's flag before a review shows what runs (1.0.16 loads it at startup).
     fn load_user_tools(&self) {}
@@ -542,6 +546,7 @@ pub enum Refusal {
     OwnConsent,
     /// The Keep list couldn't be read again.
     Keeps(String),
+    Volume(String),
     /// Every item was held back by the checks run again: the reasons.
     NothingPassed(Vec<String>),
     /// A privacy part would have run bound to nothing its review showed: its path.
@@ -560,6 +565,7 @@ impl Refusal {
             Refusal::Memory(e) => format!("Nothing was cleaned. {}", sprawl_shell::advisor_logic::memory_unreadable(e)),
             Refusal::OwnConsent => "Tick \"These are my own files and I want them gone\" first, or untick your own files.".into(),
             Refusal::Keeps(e) => format!("Nothing was cleaned: {e}. Try again."),
+            Refusal::Volume(why) => format!("Nothing was cleaned. {why}"),
             Refusal::NothingPassed(held) if held.is_empty() => "Nothing was cleaned: the items no longer pass the safety checks. Scan again.".into(),
             Refusal::NothingPassed(held) => format!("Nothing was cleaned. {}", held.join(". ")),
             Refusal::Unbound(at) => format!("Nothing was cleaned: {at} would have run without what its review showed. Review it again."),
@@ -690,6 +696,7 @@ pub fn prepare(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShow
     // each privacy part bound, on its own work item, to what the review showed of it: the
     // worker holds it whole when what it opens differs (a part not bound runs nothing)
     plan.bind_privacy(&bound);
+    world.bind_scan_volumes(&mut plan, a.volumes).map_err(Refusal::Volume)?;
     let paths = plan.items().iter().map(|it| it.path.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
     Ok(Prepared { plan, held, spare, started: Started { said, paths } })
 }

@@ -167,8 +167,13 @@ impl CleanersPage {
         suggested.iter().filter_map(|id| {
             if self.memory.declined_parts.iter().any(|p| p.eq_ignore_ascii_case(id)) { return None; }
             self.rows.iter().flat_map(|c| &c.parts).find(|p| p.key.eq_ignore_ascii_case(id))
-        }).filter(|p| !p.info && p.class == Class::Space && self.part_risk(p) <= Risk::Amber)
-            .flat_map(|p| p.findings.iter().copied()).filter(|&i| self.auto_takes(r, i))
+        }).filter(|p| {
+            let mut tickable = p.findings.iter().copied().filter(|&i| self.tickable(i)).peekable();
+            !p.info && p.class == Class::Space && self.part_risk(p) <= Risk::Amber
+                && tickable.peek().is_some() && tickable.all(|i| self.auto_takes(r, i))
+                && self.part_true(p).0 > 0
+        })
+            .flat_map(|p| p.findings.iter().copied().filter(|&i| self.tickable(i)))
             .map(|i| key(&r.findings[i].path)).collect()
     }
 

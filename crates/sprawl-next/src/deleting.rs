@@ -56,6 +56,7 @@ pub struct Scene {
     pub busy: Option<String>,
     /// The scan on screen by the window's scan generation: what the rescans go into.
     pub scan_id: u64,
+    pub volumes: Vec<sprawl_shell::drives::VolumeStamp>,
 }
 
 /// A Delete asked about, kept while its check runs and its question is open.
@@ -67,6 +68,7 @@ pub struct Ask {
     pub tree: Arc<Tree>,
     /// Each node asked about, at the path the question names.
     pub nodes: Vec<(usize, PathBuf)>,
+    volumes: Vec<sprawl_shell::drives::VolumeStamp>,
     /// One item (1.0.16's `delete_one`) or several (`delete_many_now`): their refusals' words differ.
     pub single: bool,
 }
@@ -489,7 +491,7 @@ impl Deleting {
             return;
         }
         let q = md::question_one(&t, n, permanent, picked, &self.size);
-        let ask = Ask { q, permanent, picked, tree: t, nodes: vec![(n, path)], single: true };
+        let ask = Ask { q, permanent, picked, tree: t, nodes: vec![(n, path)], volumes: scene.volumes.clone(), single: true };
         self.ask_after_check(scene, ask);
     }
 
@@ -511,7 +513,7 @@ impl Deleting {
         }
         let q = md::question_many(&t, &nodes, permanent, picked, &self.size);
         let picked_nodes = nodes.iter().map(|&n| (n, t.path_of(n))).collect();
-        let ask = Ask { q, permanent, picked, tree: t, nodes: picked_nodes, single: false };
+        let ask = Ask { q, permanent, picked, tree: t, nodes: picked_nodes, volumes: scene.volumes.clone(), single: false };
         self.ask_after_check(scene, ask);
     }
 
@@ -702,20 +704,30 @@ impl Deleting {
                 return;
             }
         }
-        let paths = ask.nodes.iter().map(|(_, p)| p.clone()).collect();
-        self.start_run(scene, paths, ask.permanent, ask.q.warned.clone(), take);
+        let paths: Vec<_> = ask.nodes.into_iter().map(|(_, p)| p).collect();
+        if let Err(why) = sprawl_shell::drives::verify_scan_volumes(&ask.volumes, paths.iter().map(PathBuf::as_path), |path| self.search_checks.stamp(path)) {
+            self.notice("Not deleted", &why);
+            return;
+        }
+        self.start_run(scene, paths, ask.volumes, ask.permanent, ask.q.warned, take);
     }
 
     /// The worker on its own thread (1.0.16's `manual_delete_paths` and `manual_delete_with`).
-    fn start_run(&mut self, scene: &Scene, paths: Vec<PathBuf>, permanent: bool, warned: md::Warned, take: Take) {
+    fn start_run(&mut self, scene: &Scene, paths: Vec<PathBuf>, volumes: Vec<sprawl_shell::drives::VolumeStamp>, permanent: bool, warned: md::Warned, take: Take) {
         if self.run.is_some() {
             return;
         }
         let Some(since) = scene.began else { return };
         // what the scan says they hold, for the card's bar
         let total: u64 = scene.whole.as_ref().map_or(0, |t| paths.iter().filter_map(|p| sprawl_advisor::find_path(t, p)).map(|n| t.nodes[n].size).sum());
-        let basis = DeleteBasis { since, seen: scene.whole.clone().map(sprawl_advisor::clean::seen_in), total, precheck: None, more: false, warned, take };
+        let mut basis = DeleteBasis { since, seen: scene.whole.clone().map(sprawl_advisor::clean::seen_in), total, precheck: None, more: false, warned, take };
         self.spawn_run(scene, permanent, paths.len(), total, None, move |work, progress| {
+            use sprawl_shell::drives::verify_scan_volumes;
+            if let Err(why) = verify_scan_volumes(&volumes, paths.iter().map(PathBuf::as_path), |path| work.checks.stamp(path)) {
+                return (md::Finished { notes: vec![why], ..Default::default() }, Vec::new());
+            }
+            let checks = work.checks.clone();
+            basis.precheck = Some(Arc::new(move |path| verify_scan_volumes(&volumes, [path], |p| checks.stamp(p)).err()));
             (md::run(paths, permanent, basis, work.kept, work.skipped, work.stop, work.effects, progress), Vec::new())
         });
     }
@@ -963,7 +975,7 @@ impl Deleting {
             q.warning = format!("Careful: this looks like saved passwords, cookies, site storage, chat data, a password vault, mail, a wallet or a disk image:\n{}  (?:\\**\\Default\\Login Data)\n{}  (?:\\**\\Network\\Cookies)\n\nGo ahead only if you don't need it (a test or leftover browser profile, say). Sprawl would normally leave these alone.\n\n", some(r"Default\Login Data").display(), some(r"Default\Network\Cookies").display());
             q.danger = true;
         }
-        let ask = Ask { q, permanent, picked, tree: t.clone(), nodes: nodes.iter().map(|&n| (n, t.path_of(n))).collect(), single: nodes.len() == 1 };
+        let ask = Ask { q, permanent, picked, tree: t.clone(), nodes: nodes.iter().map(|&n| (n, t.path_of(n))).collect(), volumes: scene.volumes.clone(), single: nodes.len() == 1 };
         match step {
             "check" => {
                 let (_tx, rx) = mpsc::channel();

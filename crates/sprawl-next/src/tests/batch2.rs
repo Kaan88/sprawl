@@ -133,7 +133,7 @@ fn each_combined_root_retains_its_drive_identity_and_a_swap_refuses_the_read() {
     assert!(answer.result.is_ok());
     assert_eq!(probed.iter().map(PathBuf::as_path).collect::<Vec<_>>(), [Path::new(r"D:\"), Path::new(r"E:\")].repeat(2));
     let mut n = next();
-    n.combined_volumes = answer.combined_volumes;
+    n.page.scan_volumes.combined = answer.combined_volumes;
     for path in &paths {
         let root = drives::drive_root(path).unwrap();
         let row = n.view_row_path(path.clone());
@@ -295,7 +295,7 @@ fn combined_scan_confirms_each_disputed_local_drive_and_keeps_the_unconfirmed_ma
         n.confirm_scan_volume(1, newer, (!changed).then(|| local(Path::new(r"D:\"))).flatten(), &mut effect);
         assert_eq!(requests, [r"C:\", r"D:\"]);
         assert_eq!(n.page.tree.is_some(), !changed);
-        if !changed { assert_eq!(n.combined_volumes.len(), 3); }
+        if !changed { assert_eq!(n.page.scan_volumes.combined.len(), 3); }
     }
 }
 

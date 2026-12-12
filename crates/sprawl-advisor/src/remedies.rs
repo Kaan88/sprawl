@@ -399,6 +399,84 @@ pub const SHRINK_RULES: [&str; 2] = ["vm.wsl-disk", "vm.docker-disk"];
 /// (measured by what the file lost on disk, never recorded as compressed).
 pub const SHRINK: &str = "# Sprawl: shrink a virtual disk file (nothing inside it is deleted)\n";
 
+type DiskIdentity = Vec<(u64, u128)>;
+
+/// The file and its plain ancestor chain as they were when the review opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewedShrink {
+    path: PathBuf,
+    identities: DiskIdentity,
+}
+
+impl ReviewedShrink {
+    pub fn review(path: &Path) -> Result<Self, String> {
+        let (_, _, identities) = open_shrink(path, false)?;
+        Ok(Self { path: path.to_path_buf(), identities })
+    }
+
+    pub fn confirm(&self, path: &Path) -> Result<(), String> {
+        self.checked(path, false).map(|_| ())
+    }
+
+    pub(crate) fn pin(&self, path: &Path) -> Result<(sprawl_core::local::Directory, std::fs::File), String> {
+        self.checked(path, true)
+    }
+
+    fn checked(&self, path: &Path, pin: bool) -> Result<(sprawl_core::local::Directory, std::fs::File), String> {
+        let (parent, disk, identities) = open_shrink(path, pin)?;
+        if self.path != path || self.identities != identities {
+            return Err("The virtual disk or a folder above it changed. Scan and review it again before shrinking.".into());
+        }
+        Ok((parent, disk))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shrink_revalidates_the_reviewed_disk_and_pins_it_for_the_job() {
+    let (base, _cleanup) = crate::fixtures::dir("sprawl-reviewed-shrink");
+    let disk = base.join("dummy.vhdx");
+    let spare = base.join("other-name.vhdx");
+    std::fs::write(&disk, b"fixture, not an image").unwrap();
+    let review = ReviewedShrink::review(&disk).unwrap();
+    assert!(review.confirm(&disk).is_ok());
+    let pin = review.pin(&disk).unwrap();
+    assert!(std::fs::rename(&disk, &spare).is_err(), "the job's open disk cannot be renamed");
+    drop(pin);
+
+    std::fs::hard_link(&disk, &spare).unwrap();
+    assert!(review.confirm(&disk).is_err(), "another link appeared after review");
+    assert!(review.pin(&disk).is_err());
+    std::fs::remove_file(&spare).unwrap();
+
+    std::fs::rename(&disk, &spare).unwrap();
+    std::fs::write(&disk, b"a different fixture file").unwrap();
+    assert!(review.confirm(&disk).is_err());
+    assert!(review.pin(&disk).is_err(), "a replacement cannot reach the job");
+}
+
+#[allow(clippy::type_complexity)]
+fn open_shrink(path: &Path, pin: bool) -> Result<(sprawl_core::local::Directory, std::fs::File, DiskIdentity), String> {
+    use sprawl_core::local::{self, Disposition, Kind, READ_DATA, SHARE_DELETE, SHARE_READ, SHARE_WRITE};
+    let why = |error| format!("Sprawl couldn't verify or hold the virtual disk safely ({error}). Nothing was shrunk.");
+    let Some(path) = path.to_str().and_then(shrink_line) else {
+        return Err("The virtual disk needs a plain local path before it can be shrunk.".into());
+    };
+    let parent_path = path.parent().ok_or("The virtual disk has no local parent folder.")?;
+    let parent = local::mount_parent(parent_path).map_err(why)?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or("The virtual disk's name couldn't be read.")?;
+    // Review uses attributes only. The job needs read access and no delete sharing
+    // to keep the file at this name through WSL shutdown, compact and recovery.
+    let (access, share) = if pin { (READ_DATA, SHARE_READ | SHARE_WRITE) } else { (0, SHARE_READ | SHARE_WRITE | SHARE_DELETE) };
+    let disk = parent.open_in(name, access, share, Disposition::Open, Kind::File, true).map_err(why)?;
+    let identities: DiskIdentity = parent.pins().iter().chain(std::iter::once(&disk))
+        .map(local::full_identity).collect::<std::io::Result<_>>().map_err(why)?;
+    if identities.iter().any(|(_, id)| *id == 0) {
+        return Err("Windows couldn't identify the virtual disk or a folder above it. Nothing was shrunk.".into());
+    }
+    Ok((parent, disk, identities))
+}
+
 /// How the follow-up to a stopped shrink begins.
 pub const DETACH: &str = "# Sprawl: detach a virtual disk file a stopped shrink left attached\n";
 

@@ -99,7 +99,7 @@ fn drawn(pg: &mut AdvisorPage, w: f32, h: f32, dark: bool) -> Rect {
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (crate::look::palette(dark, false), crate::look::ink(dark));
     let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
     crate::advisor_draw::draw(pg, &mut p, pane, &f);
@@ -113,7 +113,7 @@ fn drawn_at(pg: &mut AdvisorPage, w: f32, h: f32, scale: f32) {
     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
     let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
     let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
     crate::advisor_draw::draw(pg, &mut p, pane, &f);
@@ -851,6 +851,7 @@ fn child_page() -> (AdvisorPage, Arc<Tree>, SystemTime) {
     let mut pg = AdvisorPage::new(Rc::new(RefCell::new(cl)));
     pg.picture = true;
     pg.visible = true;
+    pg.volumes = sprawl_shell::drives::volume_stamp(&fx).into_iter().collect();
     pg.scan(Some(&tree), Some(began), false, false);
     pg.poll_analysis();
     let want = |pg: &AdvisorPage, rule: &str| pg.report.as_ref().unwrap().findings.iter().position(|f| matches!(&f.source, Source::Rule(id) if id == rule)).unwrap_or_else(|| panic!("no {rule}"));
@@ -1600,7 +1601,7 @@ fn painted(pg: &mut AdvisorPage) {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let t = pg.whole.clone();
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     let mut pane = crate::page::lay(1360.0, 860.0, true, crate::page::MapRoom::None).pane;
     pane.h = 860.0 - 10.0 - pane.y;
     Body::paint(pg, &mut p, pane, &f);
@@ -1617,7 +1618,7 @@ fn a_cleaners_result_keeps_its_held_privacy_ticks_while_the_advisor_paints() {
         cl.privacy_on = true;
         cl.own = Some(crate::cleaners_page::tests::own_with(tree(), report(vec![], vec![pf.clone()])));
         let o = cl.own.as_ref().unwrap();
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
+        let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
         clean_flow::sync(&mut cl.cleanup, Some(&a));
         cl.cleanup.toggle_privacy(key(&pf.path));
         cl.cleanup.set_done(Some(sprawl_shell::cleanup_logic::Done { privacy_open: vec!["Chrome".into()], ..Default::default() }));
@@ -1643,7 +1644,7 @@ fn an_advisor_report_that_arrives_under_a_cleaners_result_keeps_its_held_privacy
         cl.privacy_on = true;
         cl.own = Some(crate::cleaners_page::tests::own_with(tree(), report(vec![], vec![pf.clone()])));
         let o = cl.own.as_ref().unwrap();
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
+        let a = Active { tree: &o.tree, volumes: &o.volumes, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
         clean_flow::sync(&mut cl.cleanup, Some(&a));
         cl.cleanup.toggle_privacy(key(&pf.path));
         cl.cleanup.set_done(Some(sprawl_shell::cleanup_logic::Done { privacy_open: vec!["Chrome".into()], ..Default::default() }));
@@ -1805,7 +1806,7 @@ fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 900.0, h: 560.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let whole = pg.whole.clone();
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     pg.settle_shown(&f);
     assert!(!pg.cl.borrow().flow.remake_advisor);
     assert!(pg.analysing() || pg.checked_at.is_some(), "made again");
@@ -2494,7 +2495,7 @@ fn the_dropdowns_lists_open_whole_inside_the_window_and_the_more_menu_runs_its_a
             let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
             let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
             let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-            let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+            let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, volumes: &[], scan_id: 0, scanning: false, filtered: false };
             Body::paint_menu(&mut pg, &mut p, w, h, &f);
             let b = Body::menu_bounds(&pg).expect("the open list has bounds");
             assert!(b.x >= -0.5 && b.y >= -0.5 && b.right() <= w + 0.5 && b.bottom() <= h + 0.5, "{w}x{h} {hit:?}: {b:?} is cut at the window");
@@ -2794,7 +2795,7 @@ fn a_count_owed_for_the_advisors_report_is_kept_and_made_on_its_next_draw() {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 900.0, h: 560.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let whole = pg.whole.clone();
-    let fr = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
+    let fr = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, volumes: &[], scan_id: 0, scanning: false, filtered: false };
     pg.settle_shown(&fr);
     assert!(!pg.cl.borrow().flow.recount_owed && pg.cl.borrow().cleanup.is_measuring(), "made on the draw");
     for _ in 0..1000 {

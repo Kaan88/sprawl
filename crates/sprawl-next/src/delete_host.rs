@@ -44,6 +44,7 @@ impl Next {
             kept,
             busy,
             scan_id: self.page.scan_id,
+            volumes: self.page.scan_volumes.as_slice().to_vec(),
         }
     }
 
@@ -476,6 +477,7 @@ mod tests {
         n.page.tree = Some(tree.clone());
         n.page.began = Some(began);
         n.page.scan_id = 1;
+        n.page.scan_volumes.single = sprawl_shell::drives::volume_stamp(&base);
         n.page.places.push(Arc::new(find::of_scan(tree)));
         n.page.tab = page::SEARCH_TAB;
         n.page.field.field_mut().set_text(".bin");
@@ -1086,8 +1088,8 @@ mod tests {
     #[test]
     fn the_real_overwrite_route_leaves_a_file_replaced_after_review() {
         let (mut n, base, _cleanup) = window("overwrite-replaced");
-        n.scan_volume = sprawl_shell::drives::volume_stamp(&base);
-        assert!(n.scan_volume.is_some());
+        n.page.scan_volumes.single = sprawl_shell::drives::volume_stamp(&base);
+        assert!(n.page.scan_volumes.single.is_some());
         n.page.tab = page::TREE_TAB;
         n.page.deleting = crate::deleting::Deleting::with(Arc::new(OverwriteProfile::default()), Arc::new(|| {}));
         let tree = n.page.tree.clone().unwrap();

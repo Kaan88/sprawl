@@ -82,6 +82,27 @@ pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
     volume_stamp_with(path, |name| unsafe { GetDriveTypeW(name.as_ptr()) }, local_identity)
 }
 
+/// Check each target drive once against the stamp from the read that supplied it.
+pub fn verify_scan_volumes<'a>(
+    stamps: &[VolumeStamp],
+    paths: impl IntoIterator<Item = &'a Path>,
+    mut probe: impl FnMut(&Path) -> Option<VolumeStamp>,
+) -> Result<(), String> {
+    let mut checked = std::collections::BTreeSet::new();
+    for path in paths {
+        let root = drive_root(path).ok_or("This item has no recorded local drive. Scan again before making changes.")?;
+        if !checked.insert(root.clone()) {
+            continue;
+        }
+        let expected = stamps.iter().find(|s| s.root == root && s.identity.is_some() && s.network.is_none())
+            .ok_or_else(|| format!("The scan has no recorded volume identity for {root}. Scan it again before making changes."))?;
+        if probe(Path::new(&root)).as_ref() != Some(expected) {
+            return Err(format!("The drive {root} has changed. Scan it again before making changes."));
+        }
+    }
+    Ok(())
+}
+
 fn local_identity(root: &str, name: &[u16]) -> Option<VolumeIdentity> {
     let mut serial = 0;
     let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
