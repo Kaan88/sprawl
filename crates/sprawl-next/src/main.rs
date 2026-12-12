@@ -81,6 +81,7 @@ mod alert_task;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
+mod community_downloads;
 mod clock;
 mod delete_draw;
 mod delete_host;
@@ -2465,6 +2466,11 @@ impl Next {
     fn background(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.take_background() {
             self.quit_window(cx);
+        } else if self.settings_open.is_some() {
+            let status = self.community_settings().map(|(_, status)| status);
+            if let (Some(sp), Some(status)) = (&mut self.settings_open, status) {
+                sp.refresh_community_status(status);
+            }
         }
     }
 

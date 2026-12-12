@@ -23,7 +23,6 @@ use mdshared_ui::glyph;
 use mdshared_ui::scroll;
 use mdshared_ui::segments::{self, Segment};
 use mdshared_ui::theme::Palette;
-use mdshared_ui::toggle::{self, Toggle};
 use sprawl_advisor::cleaners::{Class, Closed, GROUPS};
 use sprawl_advisor::{Risk, Source};
 use sprawl_shell::cleaners_logic::{OwnFailed, PV_HELD, PV_NONE, PV_SUB};
@@ -709,8 +708,8 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     lab(d, &mut y, "Where cleaners come from", 10.0);
     let builtin = if have { pg.builtin().len().to_string() } else { String::new() };
     y = rail_row(pg, d, x, y, w, Entry::BuiltIn, Mark::Icon(glyph::SHIELD), "Built in", &builtin, "");
-    let community = if pg.memory.community_off { ("".to_string(), "Off".to_string()) } else { (pg.community_listed().to_string(), "listed".to_string()) };
-    y = rail_row(pg, d, x, y, w, Entry::Community, Mark::Icon(glyph::GLOBE), "Community", &community.0, &community.1);
+    let community = if pg.community_enabled() { (pg.community_listed().to_string(), "listed") } else { (String::new(), "Off") };
+    y = rail_row(pg, d, x, y, w, Entry::Community, Mark::Icon(glyph::GLOBE), "Community", &community.0, community.1);
     let proposals = pg.memory.cleaner_proposals.len();
     y = rail_row(pg, d, x, y, w, Entry::Proposed, Mark::Icon(glyph::SPARK), "Proposed by the AI", &proposals.to_string(), "proposed");
     let unknown = pg.unclaimed();
@@ -778,6 +777,9 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
                 Some(_) => None,
             };
             d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, why);
+        }
+        Entry::Community => {
+            d.button_left_of(&mut right, cy, 26.0, "Fetch now", None, Kind::Secondary, Hit::FetchCommunity, pg.community_fetch_blocked());
         }
         _ => {}
     }
@@ -1078,38 +1080,47 @@ fn setting_row(d: &mut D, view: Rect, y: f32, label: &str, sub: &str) -> Rect {
 }
 
 fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
+    use crate::community_downloads as downloads;
+    use sprawl_advisor::community::Pack;
     let t = d.t;
-    let off = pg.memory.community_off;
-    let st = &pg.derived().community;
-    let days = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::COMMUNITY_DAYS);
-    // what is held, and that fetching more waits for 2.1
-    let line = if off {
-        "Off: winapp2.ini and BleachBit's cleaners are neither shown nor fetched.".to_string()
-    } else if st.fetched == 0 {
-        "No community cleaners are held.".to_string()
+    let empty = sprawl_advisor::community::Status::default();
+    let st = pg.downloads.status.as_ref().unwrap_or(&empty);
+    let line = if pg.downloads.running() {
+        downloads::FETCHING.into()
     } else {
-        let srcs: Vec<String> = st.sources.iter().map(|s| format!("{}: {} ({})", s.name, sprawl_shell::format::plural(s.imported as u64, "cleaner"), s.licence)).collect();
-        format!("{}. Fetched {}. Each is checked like your own rules, at least amber, and does nothing until you turn it on.", srcs.join(", "), sprawl_shell::format::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.fetched)))
+        downloads::status_line(st)
     };
     let h = d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &line, t.t2);
     y += h + 20.0;
+    if let Some(error) = &pg.community_error {
+        y += 6.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y, view.w - 24.0, error, t.warn);
+    }
     for s in st.sources.iter().filter(|s| !s.error.is_empty()) {
-        let h = d.para(Face::Ui, 12.0, view.x + 12.0, y, view.w - 24.0, &format!("{}: {}", s.name, s.error), t.warn);
+        let h = d.para(Face::Ui, 12.0, view.x + 12.0, y, view.w - 24.0, &format!("{} · {}", s.name, s.error), t.warn);
         y += h + 6.0;
     }
+    let days = sprawl_shell::format::plural(pg.community_prefs.days, "day");
+    let schedule = if pg.community_enabled() {
+        format!("Sprawl checks once per session when you open Advisor or Cleaners. Downloads are due after {days}. Change the interval in Settings › AI › Offline and downloads.")
+    } else {
+        "Turn on Fetch community cleaners in Settings › AI › Offline and downloads.".into()
+    };
+    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y, view.w - 24.0, &schedule, t.t3);
     d.hline(view.x, y - 1.0, view.w);
-    // the switch and the interval, as Settings has them: fixed, with the saved values, until 2.1
-    let r = setting_row(d, view, y, "Fetch community cleaners", sprawl_shell::later::COMMUNITY);
-    let sw = Rect::new(r.right() - 12.0 - toggle::TOGGLE_W, r.cy() - toggle::TOGGLE_H / 2.0, toggle::TOGGLE_W, toggle::TOGGLE_H);
-    let pal = d.pal;
-    toggle::draw_toggle(d.p, &pal, sw, &Toggle::new(!off), toggle::Look { hovered: false, pressed: false, focused: false, disabled: true });
-    y = r.bottom();
-    let r = setting_row(d, view, y, "Fetch every", "");
-    d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &sprawl_shell::format::plural(days, "day"), t.t3);
-    y = r.bottom();
+    if !pg.community_enabled() { return y; }
+    let can_edit = pg.frozen().or((!pg.policy.persist || !pg.memory_loaded()).then_some(downloads::UNAVAILABLE));
+    for pack in Pack::ALL {
+        let off = pg.memory.community_packs_off.contains(&pack);
+        let state = if off { "Disabled" } else { "Enabled" };
+        let sub = st.sources.iter().find(|s| s.name == pack.name()).map_or_else(|| state.to_string(), |s| format!("{state} · {}", s.licence));
+        let row = setting_row(d, view, y, pack.name(), &sub);
+        let mut right = row.right() - 12.0;
+        d.button_left_of(&mut right, row.cy(), 26.0, if off { "Enable pack" } else { "Disable pack" }, None, Kind::Secondary, Hit::CommunityPack(pack), can_edit);
+        y = row.bottom();
+    }
     let left: usize = st.sources.iter().map(|s| s.left_out.len()).sum();
-    if left > 0 && !off {
-        let r = setting_row(d, view, y, "Entries left out", "Cleaners Sprawl refuses: they touch folders on the never list");
+    if left > 0 {
+        let r = setting_row(d, view, y, "Entries left out", "See why Sprawl skipped these entries");
         let label = format!("{} {}", if pg.left_shown { "Hide the" } else { "Show the" }, sprawl_shell::format::count(left as u64, "entry", "entries"));
         let mut right = r.right() - 12.0;
         d.button_left_of(&mut right, r.cy(), 26.0, &label, None, Kind::Secondary, Hit::LeftOut, None);
@@ -1120,6 +1131,34 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
                 y += h + 4.0;
             }
             y += 8.0;
+        }
+    }
+    let Some(defs) = &pg.community_defs else { return y };
+    if defs.is_empty() { return y; }
+    let intro = "Review a cleaner’s definition before turning it on. Community cleaners are at least amber and Sprawl never ticks them for you.";
+    y += 16.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 8.0, view.w - 24.0, intro, t.t2);
+    for def in defs {
+        let open = pg.community_definition.as_deref() == Some(&def.id);
+        let row = Rect::new(view.x, y, view.w, 38.0);
+        y = row.bottom();
+        if row.y < view.bottom() && row.bottom() > view.y {
+            let hit = Hit::CommunityDefinition(def.id.clone());
+            d.row_ground(row, open, &hit);
+            d.hits.push((row, hit));
+            let state = if pg.community_uses(def) { "In use" } else { "Off" };
+            d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, row.x + 21.0, row.cy(), t.t3);
+            d.p.text(Face::Ui, 13.0, row.x + 36.0, row.cy(), &def.name, t.t0, row.w - 110.0);
+            d.p.text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), state, t.t3);
+            d.hline(row.x, row.bottom() - 1.0, row.w);
+        }
+        if open {
+            for line in def.text.lines() {
+                y += d.para(Face::Mono, 11.5, view.x + 24.0, y, view.w - 48.0, line, t.t2);
+            }
+            let mut right = row.right() - 12.0;
+            let label = if pg.community_uses(def) { "Stop using" } else { "Use this cleaner" };
+            d.button_left_of(&mut right, y + 17.0, 26.0, label, None, Kind::Secondary, Hit::CommunityUse(def.id.clone()), can_edit);
+            y += 36.0;
         }
     }
     y

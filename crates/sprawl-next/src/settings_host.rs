@@ -327,6 +327,12 @@ impl Next {
         if env.kept.is_none() {
             env.kept = self.keep_list();
         }
+        if env.community.is_none() {
+            if let Some((legacy_on, status)) = self.community_settings() {
+                env.community = Some(legacy_on);
+                env.community_status = status;
+            }
+        }
         // how many recent searches are kept, as their file holds them now (a picture's stand-in
         // stays)
         if env.recent.is_none() {
@@ -429,6 +435,10 @@ impl Next {
     fn keep_list(&mut self) -> Option<Vec<String>> {
         let body = self.page.slots.get_mut(crate::page::CLEANERS_TAB).and_then(|s| s.body())?;
         body.keep_list().map(|k| k.iter().map(|p| p.display().to_string()).collect())
+    }
+
+    pub(crate) fn community_settings(&mut self) -> Option<(bool, String)> {
+        self.page.slots.get_mut(crate::page::CLEANERS_TAB)?.body()?.community_settings()
     }
 
     /// Settings' Keep list Add or Remove: made and saved at once by the Cleaners tab's memory

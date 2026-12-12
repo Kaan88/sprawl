@@ -799,9 +799,9 @@ impl AdvisorPage {
         self.extras = None;
         self.gen += 1;
         let gen = self.gen;
-        let (memory, profile) = {
+        let (memory, profile, community_choice) = {
             let cl = self.cl.borrow();
-            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy.profile)
+            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy.profile, cl.community_prefs.choice)
         };
         let load = self.load_memory;
         let progress = Progress::new();
@@ -810,13 +810,16 @@ impl AdvisorPage {
         let (t2, p2, p3) = (tree.clone(), progress.clone(), progress);
         let (picture, began) = (self.picture, self.began.unwrap_or_else(SystemTime::now));
         let job = move || {
-            let (loaded, memory) = match memory {
+            let (loaded, mut memory) = match memory {
                 Some(m) => (None, m),
                 None => match load() {
                     Ok(m) => (Some(Ok(m.clone())), m),
                     Err(e) => (Some(Err(e)), Memory::fresh()),
                 },
             };
+            if let Some(on) = community_choice {
+                memory.community_off = !on;
+            }
             // the rules this report is made with: the memory's it was made from (read here on
             // the first report, which can be newer than the page's)
             let rules_gen = memory.rules_gen;
@@ -1954,6 +1957,7 @@ impl AdvisorPage {
         let world = self.world();
         let count = self.counts_live();
         let mut cl = self.cl.borrow_mut();
+        b.redraw |= cl.community_poll();
         b.redraw |= cl.poll_flow();
         // a count owed while the ticks are bound to the Advisor's report: made for it
         b.redraw |= self.make_owed_count(&mut cl, &*world, count);
@@ -2617,6 +2621,7 @@ impl AdvisorPage {
     /// owed after a Put back made again.
     fn settle_shown(&mut self, f: &Frame) -> bool {
         self.visible = true;
+        self.cl.borrow_mut().community_visit();
         let (whole, began, scanning, filtered) = frame_scan(f);
         self.scan(whole, began, scanning, filtered);
         self.cl.borrow_mut().flow.window_scan = f.scan_id;
@@ -2875,6 +2880,10 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn community_settings(&mut self) -> Option<(bool, String)> {
+        self.0.borrow_mut().community_settings()
+    }
+
     fn restart_refusal(&self) -> Option<&'static str> {
         let cl = self.0.borrow();
         sprawl_shell::elevate::admin_restart_refusal(cl.cleanup.running().is_some(), false, cl.flow.file_op, false)

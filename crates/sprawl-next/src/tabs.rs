@@ -355,6 +355,8 @@ pub trait Body {
     /// The settings file was read: the columns the user left are taken from it.
     fn apply_settings(&mut self, _settings: &Settings) {}
 
+    fn community_settings(&mut self) -> Option<(bool, String)> { None }
+
     /// A picture's run only: the view set up as the flags ask (levels opened, rows picked, titles
     /// clicked, columns shown, a type picked, a menu open). An answer of [`Took::RowMenu`] is the
     /// row menu to open.

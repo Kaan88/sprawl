@@ -569,6 +569,13 @@ impl SettingsPage {
         }
     }
 
+    pub(crate) fn refresh_community_status(&mut self, status: String) {
+        if self.draft.env.community_status != status {
+            self.draft.env.community_status = status;
+            self.remake();
+        }
+    }
+
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
     /// again.
     fn remake(&mut self) {
@@ -3369,21 +3376,24 @@ mod tests {
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 
-    /// The AI and the community are 2.1's: every control for them is fixed with the shared note
-    /// (the provider rows, the web lookup, the request log, what the AI said about folders, the
-    /// community switch and its interval), and no row anywhere tells the user to change a
-    /// setting "in Sprawl", which was the WinUI front end's.
+    /// Community download preferences are live beside the deferred AI controls.
     #[test]
-    fn ai_and_community_controls_say_they_return_in_2_1_and_no_row_sends_you_to_sprawl() {
+    fn community_download_controls_are_live_and_ai_controls_say_they_return_in_2_1() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
-        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        let mut env = Env::demo();
+        env.community_status = "winapp2.ini · 1 cleaner".into();
+        r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("aiWebLookup").map(|id| b.form.disabled_reason(id).map(str::to_string)));
         assert_eq!(why, Some(Some(sprawl_shell::later::AI.to_string())), "aiWebLookup");
         for key in ["communityFetch", "tuneCommunityDays"] {
             let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
-            assert_eq!(why, Some(Some(sprawl_shell::later::COMMUNITY.to_string())), "{key}");
+            assert_eq!(why, Some(None), "{key}");
         }
+        assert_eq!(r.page.find_shown(|b| b.form.rows().iter().find_map(|row| match row {
+            mdshared_ui::settings::Row::Toggle { label, .. } if label == "winapp2.ini · 1 cleaner" => Some(()),
+            _ => None,
+        })), Some(()));
         // the actions: the provider's rows, the log's Open and Clear, and Forget
         let acts = r.page.find_shown(|b| {
             let mut got = Vec::new();
@@ -3543,9 +3553,7 @@ mod tests {
         assert_eq!(r.page.edits, 0);
     }
 
-    /// What the window does not read (the backups, Community cleaners) is said to be not read,
-    /// and a Keep list that couldn't be read says so, never "Nothing yet" or Off as if it were
-    /// known; the alerts and Search's saved scans say when they take effect.
+    /// What the window does not read (the backups and Keep list) says so.
     #[test]
     fn what_the_window_does_not_read_says_not_available_here() {
         let notes = |page: &mut SettingsPage| page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| match r {
@@ -3559,9 +3567,6 @@ mod tests {
         assert!(shown.iter().any(|l| l == "Couldn't read the Keep list."), "a Keep list not read says so: {shown:?}");
         assert!(shown.iter().any(|l| l == settings_rows::BACKUPS_NOT_READ), "the backups say none were read: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
-        open(&mut r, Sec::Ai);
-        let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert_eq!(why.as_deref(), Some(sprawl_shell::later::COMMUNITY));
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);

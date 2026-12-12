@@ -30,6 +30,38 @@ const MAX_INI: usize = 8 << 20;
 const MAX_XML: usize = 512 << 10;
 const MAX_FILES: usize = 200;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pack {
+    Winapp2,
+    Bleachbit,
+}
+
+impl Pack {
+    pub const ALL: [Self; 2] = [Self::Winapp2, Self::Bleachbit];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Winapp2 => "winapp2.ini",
+            Self::Bleachbit => "BleachBit CleanerML",
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Winapp2 => WINAPP2,
+            Self::Bleachbit => BLEACHBIT,
+        }
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            Self::Winapp2 => "winapp2.toml",
+            Self::Bleachbit => "bleachbit.toml",
+        }
+    }
+}
+
 /// Whether a cleaner or rule id comes from a community file.
 pub fn is_community(id: &str) -> bool {
     [WINAPP2, BLEACHBIT].iter().any(|prefix| id.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)))
@@ -74,26 +106,40 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 pub fn status() -> Status {
-    dir().and_then(|d| std::fs::read_to_string(d.join("status.toml")).ok()).and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    status_in(dir().as_deref())
+}
+
+fn status_in(dir: Option<&Path>) -> Status {
+    dir.and_then(|d| std::fs::read_to_string(d.join("status.toml")).ok()).and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
 }
 
 /// Whether it is time to fetch the files again.
 pub fn due(s: &Status) -> bool {
-    now().saturating_sub(s.fetched) >= crate::tuning::get(&crate::tuning::COMMUNITY_DAYS) * 86_400
+    due_at(s, now(), crate::tuning::get(&crate::tuning::COMMUNITY_DAYS))
+}
+
+pub fn due_at(s: &Status, now: u64, days: u64) -> bool {
+    s.fetched == 0 || now.saturating_sub(s.fetched) >= days * 86_400
 }
 
 /// The converted packs, each checked whole as it is loaded (a file changed by hand that no
 /// longer passes is left out). `taken`: the ids Sprawl's and the user's packs use.
-pub fn load(taken: &mut HashSet<String>) -> Vec<RulePack> {
+pub fn load(taken: &mut HashSet<String>, disabled: &[Pack]) -> Vec<RulePack> {
     let Some(d) = dir() else { return Vec::new() };
-    load_in(&d, taken)
+    load_in(&d, taken, disabled)
 }
 
-fn load_in(d: &Path, taken: &mut HashSet<String>) -> Vec<RulePack> {
+/// The checked community definitions, including cleaners the user has yet to turn on.
+pub fn catalogue(disabled: &[Pack]) -> Vec<crate::cleaners::CleanerDef> {
+    crate::cleaners::catalogue(&load(&mut taken_ids(), disabled))
+}
+
+fn load_in(d: &Path, taken: &mut HashSet<String>, disabled: &[Pack]) -> Vec<RulePack> {
     let never = crate::safety::Never::default_list();
     let mut out = Vec::new();
-    for (file, prefix) in [("winapp2.toml", WINAPP2), ("bleachbit.toml", BLEACHBIT)] {
-        let p = d.join(file);
+    for source in Pack::ALL.into_iter().filter(|p| !disabled.contains(p)) {
+        let p = d.join(source.file());
+        let prefix = source.prefix();
         let Ok(m) = std::fs::metadata(&p) else { continue };
         if !m.is_file() || m.len() > 16 << 20 {
             continue;
@@ -158,8 +204,8 @@ pub fn for_analysis(packs: &[RulePack], approvals: &std::collections::BTreeMap<S
 
 // ------------------------------------------------------------------ fetching
 
-fn fetch(url: &str, max: usize) -> Result<String, String> {
-    let r = crate::llm::http::get(url, &[("User-Agent", "Sprawl".into()), ("Accept", "*/*".into())], Duration::from_secs(60))?;
+fn fetch(url: &str, max: usize, get: &impl Fn(&str) -> Result<crate::llm::http::Response, String>) -> Result<String, String> {
+    let r = get(url)?;
     if r.status != 200 {
         return Err(format!("{url} answered HTTP {}", r.status));
     }
@@ -173,42 +219,60 @@ fn fetch(url: &str, max: usize) -> Result<String, String> {
 /// its earlier import. Nothing about this PC is sent: two plain GETs of public files (and one
 /// per CleanerML file).
 pub fn update() -> Status {
-    let d = dir();
-    let mut st = status();
+    update_with(dir().as_deref(), || true, get).unwrap_or_else(|_| status())
+}
+
+pub fn get(url: &str) -> Result<crate::llm::http::Response, String> {
+    crate::llm::http::get(url, &[("User-Agent", "Sprawl".into()), ("Accept", "*/*".into())], Duration::from_secs(60))
+}
+
+/// Use the application's gate before each GET and again before publishing an answer.
+pub fn update_with(d: Option<&Path>, allowed: impl Fn() -> bool, get: impl Fn(&str) -> Result<crate::llm::http::Response, String>) -> Result<Status, String> {
+    let stopped = std::cell::Cell::new(false);
+    let check = || {
+        if stopped.get() || !allowed() {
+            stopped.set(true);
+            return Err("Community downloads are off.".to_string());
+        }
+        Ok(())
+    };
+    check()?;
+    let fetch = |url: &str, max| {
+        check()?;
+        fetch(url, max, &get)
+    };
     let mut sources = Vec::new();
     let taken = taken_ids();
     // winapp2.ini
     let mut s = SourceStatus {
-        name: "winapp2.ini".into(),
+        name: Pack::Winapp2.name().into(),
         licence: "CC BY-SA 4.0".into(),
         url: "https://github.com/MoscaDotTo/Winapp2".into(),
         ..Default::default()
     };
-    match fetch(WINAPP2_URL, MAX_INI) {
+    let winapp2 = match fetch(WINAPP2_URL, MAX_INI) {
         Ok(text) => {
             let (cleaners, mut left) = convert_winapp2(&text);
             let (pack, more, n) = finish("winapp2.ini (CC BY-SA 4.0, github.com/MoscaDotTo/Winapp2)", WINAPP2, cleaners, &taken);
             left.extend(more);
             s.imported = n;
             s.left_out = left;
-            if let Err(e) = keep(d.as_deref(), "winapp2.toml", &pack) {
-                s.error = e;
-            }
+            Some(pack)
         }
         Err(e) => {
             s.error = e;
-            keep_old(&st, &mut s);
+            None
         }
-    }
-    sources.push(s);
+    };
+    sources.push((Pack::Winapp2, s, winapp2));
     // BleachBit's CleanerML, the release folder
     let mut s = SourceStatus {
-        name: "BleachBit CleanerML".into(),
+        name: Pack::Bleachbit.name().into(),
         licence: "GPL-3.0-or-later".into(),
         url: "https://github.com/bleachbit/cleanerml".into(),
         ..Default::default()
     };
-    match fetch_cleanerml() {
+    let bleachbit = match fetch_cleanerml(&fetch) {
         Ok(files) => {
             let mut cleaners = Vec::new();
             let mut left = Vec::new();
@@ -221,23 +285,36 @@ pub fn update() -> Status {
             left.extend(more);
             s.imported = n;
             s.left_out = left;
-            if let Err(e) = keep(d.as_deref(), "bleachbit.toml", &pack) {
-                s.error = e;
-            }
+            Some(pack)
         }
         Err(e) => {
             s.error = e;
+            None
+        }
+    };
+    sources.push((Pack::Bleachbit, s, bleachbit));
+    check()?;
+    let dir = crate::store::ensure_dir(d.ok_or("APPDATA is not set")?).map_err(|e| e.to_string())?;
+    let _lock = crate::store::lock(&dir.path).map_err(|e| e.to_string())?;
+    check()?;
+    let mut st = status_in(Some(&dir.path));
+    let mut published = Vec::new();
+    for (source, mut s, pack) in sources {
+        if let Some(pack) = pack {
+            if let Err(e) = crate::memory::write_atomic(&dir.path.join(source.file()), &pack) {
+                s.error = e.to_string();
+            }
+        }
+        if !s.error.is_empty() {
             keep_old(&st, &mut s);
         }
+        published.push(s);
     }
-    sources.push(s);
     st.fetched = now();
-    st.sources = sources;
-    if let (Some(d), Ok(t)) = (d, toml::to_string(&st)) {
-        let _ = std::fs::create_dir_all(&d);
-        let _ = crate::memory::write_atomic(&d.join("status.toml"), &t);
-    }
-    st
+    st.sources = published;
+    let text = toml::to_string(&st).map_err(|e| e.to_string())?;
+    crate::memory::write_atomic(&dir.path.join("status.toml"), &text).map_err(|e| e.to_string())?;
+    Ok(st)
 }
 
 fn keep_old(old: &Status, s: &mut SourceStatus) {
@@ -247,13 +324,7 @@ fn keep_old(old: &Status, s: &mut SourceStatus) {
     }
 }
 
-fn keep(d: Option<&Path>, file: &str, text: &str) -> Result<(), String> {
-    let d = d.ok_or("APPDATA is not set")?;
-    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    crate::memory::write_atomic(&d.join(file), text).map_err(|e| e.to_string())
-}
-
-fn fetch_cleanerml() -> Result<Vec<(String, String)>, String> {
+fn fetch_cleanerml(fetch: &impl Fn(&str, usize) -> Result<String, String>) -> Result<Vec<(String, String)>, String> {
     let list: serde_json::Value = serde_json::from_str(&fetch(CLEANERML_LIST, 1 << 20)?).map_err(|e| format!("the CleanerML list: {e}"))?;
     let names: Vec<String> = list
         .as_array()
@@ -937,20 +1008,68 @@ mod tests {
         }
     }
 
-    /// The real files, fetched and converted (APPDATA should point at a scratch profile).
     #[test]
-    #[ignore]
-    fn fetch_live() {
-        let t = std::time::Instant::now();
-        let st = update();
-        for s in &st.sources {
-            eprintln!("{}: {} imported, {} left out, error {:?}", s.name, s.imported, s.left_out.len(), s.error);
-        }
-        eprintln!("took {:?}", t.elapsed());
-        let mut taken = HashSet::new();
-        let packs = load(&mut taken);
-        eprintln!("loaded {} packs, {} cleaners", packs.len(), packs.iter().map(|p| p.cleaners.len()).sum::<usize>());
-        assert!(st.sources.iter().all(|s| s.error.is_empty()));
+    fn injected_download_checks_both_sources_and_keeps_the_previous_pack_on_failure() {
+        env();
+        use crate::llm::http::Response;
+        let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-test").unwrap();
+        let dir = scratch.path().join("community");
+        let response = |status, body: &str| Ok(Response { status, body: body.into(), retry_after: None });
+        let seen = std::cell::RefCell::new(Vec::new());
+        let get = |url: &str| {
+            seen.borrow_mut().push(url.to_owned());
+            match url {
+                WINAPP2_URL => response(200, INI),
+                CLEANERML_LIST => response(200, r#"[{"name":"toolx.xml","download_url":"https://example.com/tool.xml"},{"name":"../bad.xml"}]"#),
+                "https://raw.githubusercontent.com/bleachbit/cleanerml/master/release/toolx.xml" => response(200, XML),
+                _ => panic!("unexpected URL: {url}"),
+            }
+        };
+        let first = update_with(Some(&dir), || true, get).unwrap();
+        assert_eq!(seen.borrow().len(), 3);
+        assert_eq!(status_in(Some(&dir)), first);
+        assert!(first.fetched > 0);
+        assert_eq!((first.sources[0].imported, first.sources[1].imported), (2, 1));
+        assert!(first.sources[0].left_out.iter().any(|entry| entry.entry == "Bad Paths"));
+        let packs = load_in(&dir, &mut HashSet::new(), &[]);
+        assert_eq!(packs.len(), 2);
+        assert!(packs.iter().all(|p| !p.trusted));
+        let enabled = load_in(&dir, &mut HashSet::new(), &[Pack::Winapp2]);
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].cleaners[0].id, "bleachbit.toolx");
+        assert!(dir.join("winapp2.toml").is_file());
+        let ini = std::fs::read(dir.join("winapp2.toml")).unwrap();
+        let second = update_with(Some(&dir), || true, |url| if url == WINAPP2_URL { response(302, "redirect") } else { get(url) }).unwrap();
+        assert!(second.sources[0].error.contains("HTTP 302"));
+        assert_eq!(second.sources[0].imported, first.sources[0].imported);
+        assert_eq!(second.sources[0].left_out, first.sources[0].left_out);
+        assert_eq!(std::fs::read(dir.join("winapp2.toml")).unwrap(), ini);
+        assert_eq!(status_in(Some(&dir)), second);
+        assert!(fetch(WINAPP2_URL, 1, &|_| response(200, "too long")).unwrap_err().contains("bigger"));
+    }
+
+    #[test]
+    fn cancelling_a_download_blocks_every_subsequent_get_and_preserves_the_catalogue() {
+        let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-cancel").unwrap();
+        let dir = scratch.path().join("community");
+        let allowed = std::cell::Cell::new(true);
+        let result = update_with(Some(&dir), || allowed.get(), |url| {
+            assert_eq!(url, WINAPP2_URL);
+            allowed.set(false);
+            Ok(crate::llm::http::Response { status: 200, retry_after: None, body: INI.into() })
+        });
+        assert!(result.is_err());
+        assert!(!dir.exists());
+        assert!(update_with(Some(&dir), || false, |_| panic!("blocked network request")).is_err());
+    }
+
+    #[test]
+    fn download_interval_uses_the_last_attempt_and_the_configured_days() {
+        assert!(due_at(&Status::default(), 1, 7));
+        let status = Status { fetched: 1_000_000, ..Status::default() };
+        assert!(!due_at(&status, status.fetched + 86_399, 1));
+        assert!(due_at(&status, status.fetched + 86_400, 1));
+        assert!(!due_at(&status, status.fetched + 86_400, 7));
     }
 
     /// A stored pack converted under older checks: a cleaner a newer Sprawl refuses is left out
@@ -964,7 +1083,7 @@ mod tests {
         let one = |id: &str, path: &str| format!("[[cleaner]]\nid = '{id}'\nname = 'A'\n[[cleaner.part]]\nid = 'k1'\ntitle = 'Cache'\nrisk = 'amber'\npaths = ['{path}']\nwhy = 'w'\n");
         let text = format!("[pack]\nname = 'x'\n{}{}", one("winapp2.ok", r"%LOCALAPPDATA%\A\Cache"), one("winapp2.bad", r"%USERPROFILE%\Documents\Work"));
         std::fs::write(d.join("winapp2.toml"), text).unwrap();
-        let packs = load_in(&d, &mut HashSet::new());
+        let packs = load_in(&d, &mut HashSet::new(), &[]);
         let ids: Vec<&str> = packs.iter().flat_map(|p| p.cleaners.iter().map(|c| c.id.as_str())).collect();
         assert_eq!(ids, ["winapp2.ok"]);
         assert!(packs.iter().all(|p| !p.trusted && p.rules.is_empty() && !p.part_rules.is_empty()));

@@ -569,6 +569,9 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
+        if *name == "Offline and downloads" && !d.env.community_status.is_empty() {
+            r.paragraph(&d.env.community_status);
+        }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
             if let Some(status) = d.env.alert_task.status() {
                 r.describe(name, status);

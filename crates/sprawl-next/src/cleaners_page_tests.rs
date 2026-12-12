@@ -1029,12 +1029,12 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     std::fs::write(profile.join(r"Network\Cookies"), b"fixture cookies").unwrap();
     let fixture = Arc::new(Fixture::open(&fx, |_| None).unwrap());
     let read = fixture_reader(fixture.clone(), |job, _| job.roots.clone());
-    let a = read(Job { roots: vec![inside.clone(), outside.clone()], memory: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new() });
+    let a = read(Job { roots: vec![inside.clone(), outside.clone()], memory: None, community_choice: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new() });
     let own = a.own.unwrap();
     assert_eq!(own.roots, 1, "only the folder inside the fixture");
     assert!(a.memory.is_none() && a.procs.is_some_and(|(_, procs)| procs == Some(HashSet::new())), "no memory read, nothing running");
     // nor the machine's programs or its registry lists, privacy cleaners on or not
-    let a = read(Job { roots: vec![local.to_path_buf()], memory: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new() });
+    let a = read(Job { roots: vec![local.to_path_buf()], memory: None, community_choice: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new() });
     let own = a.own.unwrap();
     assert!(own.report.facts.apps.is_empty(), "no installed programs gathered");
     assert!(own.report.registry_counts.is_empty() && !own.report.privacy.iter().any(|f| f.path.starts_with("HKCU")), "no registry list read");
@@ -1047,7 +1047,7 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
-    let a = read(Job { roots: vec![twin.clone()], memory: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new() });
+    let a = read(Job { roots: vec![twin.clone()], memory: None, community_choice: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new() });
     assert!(matches!(a.own, Err(OwnFailed::NoFolders)));
     // its paths shown from C:, whatever their case
     let mut pg = CleanersPage::new();
@@ -2400,11 +2400,9 @@ fn the_first_read_keeps_its_own_rules_when_the_advisor_installs_the_memory_first
     assert!(!pg.memory.check_owed(), "made with the rules of the memory it read: what was owed is settled");
 }
 
-/// The AI and community lists have no button that acts on the AI or the community (Fetch now,
-/// Approve, Dismiss, Ask the AI): only the lists' own scrolling, the left-out entries' fold and
-/// the rail. What they say is that those return in 2.1.
+/// The AI lists and a sealed Community view offer no live operation.
 #[test]
-fn the_community_proposed_and_unknown_lists_hold_no_ai_or_download_button() {
+fn sealed_community_and_ai_lists_offer_no_live_action() {
     for entry in [Entry::Community, Entry::Proposed, Entry::Unknown] {
         for (w, h) in [(1360.0, 860.0), (900.0, 560.0)] {
             let mut pg = page();
@@ -2418,6 +2416,113 @@ fn the_community_proposed_and_unknown_lists_hold_no_ai_or_download_button() {
             assert!(!geo.hits.iter().any(|(_, h)| matches!(h, Hit::Usual)), "{entry:?}: no usual ticks on an AI or community list");
         }
     }
+}
+
+fn community_page(prefs: &Settings) -> CleanersPage {
+    let mut pg = CleanersPage::with_policy(Policy::LIVE).wired(None, None, None);
+    pg.take_memory(Some(Ok(Memory::fresh())));
+    pg.settings(prefs);
+    pg.act(&Hit::Rail(Entry::Community));
+    pg
+}
+
+#[test]
+fn saved_community_choice_and_work_offline_gate_manual_and_automatic_downloads() {
+    use std::sync::atomic::AtomicUsize;
+    let scratch = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-cleans-download").unwrap();
+    let mut settings = Settings::default();
+    let mut pg = community_page(&settings);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    pg.downloads.inject(scratch.path().join("community"), move |url| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let body = match url {
+            community::WINAPP2_URL => "[A Cache]\nFileKey1=%LocalAppData%\\A\\Cache|*.*|RECURSE",
+            community::CLEANERML_LIST => "[]",
+            _ => panic!("unexpected GET {url}"),
+        };
+        Ok(sprawl_advisor::llm::http::Response { status: 200, retry_after: None, body: body.into() })
+    });
+    pg.community_visit();
+    pg.act(&Hit::FetchCommunity);
+    assert_eq!(pg.note.as_deref(), Some(downloads::OFF));
+    settings.set_bool(downloads::SETTING, true);
+    settings.set_bool("offline", true);
+    pg.settings(&settings);
+    pg.community_visit();
+    pg.act(&Hit::FetchCommunity);
+    assert_eq!(pg.note.as_deref(), Some(downloads::OFFLINE));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!pg.downloads.running());
+
+    settings.set_bool("offline", false);
+    settings.set("tuneCommunityDays", 1);
+    pg.settings(&settings);
+    pg.downloads.status.as_mut().unwrap().fetched = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 86_400;
+    pg.community_visit();
+    assert!(pg.downloads.running(), "the configured one-day interval is due");
+    pg.act(&Hit::FetchCommunity);
+    assert_eq!(pg.note.as_deref(), Some(downloads::FETCHING));
+    finish_community_download(&mut pg);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(pg.downloads.status.as_ref().unwrap().sources[1].error.contains("no CleanerML file"));
+    assert!(pg.community_settings().unwrap().1.contains("download failed"));
+    pg.community_visit();
+    assert!(!pg.downloads.running());
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(geo.hits.iter().any(|(_, hit)| *hit == Hit::FetchCommunity));
+    pg.act(&Hit::FetchCommunity);
+    finish_community_download(&mut pg);
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "manual fetch bypasses the interval");
+
+    pg.memory.community_off = false;
+    settings.set_bool(downloads::SETTING, false);
+    pg.settings(&settings);
+    pg.community_visit();
+    pg.act(&Hit::FetchCommunity);
+    assert_eq!(pg.note.as_deref(), Some(downloads::OFF), "an explicit off beats legacy memory");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(!pg.downloads.running());
+}
+
+fn finish_community_download(pg: &mut CleanersPage) {
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !pg.community_poll() {
+        assert!(Instant::now() < limit, "the injected download did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pack_switch_and_definition_toggle_save_and_refresh_cleaner_usage() {
+    let mut settings = Settings::default();
+    settings.set_bool(downloads::SETTING, true);
+    let mut pg = community_page(&settings);
+    pg.saves.sink = Some(Arc::new(|mine, base| Ok(Memory::merged(base, mine, base))));
+    let pack = Pack::Winapp2;
+    pg.act(&Hit::CommunityPack(pack));
+    assert_eq!(pg.memory.community_packs_off, [pack]);
+    assert!(pg.flow.remake_advisor);
+    pg.act(&Hit::CommunityPack(pack));
+    assert!(pg.memory.community_packs_off.is_empty());
+
+    let (cleaners, _) = community::convert_winapp2("[A Cache]\nFileKey1=%LocalAppData%\\A\\Cache|*.*|RECURSE");
+    let mut pack = sprawl_advisor::RulePack::empty("Example pack");
+    pack.cleaners = cleaners;
+    let defs = sprawl_advisor::cleaners::catalogue(&[pack.clone()]);
+    let def = &defs[0];
+    pg.community_defs = Some(defs.clone());
+    pg.act(&Hit::CommunityDefinition(def.id.clone()));
+    assert_eq!(pg.community_definition.as_deref(), Some(def.id.as_str()));
+    pg.act(&Hit::CommunityUse(def.id.clone()));
+    assert!(pg.community_uses(def));
+    assert_eq!(community::for_analysis(&[pack.clone()], &pg.memory.community_on)[0].cleaners.len(), 1);
+    pack.cleaners[0].name.push('!');
+    assert!(community::for_analysis(&[pack], &pg.memory.community_on)[0].cleaners.is_empty());
+    pg.community_defs = Some(defs.clone());
+    pg.act(&Hit::CommunityDefinition(def.id.clone()));
+    pg.act(&Hit::CommunityUse(def.id.clone()));
+    assert!(!pg.community_uses(def));
 }
 
 #[test]
