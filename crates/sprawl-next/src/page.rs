@@ -1053,14 +1053,31 @@ impl Page {
     /// A checked mutation can only keep using a selection from this scan and Search answer.
     /// Use the row origins from that answer to check freshness, even for mixed selections.
     pub(crate) fn search_mutation_refusal(&self, selection: &crate::rowmenu::SearchRows) -> Option<&'static str> {
-        if !self.live() || (selection.gen, selection.place_gen, selection.scan_id) != (self.hits.gen, self.place_gen, self.scan_id) {
-            return Some("The results changed since that selection was made, so nothing was done.");
+        if let Some(why) = self.search_generation_refusal(selection) {
+            return Some(why);
         }
-        let listed: HashSet<_> = self.hits.rows.iter().copied().collect();
-        if selection.rows.iter().chain(&self.picks).any(|r| !listed.contains(r) || self.hits.item(*r).is_none_or(|(place, id)| id == 0 || id as usize >= place.ix.len())) {
+        if selection.rows.iter().chain(&self.picks).any(|r| !self.mutation_row_listed(r)) {
             return Some(sprawl_shell::manual_delete::pick_words(false).1);
         }
         self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
+    }
+
+    fn search_generation_refusal(&self, selection: &crate::rowmenu::SearchRows) -> Option<&'static str> {
+        (!self.live() || (selection.gen, selection.place_gen, selection.scan_id) != (self.hits.gen, self.place_gen, self.scan_id))
+            .then_some("The results changed since that selection was made, so nothing was done.")
+    }
+
+    fn mutation_row_listed(&self, row: &(u32, u32)) -> bool {
+        self.hits.listed().contains(row) && self.hits.item(*row).is_some_and(|(place, id)| id != 0 && (id as usize) < place.ix.len())
+    }
+
+    /// Confirmation already checked membership. Same generations preserve those rows and origins.
+    pub(crate) fn search_commit_refusal(&self, selection: &crate::rowmenu::SearchRows, places: &[u32]) -> Option<&'static str> {
+        if self.search_generation_refusal(selection).is_some() || self.picks.iter().any(|r| !self.mutation_row_listed(r))
+            || places.iter().any(|&id| self.hits.places.get(id as usize).is_none()) {
+            return Some(crate::search_delete::WORKER_CHANGED);
+        }
+        self.rereads.search_refusal(places.iter().filter_map(|&id| self.hits.places.get(id as usize).map(Arc::as_ref)))
     }
 
     /// An index ID identifies a node only when its tree is still on screen.

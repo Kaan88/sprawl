@@ -16,6 +16,8 @@ struct Probes {
     changed_id: AtomicBool,
     identity_reads: AtomicUsize,
     change_id_after: AtomicUsize,
+    zero_volume: AtomicBool,
+    incomplete: AtomicBool,
     no_bin: bool,
 }
 
@@ -35,11 +37,17 @@ impl search_delete::Checks for Probes {
         let (volume, id) = search_delete::Live.identity(file)?;
         let count = self.identity_reads.fetch_add(1, Ordering::Relaxed);
         let changed = self.changed_id.load(Ordering::Relaxed) || count >= self.change_id_after.load(Ordering::Relaxed);
-        Ok((volume, id ^ u128::from(changed)))
+        Ok((if self.zero_volume.load(Ordering::Relaxed) { 0 } else { volume }, id ^ u128::from(changed)))
     }
 
     fn no_bin(&self, path: &Path) -> Option<String> {
         (self.no_bin || path.file_name().is_some_and(|name| name == "item-usb.bin")).then(|| "the test drive has no Recycle Bin".into())
+    }
+
+    fn inventory(&self, pin: sprawl_core::local::Directory, progress: &sprawl_core::Progress, stop: &(dyn Fn() -> bool + Sync)) -> std::io::Result<sprawl_core::Tree> {
+        let mut tree = search_delete::Live.inventory(pin, progress, stop)?;
+        tree.errors += u64::from(self.incomplete.load(Ordering::Relaxed));
+        Ok(tree)
     }
 }
 
@@ -47,11 +55,12 @@ struct TestEffects {
     bin: PathBuf,
     keeps: Vec<PathBuf>,
     gate: Option<Gate>,
+    policy_reads: AtomicUsize,
+    late_keep: Option<(usize, PathBuf)>,
 }
 
 struct Gate {
     at: usize,
-    calls: AtomicUsize,
     arrived: mpsc::Sender<()>,
     resume: Mutex<mpsc::Receiver<()>>,
 }
@@ -61,8 +70,12 @@ impl md::Effects for TestEffects {
 
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         keep.extend(self.keeps.iter().cloned());
+        let at = self.policy_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some((after, path)) = &self.late_keep {
+            if at >= *after { keep.push(path.clone()); }
+        }
         if let Some(gate) = &self.gate {
-            if gate.calls.fetch_add(1, Ordering::Relaxed) == gate.at {
+            if at == gate.at {
                 gate.arrived.send(()).map_err(|err| err.to_string())?;
                 gate.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|err| err.to_string())?;
             }
@@ -99,12 +112,13 @@ impl Fixture {
         let probes = Arc::new(Probes {
             root: dir.path().to_path_buf(), drive: AtomicU32::new(1), changed_id: AtomicBool::new(false),
             identity_reads: AtomicUsize::new(0), change_id_after: AtomicUsize::new(usize::MAX), no_bin,
+            zero_volume: AtomicBool::new(false), incomplete: AtomicBool::new(false),
         });
         Self { dir, files, bin, probes }
     }
 
     fn effects(&self) -> TestEffects {
-        TestEffects { bin: self.bin.clone(), keeps: Vec::new(), gate: None }
+        TestEffects { bin: self.bin.clone(), keeps: Vec::new(), gate: None, policy_reads: AtomicUsize::new(0), late_keep: None }
     }
 
     fn place(&self, saved: bool) -> Arc<find::Place> {
@@ -181,13 +195,13 @@ fn live_drive_folder_and_picked_child_are_one_review_and_confirmed_gone_results_
 }
 
 #[test]
-fn saved_folder_review_shows_live_and_saved_values_and_keeps_new_items() {
+fn indexed_folder_review_shows_live_and_indexed_values_and_keeps_new_items() {
     let fx = Fixture::new(&[(r"item-folder\old.bin", b"test")], false);
-    let saved = fx.place(true);
+    let saved = fx.place(false);
     std::fs::write(fx.files.join(r"item-folder\before.bin"), b"live").unwrap();
     let mut n = fx.window(vec![saved], "item-folder", fx.effects());
     let (text, _) = review(&mut n, true);
-    assert!(text.contains("in 2 files") && text.contains("saved scan from") && text.contains("in 1 file"), "{text}");
+    assert!(text.contains("in 2 files") && text.contains("earlier read") && text.contains("in 1 file"), "{text}");
     let late = fx.files.join(r"item-folder\late.bin");
     std::fs::write(&late, b"new").unwrap();
     // Give the new file a write time beyond the check even on a coarse clock.
@@ -199,9 +213,9 @@ fn saved_folder_review_shows_live_and_saved_values_and_keeps_new_items() {
 }
 
 #[test]
-fn saved_item_identity_is_required_again_after_confirmation() {
+fn indexed_item_identity_is_required_again_after_confirmation() {
     let fx = Fixture::new(&[("item-one.bin", b"test")], false);
-    let mut n = fx.window(vec![fx.place(true)], "item", fx.effects());
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
     review(&mut n, true);
     fx.probes.changed_id.store(true, Ordering::Relaxed);
     click_yes(&mut n);
@@ -213,7 +227,7 @@ fn saved_item_identity_is_required_again_after_confirmation() {
 #[test]
 fn the_opened_handle_must_still_be_the_prepared_item_after_the_path_precheck() {
     let fx = Fixture::new(&[("item-one.bin", b"test")], false);
-    let mut n = fx.window(vec![fx.place(true)], "item", fx.effects());
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
     review(&mut n, true);
     assert_eq!(fx.probes.identity_reads.load(Ordering::Relaxed), 1);
     // Preparation, the confirmation pass and the worker's path precheck agree. The identity
@@ -227,11 +241,11 @@ fn the_opened_handle_must_still_be_the_prepared_item_after_the_path_precheck() {
 }
 
 #[test]
-fn live_drive_stamp_disagreement_refuses_even_when_a_saved_origin_also_lists_the_file() {
+fn live_drive_stamp_disagreement_refuses_duplicate_origins() {
     let fx = Fixture::new(&[("item-one.bin", b"test")], false);
-    let saved = fx.place(true);
+    let duplicate = fx.place(false);
     let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
-    n.page.hits.places.push(saved);
+    n.page.hits.places.push(duplicate);
     n.page.hits.rows.push((1, n.page.hits.rows[0].1));
     n.page.toggle_all();
     fx.probes.drive.store(2, Ordering::Relaxed);
@@ -272,7 +286,7 @@ fn changed_metadata_missing_and_reparse_targets_are_left_out_of_the_review() {
         ("item-size", b"1"), ("item-date", b"2"), ("item-kind", b"3"),
         ("item-missing", b"4"), (r"item-link\old", b"5"), ("item-ok", b"6"),
     ], false);
-    let saved = fx.place(true);
+    let saved = fx.place(false);
     std::fs::write(fx.files.join("item-size"), b"different").unwrap();
     let date = std::fs::File::options().write(true).open(fx.files.join("item-date")).unwrap();
     date.set_modified(SystemTime::now() - Duration::from_secs(86400)).unwrap();
@@ -298,7 +312,7 @@ fn changed_metadata_missing_and_reparse_targets_are_left_out_of_the_review() {
 fn protected_names_are_refused_both_directly_and_inside_a_measured_folder() {
     let fx = Fixture::new(&[(r"item-folder\Default\Login Data", b"protected")], false);
     for (query, why) in [("item-folder", "it holds"), ("Login Data", "is protected")] {
-        let mut n = fx.window(vec![fx.place(true)], query, fx.effects());
+        let mut n = fx.window(vec![fx.place(false)], query, fx.effects());
         n.page.toggle_all();
         n.delete_command(true);
         until(&mut n, |n| n.page.deleting.modal());
@@ -359,7 +373,7 @@ fn a_new_search_answer_stops_the_next_item_after_the_first_went() {
     let fx = Fixture::new(&[("item-a.bin", b"one"), ("item-b.bin", b"two")], false);
     let (arrived, entered) = mpsc::channel();
     let (release, resume) = mpsc::channel();
-    let effects = TestEffects { gate: Some(Gate { at: 1, calls: AtomicUsize::new(0), arrived, resume: Mutex::new(resume) }), ..fx.effects() };
+    let effects = TestEffects { gate: Some(Gate { at: 3, arrived, resume: Mutex::new(resume) }), ..fx.effects() };
     let mut n = fx.window(vec![fx.place(false)], "item", effects);
     review(&mut n, true);
     click_yes(&mut n);
@@ -370,12 +384,13 @@ fn a_new_search_answer_stops_the_next_item_after_the_first_went() {
     until(&mut n, |n| n.page.deleting.run.is_none());
     assert!(fx.files.join("item-b.bin").exists());
     assert!(notice(&n).contains("results changed"), "{}", notice(&n));
+    assert!(!notice(&n).contains("nothing was done"), "{}", notice(&n));
 }
 
 #[test]
 fn mutation_freshness_is_checked_again_at_confirmation_for_the_captured_place() {
     let fx = Fixture::new(&[("item-one.bin", b"one")], false);
-    let mut n = fx.window(vec![fx.place(true)], "item", fx.effects());
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
     review(&mut n, true);
     let target = fx.files.join("item-one.bin");
     n.record_mutation(Instant::now(), Vec::new(), std::slice::from_ref(&target), false);
@@ -390,8 +405,8 @@ fn stopping_after_the_first_item_leaves_the_remaining_target_and_reports_it() {
     let fx = Fixture::new(&[("item-a.bin", b"one"), ("item-b.bin", b"two")], false);
     let (arrived, entered) = mpsc::channel();
     let (release, resume) = mpsc::channel();
-    let effects = TestEffects { gate: Some(Gate { at: 1, calls: AtomicUsize::new(0), arrived, resume: Mutex::new(resume) }), ..fx.effects() };
-    let mut n = fx.window(vec![fx.place(true)], "item", effects);
+    let effects = TestEffects { gate: Some(Gate { at: 3, arrived, resume: Mutex::new(resume) }), ..fx.effects() };
+    let mut n = fx.window(vec![fx.place(false)], "item", effects);
     review(&mut n, true);
     click_yes(&mut n);
     until(&mut n, |_| entered.try_recv().is_ok());
@@ -408,10 +423,247 @@ fn keep_entries_seen_by_the_manual_worker_survive_and_are_reported() {
     let fx = Fixture::new(&[("item-keep.bin", b"one"), ("item-remove.bin", b"two")], false);
     let kept = fx.files.join("item-keep.bin");
     let effects = TestEffects { keeps: vec![kept.clone()], ..fx.effects() };
-    let mut n = fx.window(vec![fx.place(true)], "item", effects);
+    let mut n = fx.window(vec![fx.place(false)], "item", effects);
     review(&mut n, true);
     click_yes(&mut n);
     until(&mut n, |n| n.page.deleting.run.is_none());
     assert!(kept.exists() && !fx.files.join("item-remove.bin").exists());
     assert!(notice(&n).contains("Keep list"), "{}", notice(&n));
+}
+
+fn refuse_review(n: &mut Next, permanent: bool, why: &str) {
+    n.page.toggle_all();
+    n.delete_command(permanent);
+    until(n, |n| n.page.deleting.modal());
+    assert!(notice(n).contains(why), "{}", notice(n));
+}
+
+#[test]
+fn h1_a_saved_row_cannot_authorize_the_same_name_on_todays_drive() {
+    let fx = Fixture::new(&[("item.bin", b"same")], false);
+    let mut n = fx.window(vec![fx.place(true)], "item", fx.effects());
+    fx.probes.drive.store(2, Ordering::Relaxed);
+    refuse_review(&mut n, true, "saved scan doesn't record the original");
+    assert!(fx.files.join("item.bin").is_file());
+    assert_eq!(fx.probes.identity_reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn h2_a_same_size_and_date_replacement_before_preparation_does_not_match_the_index() {
+    let fx = Fixture::new(&[("item.bin", b"same")], false);
+    let indexed = fx.place(false);
+    let item = fx.files.join("item.bin");
+    let when = item.metadata().unwrap().modified().unwrap();
+    std::fs::rename(&item, fx.dir.path().join("original")).unwrap();
+    std::fs::write(&item, b"same").unwrap();
+    std::fs::File::options().write(true).open(&item).unwrap().set_modified(when).unwrap();
+    let mut n = fx.window(vec![indexed], "item", fx.effects());
+    refuse_review(&mut n, true, "changed since Sprawl checked");
+    assert!(item.is_file());
+}
+
+#[test]
+fn h3_a_picked_child_that_fails_its_own_check_holds_the_parent_too() {
+    let fx = Fixture::new(&[(r"item-folder\item-child.bin", b"old")], false);
+    let indexed = fx.place(false);
+    let child = fx.files.join(r"item-folder\item-child.bin");
+    std::fs::write(&child, b"changed after the index").unwrap();
+    let mut n = fx.window(vec![indexed], "item", fx.effects());
+    assert_eq!(n.page.hits.rows.len(), 2);
+    refuse_review(&mut n, true, "it holds");
+    assert!(notice(&n).contains("size or date"));
+    assert!(child.is_file());
+}
+
+#[test]
+fn h3_case_variant_picks_cannot_steal_another_picked_folders_child_constraint() {
+    let fx = Fixture::new(&[], false);
+    let mut tree = crate::listing::tests::tree_of(&[("Item", 0, 0, true), ("item", 0, 0, true), ("item-child", 1, 1, false)]);
+    tree.root_path = fx.files.clone();
+    let place = find::Place { ix: Arc::new(sprawl_core::compact::CompactIndex::build(&tree)), ..(*fx.place(false)).clone() };
+    let mut n = fx.window(vec![Arc::new(place)], "item", fx.effects());
+    assert_eq!(n.page.hits.rows.len(), 3);
+    refuse_review(&mut n, true, "differ only by case");
+}
+
+#[test]
+fn h4_an_incomplete_inventory_does_not_authorize_a_folder() {
+    let fx = Fixture::new(&[(r"item-folder\held.bin", b"data")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    fx.probes.incomplete.store(true, Ordering::Relaxed);
+    refuse_review(&mut n, true, "1 folder could not be read");
+    assert!(fx.files.join(r"item-folder\held.bin").is_file());
+}
+
+#[test]
+fn h5_the_worker_rechecks_keep_policy_for_the_opened_descendant() {
+    let fx = Fixture::new(&[(r"item-folder\held.bin", b"data")], false);
+    let held = fx.files.join(r"item-folder\held.bin");
+    let effects = TestEffects { late_keep: Some((2, held.clone())), ..fx.effects() };
+    let mut n = fx.window(vec![fx.place(false)], "item", effects);
+    review(&mut n, true);
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    assert!(held.is_file());
+    assert!(notice(&n).contains("Keep list"));
+}
+
+#[test]
+fn h5_recycle_rechecks_keep_before_the_rename_and_cleans_up_its_unused_record() {
+    let fx = Fixture::new(&[("item.bin", b"data")], false);
+    let held = fx.files.join("item.bin");
+    let effects = TestEffects { late_keep: Some((2, held.clone())), ..fx.effects() };
+    let mut n = fx.window(vec![fx.place(false)], "item", effects);
+    review(&mut n, false);
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    assert!(held.is_file());
+    assert!(notice(&n).contains("Keep list"));
+    assert_eq!(std::fs::read_dir(&fx.bin).unwrap().count(), 0);
+}
+
+#[test]
+fn h6_recycle_cannot_move_an_entire_external_folder() {
+    let fx = Fixture::new(&[(r"item-folder\held.bin", b"data")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    refuse_review(&mut n, false, "can't safely move this folder");
+    assert!(fx.files.join(r"item-folder\held.bin").is_file());
+    assert_eq!(std::fs::read_dir(&fx.bin).unwrap().count(), 0);
+}
+
+#[test]
+fn h6_refusing_the_only_bin_target_cannot_switch_a_mixed_selection_to_permanent() {
+    let fx = Fixture::new(&[(r"item-folder\held.bin", b"data"), ("item-usb.bin", b"usb")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    refuse_review(&mut n, false, "Nothing can be deleted");
+    assert!(fx.files.join("item-usb.bin").is_file());
+}
+
+#[test]
+fn m1_a_zero_volume_from_the_full_identity_probe_fails_closed() {
+    let fx = Fixture::new(&[("item.bin", b"data")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    fx.probes.zero_volume.store(true, Ordering::Relaxed);
+    refuse_review(&mut n, true, "can't verify this item");
+    assert!(fx.files.join("item.bin").is_file());
+    fx.probes.zero_volume.store(false, Ordering::Relaxed);
+    fx.probes.drive.store(0, Ordering::Relaxed);
+    let place = find::Place { volume: Some(fx.probes.stamped(&fx.files, 0)), ..(*fx.place(false)).clone() };
+    let mut n = fx.window(vec![Arc::new(place)], "item", fx.effects());
+    refuse_review(&mut n, true, "no recorded volume identity");
+}
+
+#[test]
+fn m2_keyboard_menu_does_not_replace_ticks_with_the_unpicked_cursor() {
+    let fx = Fixture::new(&[("item-a.bin", b"a"), ("item-b.bin", b"b"), ("item-c.bin", b"c")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    n.page.toggle_pick(0);
+    n.page.toggle_pick(1);
+    let picked = n.page.target_rows();
+    let Some(crate::SearchMenu::Rows(target)) = n.search_menu(2, false, true) else { panic!("keyboard menu") };
+    assert_eq!(n.page.target_rows(), picked);
+    assert_eq!(target.search.as_ref().unwrap().rows, picked);
+    n.delete_row_menu(true, target);
+    assert!(notice(&n).contains("outside the picks"));
+    assert!(!n.page.deleting.checking());
+}
+
+#[test]
+fn m3_permanent_recursion_leaves_an_existing_junction_as_well_as_its_target() {
+    let fx = Fixture::new(&[(r"item-folder\ordinary.bin", b"data")], false);
+    let target = fx.dir.path().join("link-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("untouched.bin"), b"data").unwrap();
+    let link = fx.files.join(r"item-folder\nested-link");
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stdout));
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    review(&mut n, true);
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    assert!(std::fs::symlink_metadata(&link).is_ok() && target.join("untouched.bin").is_file());
+    assert!(notice(&n).contains("reparse point"));
+}
+
+#[test]
+fn m5_a_held_root_does_not_invalidate_its_index() {
+    let fx = Fixture::new(&[("item.bin", b"data")], false);
+    let place = fx.place(false);
+    let item = fx.files.join("item.bin");
+    let effects = TestEffects { keeps: vec![item.clone()], ..fx.effects() };
+    let mut n = fx.window(vec![place.clone()], "item", effects);
+    review(&mut n, true);
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    assert!(item.is_file());
+    assert_eq!(n.page.rereads.search_refusal([&*place].into_iter()), None);
+}
+
+#[test]
+fn m6_an_external_delete_preserves_an_unrelated_pending_reread() {
+    let fx = Fixture::new(&[("item.bin", b"data")], false);
+    let shown = fx.dir.path().join("shown");
+    std::fs::create_dir(&shown).unwrap();
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    let now = Instant::now();
+    let branch = crate::row_action::RowPath::new(shown.clone(), Some(fx.probes.stamped(&shown, 1)));
+    n.record_mutation(now, vec![branch], &[shown], false);
+    let pending = n.page.rereads.scan_refusal();
+    assert!(pending.is_some_and(|why| why.contains("reading")));
+    review(&mut n, true);
+    click_yes(&mut n);
+    n.supersede_rereads_for_file_op(now);
+    assert_eq!(n.page.rereads.scan_refusal(), pending);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+}
+
+#[test]
+fn m7_partial_deletion_removes_only_confirmed_gone_names_from_search() {
+    let fx = Fixture::new(&[(r"item-folder\item-held.bin", b"hold"), (r"item-folder\item-gone.bin", b"")], false);
+    let held = fx.files.join(r"item-folder\item-held.bin");
+    let gone = fx.files.join(r"item-folder\item-gone.bin");
+    let effects = TestEffects { keeps: vec![held.clone()], ..fx.effects() };
+    let mut n = fx.window(vec![fx.place(false)], "item-folder", effects);
+    review(&mut n, true);
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    assert!(held.is_file() && !gone.exists());
+    let place = &n.page.places[0];
+    let range = &place.gone[0];
+    assert_eq!(place.ix.path_of(range.start), gone);
+    assert_eq!(range.len(), 1);
+    assert!(n.page.rereads.search_refusal([&**place].into_iter()).is_some());
+}
+
+#[test]
+fn m7_a_removed_folder_also_masks_an_index_rooted_under_it() {
+    let fx = Fixture::new(&[(r"item-folder\inside\leaf.bin", b"data")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item-folder", fx.effects());
+    let inner = Arc::new(find::scan(&fx.files.join(r"item-folder\inside"), &[]).unwrap());
+    n.page.places.push(inner);
+    review(&mut n, true);
+    click_yes(&mut n);
+    until(&mut n, |n| n.page.deleting.run.is_none());
+    let inner = &n.page.places[1];
+    assert_eq!(inner.gone.len(), 1);
+    assert_eq!(inner.gone[0], 0..inner.ix.len() as u32);
+}
+
+#[test]
+fn m8_commit_checks_reuse_the_published_membership_and_check_freshness() {
+    let fx = Fixture::new(&[("item.bin", b"data")], false);
+    let mut n = fx.window(vec![fx.place(false)], "item", fx.effects());
+    let pick = n.page.search_selection(n.page.hits.rows.clone());
+    assert!(n.page.hits.listed.get().is_none());
+    assert_eq!(n.page.search_mutation_refusal(&pick), None);
+    let listed = std::ptr::from_ref(n.page.hits.listed());
+    for _ in 0..3 {
+        assert_eq!(n.page.search_commit_refusal(&pick, &[0]), None);
+        assert_eq!(std::ptr::from_ref(n.page.hits.listed()), listed);
+    }
+    n.page.hits.listed.take();
+    assert_eq!(n.page.search_commit_refusal(&pick, &[0]), None);
+    assert!(n.page.hits.listed.get().is_none(), "a commit must not rebuild the full hit set");
+    n.record_mutation(Instant::now(), Vec::new(), &[fx.files.join("item.bin")], false);
+    assert!(n.page.search_commit_refusal(&pick, &[0]).is_some());
 }

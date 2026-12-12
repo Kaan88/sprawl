@@ -4134,6 +4134,10 @@ impl Next {
             return self.delete_tile(tile, permanent);
         }
         if let Some(s) = &target.search {
+            if s.primary.is_some_and(|row| !s.rows.contains(&row)) {
+                self.page.deleting.notice("Not deleted", "The keyboard is on a result outside the picks. Move to a picked result, or press Delete to act on the picks.");
+                return;
+            }
             self.delete_search_rows(s, permanent);
             return self.delete_settle();
         }
@@ -4246,7 +4250,7 @@ impl Next {
         if !self.page.live() {
             return None;
         }
-        if !self.page.picks.contains(&row) {
+        if !by_key && !self.page.picks.contains(&row) {
             self.page.clear_picks();
         }
         self.page.cursor = Some(i);

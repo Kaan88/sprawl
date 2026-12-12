@@ -212,7 +212,7 @@ impl Next {
         if let Some(run) = self.page.deleting.run.as_ref() {
             if let Some(other) = &run.other {
                 while let Ok(tx) = other.rx.try_recv() {
-                    let why = self.page.search_mutation_refusal(&other.selection).map(str::to_owned);
+                    let why = self.page.search_commit_refusal(&other.selection, &other.places).map(str::to_owned);
                     let _ = tx.send(why);
                 }
             }

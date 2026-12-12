@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use sprawl_core::compact::{CompactIndex, SortBy};
@@ -91,12 +91,28 @@ pub(crate) struct Gone {
 pub(crate) fn gone_ranges(places: &[Arc<Place>], paths: &[PathBuf]) -> Vec<Gone> {
     places.iter().filter(|place| !place.scan).filter_map(|place| {
         let ranges: Vec<_> = paths.iter().filter_map(|path| {
-            let range = sp::covered(&place.ix, &sp::norm(path))?;
-            // A folded lookup can find another name inside a case-sensitive directory.
-            (range.start != 0 && place.ix.path_of(range.start) == *path).then_some(range)
+            gone_range(&place.ix, path)
         }).collect();
         (!ranges.is_empty()).then(|| Gone { ix: place.ix.clone(), ranges })
     }).collect()
+}
+
+fn gone_range(ix: &CompactIndex, path: &Path) -> Option<std::ops::Range<u32>> {
+    if ix.root_path().starts_with(path) {
+        return ix.subtree(0);
+    }
+    let rel = path.strip_prefix(ix.root_path()).ok()?;
+    let mut id = 0;
+    for name in rel.iter() {
+        let mut child = id + 1;
+        loop {
+            if child as usize >= ix.len() || ix.parent(child) != Some(id) { return None; }
+            if std::ffi::OsStr::new(&*ix.name(child)) == name { break; }
+            child = ix.subtree(child)?.end;
+        }
+        id = child;
+    }
+    ix.subtree(id)
 }
 
 impl Place {
@@ -233,6 +249,8 @@ pub struct Hits {
     /// (place, item) in the sort order: the scan's matches all, the other places' at most the
     /// Search tab's cap (`searchMaxHits`).
     pub rows: Vec<(u32, u32)>,
+    /// Cached only if a mutation asks for row membership. Published rows are immutable.
+    pub(crate) listed: OnceLock<std::collections::HashSet<(u32, u32)>>,
     /// The rows listed: files, folders, and the files' bytes (1.0.16's count line counts these).
     pub files: u64,
     pub folders: u64,
@@ -250,6 +268,9 @@ pub struct Hits {
 }
 
 impl Hits {
+    pub(crate) fn listed(&self) -> &std::collections::HashSet<(u32, u32)> {
+        self.listed.get_or_init(|| self.rows.iter().copied().collect())
+    }
     /// The rows listed.
     pub fn total(&self) -> u64 {
         self.files + self.folders
@@ -515,6 +536,25 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l1_gone_ranges_follow_exact_case_and_depth_beyond_the_display_cap() {
+        let mut names = vec![("Foo", 0, 0, true), ("foo", 0, 0, true)];
+        for parent in 2..262 {
+            names.push(("d", parent, 0, true));
+        }
+        names.push(("leaf.bin", 262, 1, false));
+        names.push(("sibling.bin", 2, 1, false));
+        let mut tree = crate::listing::tests::tree_of(&names);
+        tree.root_path = r"C:\fixture".into();
+        let ix = CompactIndex::build(&tree);
+        let path = tree.root_path.join("foo").join(["d"; 260].join("\\"));
+        let range = gone_range(&ix, &path).expect("exact lowercase root and deep directory");
+        assert_eq!(range.len(), 2);
+        assert_eq!(ix.path_of(range.start), path);
+        assert_eq!(ix.name(range.end - 1), "leaf.bin");
+        assert!(gone_range(&ix, &tree.root_path.join("FOO")).is_none(), "keep ambiguous case spellings");
+    }
 
     #[test]
     fn a_startup_folder_keeps_the_stamp_taken_while_reading_it() {

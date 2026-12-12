@@ -247,6 +247,8 @@ pub struct Outcome {
     /// Bytes sent to the Recycle Bin (freed only when the bin is emptied), and their files.
     pub recycled: u64,
     pub recycled_files: u64,
+    /// Names changed by a checked manual Delete, including empty folders and zero-byte files.
+    pub removed: Vec<PathBuf>,
     /// A tool finished without a problem, but what it saved couldn't be measured (its folder
     /// couldn't be read completely before or after): nothing is credited, and it isn't a failure.
     pub saving_unknown: bool,
@@ -941,11 +943,14 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Res
     run_bound(path, action, spare, bin, stop, ctx, None, None, progress)
 }
 
-/// A refusal checked against the exact opened root before a reviewed Delete may change it.
-pub type OpenedCheck = dyn Fn(&Path, &std::fs::File) -> Option<String> + Send + Sync;
+/// A checked Delete can revalidate its selection at the root and its protections at each change.
+#[derive(Clone, Copy)]
+pub enum DeleteStep { Root, Change }
+
+pub type OpenedCheck<'a> = dyn FnMut(&Path, &std::fs::File, DeleteStep) -> Option<String> + 'a;
 
 #[allow(clippy::too_many_arguments)]
-pub fn remove_ctx_checked(path: &Path, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, check: &OpenedCheck, progress: &mut dyn FnMut(u64)) -> Outcome {
+pub fn remove_ctx_checked(path: &Path, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, check: &mut OpenedCheck<'_>, progress: &mut dyn FnMut(u64)) -> Outcome {
     run_bound(path, &Action::Remove, spare, bin, stop, ctx, None, Some(check), progress)
 }
 
@@ -961,7 +966,7 @@ fn shown_refusal(action: &Action, shown: Option<&Shown>) -> Option<&'static str>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, root_check: Option<&OpenedCheck>, progress: &mut dyn FnMut(u64)) -> Outcome {
+fn run_bound(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, check: Option<&mut OpenedCheck<'_>>, progress: &mut dyn FnMut(u64)) -> Outcome {
     let mut o = Outcome::default();
     if let Some(why) = shown_refusal(action, shown) {
         o.problem(path, why);
@@ -1078,7 +1083,7 @@ fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut R
                 o.problem(path, "left alone: not the copies Sprawl found")
             }
         }
-        _ => tree(path, action, spare, bin.as_deref_mut(), stop, ctx, root_check, &mut o, progress),
+        _ => tree(path, action, spare, bin, stop, ctx, check, &mut o, progress),
     }
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
@@ -2153,7 +2158,7 @@ fn arrived(p: &Path, listed: Option<&Listed>, stop: &AtomicBool, o: &mut Outcome
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, root_check: Option<&OpenedCheck>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
+fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, mut check: Option<&mut OpenedCheck<'_>>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) {
     if stop.load(Ordering::Relaxed) {
         o.stopped = true;
         return;
@@ -2185,8 +2190,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         Ok(x) => x,
         Err(e) => return o.problem(path, e),
     };
-    if let Some(check) = root_check {
-        if let Some(why) = win::check_opened(&h, |file| check(path, file)) {
+    let checked = check.is_some();
+    if let Some(check) = check.as_deref_mut() {
+        if let Some(why) = win::check_opened(&h, |file| check(path, file, DeleteStep::Root)) {
             return o.problem(path, format!("not deleted, {why}"));
         }
         if stop.load(Ordering::Relaxed) {
@@ -2249,9 +2255,22 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 // a file to the bin
                 (Ok(_), Some(b)) => {
                     ctx.before_ours(parent, parent_now(), ft);
-                    if let Err(why) = recycle_one(path, &h, info.size, 1, b, o, progress) {
+                    let mut before_move = || {
+                        if let Some(check) = check.as_deref_mut() {
+                            if let Some(why) = win::check_opened(&h, |file| check(path, file, DeleteStep::Change)) {
+                                return Err(why);
+                            }
+                            let current = win::info(&h).map_err(|err| err.to_string())?;
+                            if stop.load(Ordering::Relaxed) || current.newest != info.newest || current.size != info.size {
+                                return Err("the item changed or the Delete was stopped".into());
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Err(why) = recycle_checked(path, &h, info.size, 1, b, o, progress, &mut before_move) {
                         o.problem(path, why);
                     } else {
+                        if checked { o.removed.push(path.to_path_buf()); }
                         if root_took { o.took(path, spare); }
                         ctx.took_a_name(&info);
                         ctx.changed_by_us(parent, parent_now());
@@ -2259,7 +2278,12 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 (Ok(_), None) => {
                     ctx.before_ours(parent, parent_now(), ft);
+                    if !allow_change(&mut check, path, &h, o) { return; }
+                    if checked && !win::info(&h).is_ok_and(|now| now.newest == info.newest && now.size == info.size) {
+                        return o.problem(path, "the item changed while Sprawl checked it");
+                    }
                     if delete_one(path, &h, &info, o, progress) {
+                        if checked { o.removed.push(path.to_path_buf()); }
                         if root_took { o.took(path, spare); }
                         // a delete is done when its handle closes: only then is the folder's time new
                         drop(h);
@@ -2276,6 +2300,11 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     // a cloud or offline folder is not listed: listing it can download it
     if info.attrs & crate::dupes::NOT_LOCAL != 0 {
         return o.problem(path, "left alone: a cloud or offline folder");
+    }
+    if checked && bin.is_some() {
+        // Windows cannot make enumerating a directory and renaming it to the bin atomic.
+        // Falling back to files on a refused folder could remove more than the old operation.
+        return o.problem(path, "Sprawl can't safely move this folder to the Recycle Bin from a search result. Scan the folder first");
     }
     // to the bin: the whole folder when nothing in it must stay. One move, one record that
     // Explorer can put back; 1.0 recycled every file alone, flushing a record for each and
@@ -2389,6 +2418,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             // a folder taken as new that is left now: counted only if it, or something in it, went
             let owed_here = owed.take_if(|(at, _)| *at == stack.len());
             if f.remove {
+                if !allow_change(&mut check, &f.path, &f.h, o) { continue; }
                 match stack.last() {
                     Some(t) => ctx.before_ours(&t.path, now_of(&t.h), ft),
                     None => ctx.before_ours(parent, parent_now(), ft),
@@ -2402,6 +2432,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 let (fpath, _) = (f.path, drop(f.h));
                 if gone.is_ok() {
+                    if checked { o.removed.push(fpath.clone()); }
                     if let Some((_, p)) = owed_here {
                         o.took(&p, spare);
                     }
@@ -2434,13 +2465,23 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             o.kept(keep);
             continue;
         }
-        let (h, info) = match win::open(&k) {
+        let (h, mut info) = match win::open(&k) {
             Ok(x) => x,
             Err(e) => {
                 o.problem(&k, e);
                 continue;
             }
         };
+        if checked {
+            if !allow_change(&mut check, &k, &h, o) { continue; }
+            info = match win::info(&h) {
+                Ok(info) => info,
+                Err(e) => {
+                    o.problem(&k, e);
+                    continue;
+                }
+            };
+        }
         if let Some(slot) = top.listed.as_mut().and_then(|l| l.get_mut(&name_key(&k))) {
             *slot = Some(Opened::of(&info));
         }
@@ -2559,6 +2600,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 (Ok(_), None) => delete_one(&k, &h, &info, o, progress),
             };
             if gone {
+                if checked { o.removed.push(k.clone()); }
                 settle(&mut owed, o, spare);
                 if took_here { o.took(&k, spare); }
                 drop(h);
@@ -2568,6 +2610,14 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         }
     }
+}
+
+fn allow_change(check: &mut Option<&mut OpenedCheck<'_>>, path: &Path, handle: &win::Handle, out: &mut Outcome) -> bool {
+    if let Some(why) = check.as_deref_mut().and_then(|check| win::check_opened(handle, |file| check(path, file, DeleteStep::Change))) {
+        out.problem(path, format!("not deleted, {why}"));
+        return false;
+    }
+    true
 }
 
 /// Something went inside the folder taken as new that `owed` holds: it is counted as taken now.
@@ -2809,6 +2859,11 @@ impl std::fmt::Display for Moved {
 /// Move one opened item (a file, or a folder with everything in it) into `bin`, with the bin's
 /// record beside it so Explorer can put it back.
 fn recycle_one(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Result<crate::recycle::Bin, String>, o: &mut Outcome, progress: &mut dyn FnMut(u64)) -> Result<(), Moved> {
+    recycle_checked(p, h, bytes, files, bin, o, progress, &mut || Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recycle_checked(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Result<crate::recycle::Bin, String>, o: &mut Outcome, progress: &mut dyn FnMut(u64), before_move: &mut dyn FnMut() -> Result<(), String>) -> Result<(), Moved> {
     let b = match bin {
         Ok(b) => b,
         Err(why) => return Err(Moved::Held(format!("not sent to the Recycle Bin, {why}; left as it is"))),
@@ -2834,6 +2889,10 @@ fn recycle_one(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Resu
         if let Err(e) = record_file.write_all(&crate::recycle::record(p, bytes, now)).and_then(|_| record_file.sync_all()) {
             let _ = win::delete_file(&record_file);
             return Err(Moved::Held(format!("not sent to the Recycle Bin, its record couldn't be saved ({e}); left as it is")));
+        }
+        if let Err(why) = before_move() {
+            let _ = win::delete_file(&record_file);
+            return Err(Moved::Held(why));
         }
         return match win::rename(h, &to) {
             Ok(()) => {

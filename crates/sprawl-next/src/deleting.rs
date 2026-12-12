@@ -469,7 +469,8 @@ impl Deleting {
         let areas = review.paths().map(PathBuf::from).collect();
         let permanent = review.permanent;
         let (fresh, requests) = mpsc::channel();
-        let other = search_delete::Freshness { selection: review.selection.clone(), rx: requests, areas };
+        let places_in_selection: std::collections::BTreeSet<_> = review.selection.rows.iter().map(|&(place, _)| place).collect();
+        let other = search_delete::Freshness { selection: review.selection.clone(), places: places_in_selection.into_iter().collect(), rx: requests, areas };
         self.spawn_run(scene, permanent, count, total, Some(other), move |work, progress| review.run(work, fresh, &places, progress));
     }
 

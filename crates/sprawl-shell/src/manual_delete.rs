@@ -358,6 +358,8 @@ pub struct Finished {
     pub results: Vec<(PathBuf, Option<Tree>)>,
     pub notes: Vec<String>,
     pub touched: Vec<PathBuf>,
+    /// Exact changed names from the checked Delete. A partial removal may leave its root.
+    pub removed: Vec<PathBuf>,
     pub took_new: u64,
     pub late: Late,
 }
@@ -375,7 +377,7 @@ pub fn run(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: 
 
 /// Run the manual Delete with an additional check on the handle the engine will act on.
 #[allow(clippy::too_many_arguments)]
-pub fn run_with_opened_check(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: Vec<PathBuf>, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, opened: Option<&sprawl_advisor::clean::OpenedCheck>, progress: &mut dyn FnMut(u64)) -> Finished {
+pub fn run_with_opened_check(paths: Vec<PathBuf>, permanent: bool, basis: DeleteBasis, confirmed: Vec<PathBuf>, skipped_at_confirmation: Vec<PathBuf>, stop: &AtomicBool, fx: &dyn Effects, mut opened: Option<&mut sprawl_advisor::clean::OpenedCheck<'_>>, progress: &mut dyn FnMut(u64)) -> Finished {
     use sprawl_advisor::clean::{self, Action, Spare};
     let DeleteBasis { since, seen, total: _, precheck, more, warned, take } = basis;
     // what the question listed by name goes too
@@ -429,7 +431,7 @@ pub fn run_with_opened_check(paths: Vec<PathBuf>, permanent: bool, basis: Delete
                 progress(before + n);
             }
         };
-        let outcome = if let Some(check) = opened {
+        let outcome = if let Some(check) = opened.as_deref_mut() {
             clean::remove_ctx_checked(&path, &spare, bin.as_mut(), stop, &mut ctx, check, &mut item_progress)
         } else {
             clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), stop, &mut ctx, &mut item_progress)
@@ -455,7 +457,10 @@ pub fn run_with_opened_check(paths: Vec<PathBuf>, permanent: bool, basis: Delete
         }
         if more {
             // not in the scan on screen: nothing to read back into it
-            f.touched.push(path);
+            if opened.is_none() || !outcome.removed.is_empty() {
+                f.touched.push(path);
+                f.removed.extend(outcome.removed);
+            }
         } else if let Some(now) = fx.read_now(&path) {
             f.results.push((path, now));
         } else {
