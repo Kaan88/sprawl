@@ -1273,7 +1273,7 @@ mod tests {
     use super::*;
 
     /// A temporary folder for one test, removed when the test ends, even when it fails.
-    pub(super) struct Temp(PathBuf);
+    pub(super) struct Temp(PathBuf, crate::fixtures::Cleanup);
 
     impl Temp {
         pub(super) fn join(&self, p: impl AsRef<Path>) -> PathBuf {
@@ -1284,18 +1284,14 @@ mod tests {
     impl std::ops::Deref for Temp {
         type Target = Path;
         fn deref(&self) -> &Path {
+            let _ = &self.1;
             &self.0
         }
     }
 
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     pub(super) fn temp(name: &str) -> Temp {
-        Temp(crate::fixtures::dir(&format!("sprawl-overwrite-{name}")))
+        { let (path, cleanup) = crate::fixtures::dir(&format!("sprawl-overwrite-{name}")); Temp(path, cleanup) }
     }
 
     fn zeros(dir: &Path) -> usize {

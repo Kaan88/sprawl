@@ -959,6 +959,7 @@ mod tests {
     fn a_stored_pack_loses_only_its_refused_cleaner() {
         env();
         let d = std::env::temp_dir().join(format!("sprawl-comm-{}", std::process::id()));
+        let _cleanup_d = crate::fixtures::Cleanup(d.clone());
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let one = |id: &str, path: &str| format!("[[cleaner]]\nid = '{id}'\nname = 'A'\n[[cleaner.part]]\nid = 'k1'\ntitle = 'Cache'\nrisk = 'amber'\npaths = ['{path}']\nwhy = 'w'\n");

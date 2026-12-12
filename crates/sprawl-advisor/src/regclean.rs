@@ -2326,8 +2326,9 @@ mod tests {
 
     fn test_dir() -> TestDir {
         let d = std::env::temp_dir().join(format!("sprawl-regbackup-{}", crate::store::nonce()));
-        std::fs::create_dir_all(&d).unwrap();
-        TestDir(d)
+        let dir = TestDir(d);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        dir
     }
 
     /// Open a key of any kind, links included, as the link itself.

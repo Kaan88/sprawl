@@ -1340,17 +1340,18 @@ mod tests {
         assert!(chat_config(Path::new("s.exe"), Path::new("t"), Path::new("o"), "m", true).contains("--web"));
     }
 
-    fn bridge_fixture() -> (PathBuf, Tree) {
+    fn bridge_fixture() -> (PathBuf, Tree, crate::fixtures::Cleanup) {
         let dir = std::env::temp_dir().join(format!("sprawl-bridge-{}", crate::store::nonce()));
+        let cleanup = crate::fixtures::Cleanup(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lib.rs"), b"// test fixture").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
-        (dir, tree)
+        (dir, tree, cleanup)
     }
 
     #[test]
     fn bridge_answers() {
-        let (dir, tree) = bridge_fixture();
+        let (dir, tree, _cleanup) = bridge_fixture();
         let facts = Facts::from_apps(Vec::new());
         let mut shown = None;
         let root = tree.path_of(sprawl_core::ROOT).display().to_string();
@@ -1400,7 +1401,7 @@ mod tests {
 
     #[test]
     fn elevated_app_reads_only_the_screen_for_a_client_that_isnt() {
-        let (dir, tree) = bridge_fixture();
+        let (dir, tree, _cleanup) = bridge_fixture();
         let root = tree.path_of(sprawl_core::ROOT).display().to_string();
         let app = crate::facts::App { name: "Here".into(), publisher: None, kind: crate::facts::AppKind::Installed, locations: vec![PathBuf::from(&root)], last_used: Some((std::time::SystemTime::now(), crate::facts::UsedFrom::Prefetch)), how_to_remove: String::new() };
         let away = crate::facts::App { name: "Elsewhere app".into(), locations: vec![PathBuf::from(r"Q:\Programs\Away")], ..app.clone() };

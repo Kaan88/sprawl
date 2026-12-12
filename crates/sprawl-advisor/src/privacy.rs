@@ -648,8 +648,8 @@ pub(crate) mod tests {
 
     /// A fake AppData with Chrome (two profiles and a guest), Edge with no history, Firefox
     /// (a profile named in profiles.ini, and one without prefs.js), each with what must stay.
-    pub(crate) fn fixture(tag: &str) -> (PathBuf, Places) {
-        let base = crate::fixtures::dir(&format!("sprawl-privacy-{tag}"));
+    pub(crate) fn fixture(tag: &str) -> (PathBuf, Places, crate::fixtures::Cleanup) {
+        let (base, cleanup) = crate::fixtures::dir(&format!("sprawl-privacy-{tag}"));
         let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let chrome = places.local.join(r"Google\Chrome\User Data");
         std::fs::create_dir_all(&chrome).unwrap();
@@ -676,12 +676,12 @@ pub(crate) mod tests {
         }
         // a folder in Profiles that isn't a profile (no prefs.js)
         write(&ff.join(r"Profiles\leftover\cookies.sqlite"), 100);
-        (base, places)
+        (base, places, cleanup)
     }
 
     #[test]
     fn profiles_are_found_by_name_and_only_real_ones() {
-        let (base, places) = fixture("find");
+        let (base, places, _cleanup) = fixture("find");
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
         let found = find_in(&tree, &places);
         let mut titles: Vec<&str> = found.iter().map(|f| f.title.as_str()).collect();
@@ -719,7 +719,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sealed_privacy_leaves_editable_parts_out_without_opening_databases() {
-        let (base, places) = fixture("no-row-reads");
+        let (base, places, _cleanup) = fixture("no-row-reads");
         let editable = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release\formhistory.sqlite");
         std::fs::remove_file(&editable).unwrap();
         {
@@ -747,7 +747,7 @@ pub(crate) mod tests {
 
     #[test]
     fn privacy_catalogue_and_backup_evidence_use_the_supplied_places() {
-        let (base, places) = fixture("privacy-metadata");
+        let (base, places, _cleanup) = fixture("privacy-metadata");
         let defs = catalogue_for(&places);
         for (def, browser) in defs.iter().zip(BROWSERS) {
             let expected = places.profiles(browser);
@@ -838,7 +838,7 @@ pub(crate) mod tests {
                 texts.extend([p.title.clone(), p.cost.clone(), p.why.clone()]);
             }
         }
-        let (base, places) = fixture("words");
+        let (base, places, _cleanup) = fixture("words");
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
         for f in find_in(&tree, &places) {
             texts.push(f.title.clone());
@@ -906,7 +906,7 @@ pub(crate) mod tests {
 
     #[test]
     fn profile_names_come_from_the_browser() {
-        let (base, places) = fixture("names");
+        let (base, places, _cleanup) = fixture("names");
         let chrome = profile_names(&BROWSERS[0], &places);
         assert_eq!(chrome.get("default").map(String::as_str), Some("Person 1"));
         assert_eq!(chrome.get("profile 2").map(String::as_str), Some("Work"));
@@ -950,7 +950,7 @@ pub(crate) mod tests {
     /// after the set was read): the whole set is held, nothing marked or deleted.
     #[test]
     fn a_journal_written_during_the_checks_holds_the_set() {
-        let (base, places) = fixture("journal-late");
+        let (base, places, _cleanup) = fixture("journal-late");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         let journal = prof.join(r"Network\Cookies-journal");
@@ -971,7 +971,7 @@ pub(crate) mod tests {
     /// doesn't offer the set. The set never grows to take it.
     #[test]
     fn a_declared_file_made_during_the_checks_holds_the_set() {
-        let (base, places) = fixture("shortcuts-late");
+        let (base, places, _cleanup) = fixture("shortcuts-late");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let shortcuts = prof.join("Shortcuts");
         std::fs::remove_file(&shortcuts).unwrap();
@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
     /// offer it.
     #[test]
     fn an_orphan_side_file_of_a_declared_file_holds_the_set() {
-        let (base, places) = fixture("shortcuts-wal");
+        let (base, places, _cleanup) = fixture("shortcuts-wal");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         std::fs::remove_file(prof.join("Shortcuts")).unwrap();
         write(&prof.join("Shortcuts-wal"), 8);
@@ -1017,7 +1017,7 @@ pub(crate) mod tests {
     /// showed (a log written since, one gone) is held whole; exactly those, it goes.
     #[test]
     fn a_set_runs_only_on_the_files_its_review_showed() {
-        let (base, places) = fixture("shown");
+        let (base, places, _cleanup) = fixture("shown");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         let shown = vec![prof.join(r"Network\Cookies"), prof.join(r"Network\Cookies-journal")];
@@ -1042,7 +1042,7 @@ pub(crate) mod tests {
     /// The set goes whole: the database and its side files, nothing else of the profile.
     #[test]
     fn a_set_goes_together() {
-        let (base, places) = fixture("set");
+        let (base, places, _cleanup) = fixture("set");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         // a side file the scan didn't see goes with it too
@@ -1076,7 +1076,7 @@ pub(crate) mod tests {
     /// or (when it says nothing) by opening each file alone.
     #[test]
     fn a_locked_member_holds_the_whole_set() {
-        let (base, places) = fixture("locked");
+        let (base, places, _cleanup) = fixture("locked");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         let all = [prof.join(r"Network\Cookies"), prof.join(r"Network\Cookies-journal")];
@@ -1105,7 +1105,7 @@ pub(crate) mod tests {
     /// file that isn't the part's, and a link above it.
     #[test]
     fn a_set_waits_for_its_browser_and_its_checks() {
-        let (base, places) = fixture("wait");
+        let (base, places, _cleanup) = fixture("wait");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let cookies = vec![prof.join(r"Network\Cookies")];
         let stays = |o: &Outcome| prof.join(r"Network\Cookies").exists() && prof.join(r"Network\Cookies-journal").exists() && o.files == 0 && o.freed == 0;
@@ -1154,7 +1154,7 @@ pub(crate) mod tests {
     /// The preview is the set the run would take: every file, by name and size; nothing goes.
     #[test]
     fn the_preview_lists_the_exact_files() {
-        let (base, places) = fixture("preview");
+        let (base, places, _cleanup) = fixture("preview");
         let prof = places.local.join(r"Google\Chrome\User Data\Default");
         let p = part("privacy.chrome/history").unwrap();
         let files: Vec<PathBuf> = ["History", "Visited Links", "Top Sites", "Shortcuts"].iter().map(|f| prof.join(f)).collect();
@@ -1179,7 +1179,7 @@ pub(crate) mod tests {
     /// part's own, sizes as the scan has them. Nothing from a model or a pack gets through.
     #[test]
     fn only_sprawls_own_sets_pass_the_checks() {
-        let (base, places) = fixture("check");
+        let (base, places, _cleanup) = fixture("check");
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
         let never = crate::safety::Never::default_list();
         let home = Some(base.as_path());
@@ -1229,7 +1229,7 @@ pub(crate) mod tests {
     /// on, its parts come in a list of their own, never among what frees space.
     #[test]
     fn the_setting_off_shows_nothing() {
-        let (base, places) = fixture("flag");
+        let (base, places, _cleanup) = fixture("flag");
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
         let facts = crate::facts::Facts::from_apps(Vec::new());
         let packs = [crate::RulePack::builtin()];

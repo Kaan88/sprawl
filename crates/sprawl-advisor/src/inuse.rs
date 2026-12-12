@@ -97,6 +97,7 @@ mod disk_tests {
     #[test]
     fn incomplete_walk_never_means_no_open_files() {
         let root = std::env::temp_dir().join(format!("sprawl-inuse-complete-{}", std::process::id()));
+        let _cleanup_root = crate::fixtures::Cleanup(root.clone());
         std::fs::create_dir_all(&root).unwrap();
         for name in ["one", "two"] { std::fs::write(root.join(name), b"fixture").unwrap(); }
         assert!(!files_on_disk(&root, 1).complete);
@@ -214,6 +215,7 @@ mod tests {
     #[test]
     fn open_file_is_reported() {
         let p = std::env::temp_dir().join(format!("sprawl-inuse-{}.txt", std::process::id()));
+        let _cleanup_p = crate::fixtures::Cleanup(p.clone());
         std::fs::write(&p, b"x").unwrap();
         assert!(in_use(&[p.clone()]).unwrap().is_empty(), "nobody has it open");
         let _keep = std::fs::File::open(&p).unwrap();

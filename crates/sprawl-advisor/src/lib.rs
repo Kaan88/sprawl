@@ -502,12 +502,23 @@ fn checked_privacy(out: &mut Advice, tree: &Tree, never: &safety::Never, places:
 /// says" checks find nothing.
 #[cfg(test)]
 pub(crate) mod fixtures {
+    /// Removes a test-owned folder even if its test unwinds.
+    pub(crate) struct Cleanup(pub(crate) std::path::PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A fresh folder named `<tag>-<pid>` under temp_dir(), by its long path.
-    pub(crate) fn dir(tag: &str) -> std::path::PathBuf {
+    pub(crate) fn dir(tag: &str) -> (std::path::PathBuf, Cleanup) {
         let base = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let cleanup = Cleanup(base.clone());
         std::fs::create_dir_all(&base).unwrap();
-        sprawl_core::canonical_root(&base)
+        (sprawl_core::canonical_root(&base), cleanup)
     }
 }
 
@@ -520,7 +531,7 @@ mod tests {
     /// for each (the watch answers them with nothing, so this test reads none).
     #[test]
     fn a_sealed_analysis_reads_nothing_of_the_machine() {
-        let dir = fixtures::dir("sprawl-sealed-analysis");
+        let (dir, _cleanup) = fixtures::dir("sprawl-sealed-analysis");
         std::fs::create_dir_all(dir.join("Cache")).unwrap();
         std::fs::write(dir.join(r"Cache\data"), [1u8; 4096]).unwrap();
         // two copies the scan alone shows (sized, nothing written): a finding every analysis
@@ -547,6 +558,7 @@ mod tests {
     #[test]
     fn local_writes_replace_the_name_never_what_it_links_to() {
         let base = std::env::temp_dir().join(format!("sprawl-write-local-{}", store::nonce()));
+        let _cleanup_base = crate::fixtures::Cleanup(base.clone());
         std::fs::create_dir_all(&base).unwrap();
         let other = base.join("other.txt");
         std::fs::write(&other, b"keep me").unwrap();
@@ -566,14 +578,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn temp_tree(tag: &str) -> (PathBuf, Tree) {
-        let dir = fixtures::dir(&format!("dt-adv-{tag}"));
+    fn temp_tree(tag: &str) -> (PathBuf, Tree, crate::fixtures::Cleanup) {
+        let (dir, cleanup) = fixtures::dir(&format!("dt-adv-{tag}"));
         std::fs::create_dir_all(dir.join("cache").join("deep")).unwrap();
         std::fs::create_dir_all(dir.join("keep")).unwrap();
         std::fs::write(dir.join("cache").join("deep").join("blob.bin"), vec![7u8; 300_000]).unwrap();
         std::fs::write(dir.join("keep").join("doc.txt"), b"mine").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
-        (dir, tree)
+        (dir, tree, cleanup)
     }
 
     fn pack(dir: &Path, remedy: &str) -> RulePack {
@@ -586,7 +598,7 @@ mod tests {
 
     #[test]
     fn rules_find_and_safety_passes() {
-        let (dir, tree) = temp_tree("ok");
+        let (dir, tree, _cleanup) = temp_tree("ok");
         let (ok, held) = advise(&tree, &[pack(&dir, "delete")]);
         assert!(held.is_empty(), "{held:?}");
         assert_eq!(ok.len(), 1);
@@ -600,7 +612,7 @@ mod tests {
 
     #[test]
     fn safety_holds_back_bad_findings() {
-        let (dir, tree) = temp_tree("bad");
+        let (dir, tree, _cleanup) = temp_tree("bad");
         let never = safety::Never::default_list();
         let (ok, _) = advise(&tree, &[pack(&dir, "delete")]);
         let good = ok[0].clone();
@@ -722,7 +734,7 @@ mod tests {
 
     #[test]
     fn folders_only_keeps_totals() {
-        let (dir, tree) = temp_tree("fo");
+        let (dir, tree, _cleanup) = temp_tree("fo");
         let fo = snapshot::folders_only(&tree);
         assert!(fo.nodes.iter().all(|n| n.is_dir || n.name == snapshot::FILES_HERE));
         assert_eq!(fo.nodes[ROOT].size, tree.nodes[ROOT].size);

@@ -178,6 +178,7 @@ mod tests {
     #[test]
     fn one_answers_creation_times() {
         let dir = std::env::temp_dir().join(format!("sprawl-born-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup(dir.clone());
         std::fs::create_dir_all(dir.join("skipped")).unwrap();
         std::fs::write(dir.join("kept.txt"), b"x").unwrap();
         std::fs::write(dir.join("skipped").join("secret.txt"), b"x").unwrap();
@@ -219,6 +220,7 @@ mod tests {
     #[test]
     fn a_refused_open_is_not_said_to_be_gone() {
         let dir = std::env::temp_dir().join(format!("sprawl-born-refused-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // a name Sprawl's plain-name check refuses (a trailing dot): not "the item is gone"
@@ -249,6 +251,7 @@ mod tests {
     #[test]
     fn each_reason_has_its_own_line() {
         let dir = std::env::temp_dir().join(format!("sprawl-born-lines-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let long = format!("{}.txt", "\u{4e2d}".repeat(100));

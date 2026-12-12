@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn archives_already_extracted() {
-        let dir = crate::fixtures::dir("sprawl-kinds");
+        let (dir, _cleanup) = crate::fixtures::dir("sprawl-kinds");
         std::fs::create_dir_all(dir.join(r"mod\textures")).unwrap();
         std::fs::create_dir_all(dir.join(r"pack\pack")).unwrap();
         std::fs::create_dir_all(dir.join("half")).unwrap();
@@ -330,6 +330,7 @@ mod tests {
     #[test]
     fn not_zips_and_broken_ones() {
         let dir = std::env::temp_dir().join(format!("sprawl-kinds-bad-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("a.zip"), b"PK not really").unwrap();
         assert_eq!(zip_files(&dir.join("a.zip")), None);

@@ -26,7 +26,7 @@ fn ago(s: u64) -> SystemTime {
 /// clear is saved as before.
 #[test]
 fn a_save_on_its_way_when_history_is_cleared_publishes_nothing() {
-    let (dir, base) = scratch("clear-race");
+    let (dir, base, _cleanup) = scratch("clear-race");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(600), false).save(&base, u64::MAX).unwrap();
     let counted = count(&base).unwrap();
@@ -70,7 +70,7 @@ fn a_save_on_its_way_when_history_is_cleared_publishes_nothing() {
 /// publishes nothing: the saved switch is read again under the store lock.
 #[test]
 fn a_save_on_its_way_when_history_is_switched_off_publishes_nothing() {
-    let (dir, base) = scratch("off-race");
+    let (dir, base, _cleanup) = scratch("off-race");
     let a = dir.join("a").display().to_string();
     let policy = Retention { enabled: true, cap_mb: 1024, full_per_root: KEEP_FULL };
     let on = AtomicBool::new(true);
@@ -113,7 +113,7 @@ fn a_save_on_its_way_when_history_is_switched_off_publishes_nothing() {
 /// damaged snapshot.
 #[test]
 fn a_clear_deletes_what_its_count_showed_while_another_window_saves_and_reads() {
-    let (dir, base) = scratch("clear-two-windows");
+    let (dir, base, _cleanup) = scratch("clear-two-windows");
     let (a, b, c) = (dir.join("a").display().to_string(), dir.join("b").display().to_string(), dir.join("c").display().to_string());
     for i in 0..3 {
         prepare(&round(&a, i), ago(3600 - 60 * i), false).save(&base, u64::MAX).unwrap();
@@ -169,7 +169,7 @@ fn a_clear_deletes_what_its_count_showed_while_another_window_saves_and_reads() 
 /// file loose in the snapshots folder, and never anything through a junction to elsewhere.
 #[test]
 fn a_clear_deletes_only_sprawls_own_snapshots() {
-    let (dir, base) = scratch("clear-only-own");
+    let (dir, base, _cleanup) = scratch("clear-only-own");
     let a = dir.join("a").display().to_string();
     let b = dir.join("b").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
@@ -219,7 +219,7 @@ fn a_clear_deletes_only_sprawls_own_snapshots() {
 /// that can't write it deletes nothing.
 #[test]
 fn a_clear_that_cannot_mark_itself_deletes_nothing() {
-    let (dir, base) = scratch("clear-unmarked");
+    let (dir, base, _cleanup) = scratch("clear-unmarked");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(600), false).save(&base, u64::MAX).unwrap();
     // a folder with something in it where the mark goes: the mark can't replace it
@@ -237,7 +237,7 @@ fn a_clear_that_cannot_mark_itself_deletes_nothing() {
 /// deleted, and the Clear says so truly.
 #[test]
 fn a_mark_that_fails_once_is_not_tried_again() {
-    let (dir, base) = scratch("clear-mark-once");
+    let (dir, base, _cleanup) = scratch("clear-mark-once");
     for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
         let root = dir.join(name).display().to_string();
         prepare(&round(&root, i as u64), ago(600), false).save(&base, u64::MAX).unwrap();
@@ -258,7 +258,7 @@ fn a_mark_that_fails_once_is_not_tried_again() {
 /// A mark ahead of the clock (the clock was set back since the clear) doesn't stop saves.
 #[test]
 fn a_mark_from_the_future_does_not_stop_history() {
-    let (dir, base) = scratch("clear-future");
+    let (dir, base, _cleanup) = scratch("clear-future");
     let a = dir.join("a").display().to_string();
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join(CLEARED_MARK), (nanos(SystemTime::now()) + 86_400 * 1_000_000_000).to_string()).unwrap();
@@ -282,7 +282,7 @@ fn junction(at: &Path, to: &Path) {
 /// (the link itself, never what it points to) with its mark.
 #[test]
 fn a_mark_that_is_not_a_small_plain_file_does_not_stop_history() {
-    let (dir, base) = scratch("bad-mark");
+    let (dir, base, _cleanup) = scratch("bad-mark");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
     let mark = base.join(CLEARED_MARK);
@@ -325,7 +325,7 @@ fn a_mark_that_is_not_a_small_plain_file_does_not_stop_history() {
 /// throughout fails this one save (said, not dropped quietly), and the next reads it again.
 #[test]
 fn a_mark_in_use_for_a_moment_is_read_again() {
-    let (dir, base) = scratch("busy-mark");
+    let (dir, base, _cleanup) = scratch("busy-mark");
     fs::create_dir_all(&base).unwrap();
     let mark = base.join(CLEARED_MARK);
     let at = SystemTime::now() - Duration::from_secs(600);
@@ -354,7 +354,7 @@ fn a_mark_in_use_for_a_moment_is_read_again() {
 /// after saved.
 #[test]
 fn a_damaged_mark_is_read_by_when_it_was_written() {
-    let (dir, base) = scratch("damaged-mark");
+    let (dir, base, _cleanup) = scratch("damaged-mark");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
     fs::write(base.join(CLEARED_MARK), b"not a number").unwrap();
@@ -371,7 +371,7 @@ fn a_damaged_mark_is_read_by_when_it_was_written() {
 /// still saved.
 #[test]
 fn a_snapshot_rewritten_since_the_count_is_kept_and_a_clear_of_nothing_leaves_no_mark() {
-    let (dir, base) = scratch("rewritten");
+    let (dir, base, _cleanup) = scratch("rewritten");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
     prepare(&round(&a, 1), ago(800), false).save(&base, u64::MAX).unwrap();
@@ -396,7 +396,7 @@ fn a_snapshot_rewritten_since_the_count_is_kept_and_a_clear_of_nothing_leaves_no
 /// A Clear whose every deletion is refused (all in use) leaves the mark as it found it.
 #[test]
 fn a_clear_whose_deletions_all_fail_leaves_the_mark_as_it_was() {
-    let (dir, base) = scratch("all-refused");
+    let (dir, base, _cleanup) = scratch("all-refused");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
     let earlier = nanos(SystemTime::now() - Duration::from_secs(3600)).to_string();
@@ -415,7 +415,7 @@ fn a_clear_whose_deletions_all_fail_leaves_the_mark_as_it_was() {
 /// showed: Clear deletes it once it can.
 #[test]
 fn a_snapshot_unreadable_at_the_count_is_cleared() {
-    let (dir, base) = scratch("unreadable-count");
+    let (dir, base, _cleanup) = scratch("unreadable-count");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
     let e = list(&base).pop().unwrap();
@@ -433,7 +433,7 @@ fn a_snapshot_unreadable_at_the_count_is_cleared() {
 /// one of today, and any other file, stays.
 #[test]
 fn a_clear_sweeps_the_marks_old_staging_file() {
-    let (dir, base) = scratch("mark-staging");
+    let (dir, base, _cleanup) = scratch("mark-staging");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
     let old = base.join("0123abcd-4567-89ef.tmp");
@@ -455,7 +455,7 @@ fn a_clear_sweeps_the_marks_old_staging_file() {
 /// while it ran doesn't turn it away.
 #[test]
 fn a_scan_is_judged_by_when_it_was_accepted() {
-    let (dir, base) = scratch("accepted");
+    let (dir, base, _cleanup) = scratch("accepted");
     let a = dir.join("a").display().to_string();
     let started = ago(120);
     fs::create_dir_all(&base).unwrap();
@@ -496,7 +496,7 @@ fn short_form(p: &Path) -> PathBuf {
 /// snapshots: the Clear deletes what was counted.
 #[test]
 fn a_clear_matches_its_count_whichever_spelling_the_folder_was_given_in() {
-    let (dir, base) = scratch("spelling-of-the-snapshots-folder");
+    let (dir, base, _cleanup) = scratch("spelling-of-the-snapshots-folder");
     let a = dir.join("a").display().to_string();
     let mut spellings: Vec<(String, PathBuf)> = vec![
         ("lower case".into(), PathBuf::from(base.display().to_string().to_lowercase())),

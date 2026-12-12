@@ -164,6 +164,7 @@ mod tests {
         own.forced_from = Some(Remedy::Info);
         assert!(!script(&[&own], r"C:\", SystemTime::now()).contains("Title = 'Old project'"), "recycle-only second-click rows never become permanent script deletes");
         let p = std::env::temp_dir().join(format!("sprawl-export-{}.ps1", std::process::id()));
+        let _cleanup_p = crate::fixtures::Cleanup(p.clone());
         write_script(&p, &s).unwrap();
         let bytes = std::fs::read(&p).unwrap();
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);

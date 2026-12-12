@@ -1290,7 +1290,7 @@ mod keep_store_tests {
         let mut seen = Vec::new();
         refresh_keeps_with(&mut seen, || Ok(saved), |p| Err(std::io::Error::other(sprawl_core::local::NonLocalDrive(p.to_path_buf())))).unwrap();
         assert_eq!(seen, vec![away.to_path_buf()]);
-        let base = crate::fixtures::dir("sprawl-keep-gone");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-keep-gone");
         let gone = base.join("~backup");
         assert_eq!(checked_keep_path(&gone, true, |_| Err(std::io::ErrorKind::NotFound.into())).unwrap(), sprawl_core::local::lexical(&gone).unwrap());
         let _ = std::fs::remove_dir_all(&base);
@@ -1926,6 +1926,7 @@ mod tests {
     #[test]
     fn concurrent_approvals_merge_and_leave_preoccupied_temporary_names_untouched() {
         let root = std::env::temp_dir().join(format!("sprawl-concurrent-approval-{}", std::process::id()));
+        let _cleanup_root = crate::fixtures::Cleanup(root.clone());
         let dir = root.join("new/rules");
         let path = dir.join("local.toml");
         // Normal folder creation is itself performed under pinned existing ancestors.
@@ -1964,6 +1965,7 @@ mod tests {
     fn failed_approval_preserves_rules_and_proposal() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = std::env::temp_dir().join(format!("sprawl-approval-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("local.toml");
         let old = pack_with("remedy = 'info'\npaths = ['C:\\SprawlFixtures\\Product\\cache']");

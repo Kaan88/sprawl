@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn confidence_comes_from_the_signals() {
-        let base = crate::fixtures::dir("sprawl-conf");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-conf");
         let old = base.join("old");
         let fresh = base.join("fresh");
         std::fs::create_dir_all(&old).unwrap();

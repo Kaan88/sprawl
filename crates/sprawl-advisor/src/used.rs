@@ -614,6 +614,7 @@ mod tests {
     #[test]
     fn access_evidence_marks_exclusions_and_budget_as_incomplete() {
         let dir = std::env::temp_dir().join(format!("sprawl-access-evidence-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         std::fs::create_dir_all(dir.join("skipped")).unwrap();
         std::fs::write(dir.join("visible.txt"), b"visible").unwrap();
         std::fs::write(dir.join("skipped/secret.txt"), b"excluded").unwrap();
@@ -653,6 +654,7 @@ mod tests {
     #[test]
     fn one_answers_access_times() {
         let dir = std::env::temp_dir().join(format!("sprawl-accessed-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("kept.txt");
         std::fs::write(&file, b"x").unwrap();
@@ -675,6 +677,7 @@ mod tests {
     #[test]
     fn a_reading_limit_that_ran_out_is_not_a_no() {
         let dir = std::env::temp_dir().join(format!("sprawl-accessed-limit-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, b"x").unwrap();
@@ -715,6 +718,7 @@ mod tests {
     #[test]
     fn a_cut_walk_and_a_partial_walk_are_told_apart() {
         let dir = std::env::temp_dir().join(format!("sprawl-accessed-cut-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("skipped")).unwrap();
         for i in 0..5 {
@@ -836,7 +840,7 @@ mod tests {
     /// Usage is looked up in the app's own folder, never a sibling differing only in case.
     #[test]
     fn a_case_only_sibling_is_never_taken_by_chance() {
-        let dir = crate::fixtures::dir("sprawl-case");
+        let (dir, _cleanup) = crate::fixtures::dir("sprawl-case");
         std::fs::create_dir_all(dir.join("Game")).unwrap();
         let mut tree = sprawl_core::walk::inventory(&dir, &sprawl_core::Progress::new()).unwrap();
         // a case-sensitive folder can hold `game` beside `Game`: made in the tree
@@ -876,6 +880,7 @@ mod tests {
     #[test]
     fn each_reason_for_no_time_has_its_own_count() {
         let dir = std::env::temp_dir().join(format!("sprawl-reasons-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("empty")).unwrap();
         std::fs::write(dir.join("kept.txt"), b"x").unwrap();
