@@ -7,6 +7,7 @@
 //! `sprawl_shell::jobs`, shared with the WinUI front end. Nothing here starts or stops a job:
 //! the pill and its list only show, and a row only switches tabs.
 
+use crate::theme_style::DrawTheme;
 use std::time::Instant;
 
 use mdshared_ui::flyout::{self, Flyout, Outcome, Side};
@@ -151,12 +152,12 @@ impl Activity {
         draw_spinner_at(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, Some(phase));
         let mut right = r.right() - ROW_PAD;
         if !more.is_empty() {
-            right -= p.text_right(Face::Semibold, 12.0, right, cy, &more, pal.text) + 8.0;
+            right -= p.theme_text_right(Face::Semibold, 12.0, right, cy, &more, pal.text) + 8.0;
         }
         // too narrow for the job's words: the spinner and the count, and the list says the rest
         if r.w >= PILL_TEXT_W {
             let x = r.x + ROW_PAD + 14.0 + 8.0;
-            p.text(Face::Ui, 12.0, x, cy, &line, pal.text, (right - x).max(0.0));
+            p.theme_text(Face::Ui, 12.0, x, cy, &line, pal.text, (right - x).max(0.0));
         }
     }
 
@@ -171,15 +172,15 @@ impl Activity {
         }
         let listed = self.tracker.listed();
         // wide enough for the longest row, in 1.0.16's bounds
-        let tab_w = |p: &mut Painter, j: &Job| p.measure(Face::Ui, 12.0, &tab_text(j));
-        let want = listed.iter().map(|j| 2.0 * ROW_PAD + p.measure(Face::Ui, 12.0, &j.what) + ROW_SPREAD + tab_w(p, j)).fold(0.0, f32::max);
+        let tab_w = |p: &mut Painter, j: &Job| p.theme_measure(Face::Ui, 12.0, &tab_text(j));
+        let want = listed.iter().map(|j| 2.0 * ROW_PAD + p.theme_measure(Face::Ui, 12.0, &j.what) + ROW_SPREAD + tab_w(p, j)).fold(0.0, f32::max);
         let w = want.clamp(LIST_MIN_W, LIST_MAX_W);
         let h = TITLE_H + listed.len() as f32 * ROW_H + listed.len().saturating_sub(1) as f32 * ROW_GAP;
         let mut card = Flyout::new(self.pill, (w, h)).side(Side::Below).align(RootAlign::Right);
         card.place_in(window);
         let inner = card.content_rect();
         flyout::draw_card(p, pal, card.rect());
-        p.text(Face::Ui, 12.0, inner.x + ROW_PAD, inner.y + TITLE_H / 2.0 - 2.0, "Running now", pal.faint, inner.w - 2.0 * ROW_PAD);
+        p.theme_text(Face::Ui, 12.0, inner.x + ROW_PAD, inner.y + TITLE_H / 2.0 - 2.0, "Running now", pal.faint, inner.w - 2.0 * ROW_PAD);
         self.rows.clear();
         let mut y = inner.y + TITLE_H;
         let lit = if high_contrast { pal.on } else { pal.hover };
@@ -189,8 +190,8 @@ impl Activity {
                 p.rbox(row, 4.0, lit);
             }
             let tab = tab_text(j);
-            let tab_w = p.text_right(Face::Ui, 12.0, row.right() - ROW_PAD, row.cy(), &tab, pal.faint);
-            p.text(Face::Ui, 12.0, row.x + ROW_PAD, row.cy(), &j.what, pal.text, (row.w - 2.0 * ROW_PAD - ROW_SPREAD - tab_w).max(0.0));
+            let tab_w = p.theme_text_right(Face::Ui, 12.0, row.right() - ROW_PAD, row.cy(), &tab, pal.faint);
+            p.theme_text(Face::Ui, 12.0, row.x + ROW_PAD, row.cy(), &j.what, pal.text, (row.w - 2.0 * ROW_PAD - ROW_SPREAD - tab_w).max(0.0));
             self.rows.push(row);
             y += ROW_H + ROW_GAP;
         }

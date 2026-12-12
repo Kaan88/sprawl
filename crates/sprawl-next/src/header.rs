@@ -13,12 +13,13 @@
 //!
 //! Details opens the coverage recorded for the published scan.
 
+use crate::theme_style::DrawTheme;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use mdshared_ui::anim::Animator;
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::dropdown::{self, Dropdown};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -295,7 +296,7 @@ impl Header {
         let (pal, ink) = (look.pal, look.ink);
         for card in [c.select, c.facts, c.brand] {
             p.shadow_with(card, 8.0, pal.dark, 0.35);
-            p.frame(card, 8.0, ink.card, pal.line);
+            crate::theme_style::card(p, &pal, card, 8.0, ink.card, pal.line);
         }
         self.paint_select(p, c.select, look, anim);
         self.paint_facts(p, c.facts, look);
@@ -303,23 +304,24 @@ impl Header {
     }
 
     /// The picker's open list, over everything in `window`.
-    pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, window: Rect) {
-        dropdown::draw_dropdown_menu(p, pal, &mut self.drive, window);
+    pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, window: Rect, travel: f32, opacity: f32) {
+        dropdown::draw_dropdown_menu_styled(p, pal, &mut self.drive, window, travel, opacity);
     }
 
     /// The picker card: Select:, the drive drop-down, Scan (or Stop), the status line and its bar.
-    fn paint_select(&mut self, p: &mut Painter, card: Rect, look: &Look, anim: Option<&mut Animator>) {
+    fn paint_select(&mut self, p: &mut Painter, card: Rect, look: &Look, mut anim: Option<&mut Animator>) {
         let pal = &look.pal;
         let content = content_of(card);
         let row = Rect::new(content.x, content.y, content.w, CTL_H);
-        let label_w = p.measure(Face::Ui, 14.0, "Select:");
-        p.text(Face::Ui, 14.0, row.x, row.cy(), "Select:", pal.muted, label_w + 2.0);
+        let label_w = p.theme_measure(Face::Ui, 14.0, "Select:");
+        p.theme_text(Face::Ui, 14.0, row.x, row.cy(), "Select:", pal.muted, label_w + 2.0);
         // the drop-down fills the room between the label and the button, 8 px from each
         self.scan_at = Rect::new(row.right() - SCAN_W, row.y, SCAN_W, CTL_H);
         let pick_x = row.x + label_w + 8.0;
         self.picker_at = Rect::new(pick_x, row.y, (self.scan_at.x - 8.0 - pick_x).max(0.0), CTL_H);
         let dlook = dropdown::Look { hovered: look.hover == Some(Hover::Drive), focused: false, disabled: self.drives.is_empty() };
-        dropdown::draw_dropdown(p, pal, self.picker_at, &self.drive, dlook);
+        let style = crate::theme_style::Style::current();
+        dropdown::draw_dropdown_styled(p, &style.field_palette(*pal), self.picker_at, &self.drive, dlook, style.field(), look.high_contrast);
         // Scan, or Stop while a scan runs: the WinUI front end's one button, its word and icon
         // changing (Stop is a plain button in the mockup)
         let scanning = self.job.is_some();
@@ -331,16 +333,16 @@ impl Header {
         } else {
             // the button is drawn bare, and the system's icon and the word are put in it as
             // the button puts its own (13 px icon, 6 px apart, as the WinUI button's)
-            button::draw(p, pal, self.scan_at, "", kind, blook);
-            let w = p.measure(if scanning { Face::Ui } else { Face::Semibold }, 13.0, word);
+            button::draw_live(p, pal, self.scan_at, "", kind, blook, anim.as_deref_mut().map(|a| (a, mdshared_ui::anim::Id::new("scan button"))));
+            let w = p.theme_measure(if scanning { Face::Ui } else { Face::Semibold }, 13.0, word);
             let fill = if scanning { pal.text } else { pal.on_accent };
             let x = self.scan_at.x + (self.scan_at.w - 13.0 - 6.0 - w) / 2.0;
             p.system_icon(code, 13.0, Rect::new(x, self.scan_at.y, 13.0, self.scan_at.h), fill);
-            p.text(if scanning { Face::Ui } else { Face::Semibold }, 13.0, x + 19.0, self.scan_at.cy(), word, fill, w + 1.0);
+            p.theme_text(if scanning { Face::Ui } else { Face::Semibold }, 13.0, x + 19.0, self.scan_at.cy(), word, fill, w + 1.0);
         }
         // the status line 10 px under the row, and the 3 px bar 7 px under that
         let line = Rect::new(content.x, row.bottom() + 10.0, content.w, LINE_H);
-        p.text(Face::Ui, 12.0, line.x, line.cy(), &self.status_line(look.now), pal.muted, line.w);
+        p.theme_note(pal, line.x, line.cy(), &self.status_line(look.now), pal.muted, line.w);
         let bar = Rect::new(content.x, line.bottom() + 7.0, content.w, 3.0);
         let thin = bar_look(3.0, 3.0, pal, look.high_contrast);
         if scanning {
@@ -364,16 +366,16 @@ impl Header {
         let dlabel = self.subject().map(drive_label).unwrap_or_else(|| "Drive:".into());
         if let Some(s) = scanned.filter(|s| s.root == Path::new(MULTIPLE)) {
             let parts = s.parts();
-            let details_w = p.measure(Face::Ui, 12.0, "Details");
-            let x = content.x + p.measure(Face::Ui, 12.0, label) + SPREAD;
+            let details_w = p.theme_measure(Face::Ui, 12.0, "Details");
+            let x = content.x + p.theme_measure(Face::Ui, 12.0, label) + SPREAD;
             if dotted_width(p, &parts) + details_w + SPREAD > content.right() - x {
                 // Small windows can keep all the combined totals by using the volume's room.
-                p.text(Face::Ui, 12.0, content.x, content.y + 15.0, label, pal.faint, x - content.x);
-                p.text(Face::Semibold, 12.0, x, content.y + 15.0, &subject, ink.text0, content.right() - x - details_w - SPREAD);
+                p.theme_text(Face::Ui, 12.0, content.x, content.y + 15.0, label, pal.faint, x - content.x);
+                p.theme_text(Face::Semibold, 12.0, x, content.y + 15.0, &subject, ink.text0, content.right() - x - details_w - SPREAD);
                 self.paint_details(p, content.right() - details_w - 3.0, content.y + 15.0, details_w, look);
-                p.text(Face::Ui, 12.0, content.x, content.y + 35.0, &parts[..2].join("  ·  "), pal.muted, content.w);
-                p.text(Face::Ui, 12.0, content.x, content.y + 52.0, &parts[2..].join("  ·  "), pal.muted, content.w);
-                p.text(Face::Ui, 12.0, content.x, content.y + 72.0, "Drives:  -", pal.faint, content.w);
+                p.theme_text(Face::Ui, 12.0, content.x, content.y + 35.0, &parts[..2].join("  ·  "), pal.muted, content.w);
+                p.theme_text(Face::Ui, 12.0, content.x, content.y + 52.0, &parts[2..].join("  ·  "), pal.muted, content.w);
+                p.theme_text(Face::Ui, 12.0, content.x, content.y + 72.0, "Drives:  -", pal.faint, content.w);
                 self.rescan_at = Rect::default();
                 return;
             }
@@ -381,15 +383,15 @@ impl Header {
         if scanned.is_none() {
             if let Some((total, free)) = self.space {
                 let parts = drive_parts(total, free, crate::listing::size);
-                let label_w = p.measure(Face::Ui, 12.0, label).max(p.measure(Face::Ui, 12.0, &dlabel));
+                let label_w = p.theme_measure(Face::Ui, 12.0, label).max(p.theme_measure(Face::Ui, 12.0, &dlabel));
                 let x = content.x + label_w + SPREAD;
                 if dotted_width(p, &parts) > content.right() - x {
-                    p.text(Face::Ui, 12.0, content.x, content.y + 14.0, label, pal.faint, label_w + 1.0);
-                    p.text(Face::Semibold, 12.0, x, content.y + 14.0, &subject, ink.text0, content.right() - x);
-                    p.text(Face::Ui, 12.0, x, content.y + 29.0, "Not scanned yet", pal.muted, content.right() - x);
-                    p.text(Face::Ui, 12.0, content.x, content.y + 44.0, &dlabel, pal.faint, label_w + 1.0);
+                    p.theme_text(Face::Ui, 12.0, content.x, content.y + 14.0, label, pal.faint, label_w + 1.0);
+                    p.theme_text(Face::Semibold, 12.0, x, content.y + 14.0, &subject, ink.text0, content.right() - x);
+                    p.theme_text(Face::Ui, 12.0, x, content.y + 29.0, "Not scanned yet", pal.muted, content.right() - x);
+                    p.theme_text(Face::Ui, 12.0, content.x, content.y + 44.0, &dlabel, pal.faint, label_w + 1.0);
                     for (i, part) in parts.iter().enumerate() {
-                        p.text(Face::Ui, 12.0, x, content.y + 44.0 + i as f32 * 15.0, part, pal.muted, content.right() - x);
+                        p.theme_text(Face::Ui, 12.0, x, content.y + 44.0 + i as f32 * 15.0, part, pal.muted, content.right() - x);
                     }
                     self.rescan_at = Rect::default();
                     return;
@@ -398,15 +400,15 @@ impl Header {
         }
         // three lines, the grid's first column as wide as its widest label, centred in the card
         let top = content.y + (content.h - 3.0 * LINE_H - 2.0 * LINE_GAP) / 2.0;
-        let label_w = p.measure(Face::Ui, 12.0, label).max(p.measure(Face::Ui, 12.0, &dlabel));
+        let label_w = p.theme_measure(Face::Ui, 12.0, label).max(p.theme_measure(Face::Ui, 12.0, &dlabel));
         let x = content.x + label_w + SPREAD;
         let room = (content.right() - x).max(0.0);
         let cy = |k: f32| top + k * (LINE_H + LINE_GAP) + LINE_H / 2.0;
-        p.text(Face::Ui, 12.0, content.x, cy(0.0), label, pal.faint, label_w + 1.0);
-        p.text(Face::Semibold, 12.0, x, cy(0.0), &subject, ink.text0, room);
+        p.theme_text(Face::Ui, 12.0, content.x, cy(0.0), label, pal.faint, label_w + 1.0);
+        p.theme_text(Face::Semibold, 12.0, x, cy(0.0), &subject, ink.text0, room);
         // the facts, then Details and "scan this again": the facts give way, never those two
         let mut tail = 0.0;
-        let details_w = p.measure(Face::Ui, 12.0, "Details");
+        let details_w = p.theme_measure(Face::Ui, 12.0, "Details");
         if scanned.is_some() {
             tail += SPREAD + details_w;
         }
@@ -431,13 +433,13 @@ impl Header {
                 }
             }
             None => {
-                p.text(Face::Ui, 12.0, x, cy(1.0), "Not scanned yet", pal.muted, room);
+                p.theme_text(Face::Ui, 12.0, x, cy(1.0), "Not scanned yet", pal.muted, room);
                 self.rescan_at = Rect::default();
                 self.details_at = Rect::default();
             }
         }
         // the drive line, and the used space's bar in the room left
-        p.text(Face::Ui, 12.0, content.x, cy(2.0), &dlabel, pal.faint, label_w + 1.0);
+        p.theme_text(Face::Ui, 12.0, content.x, cy(2.0), &dlabel, pal.faint, label_w + 1.0);
         match self.space {
             Some((total, free)) => {
                 let used = total.saturating_sub(free);
@@ -448,11 +450,11 @@ impl Header {
                     let bar = Rect::new(bar_x, cy(2.0) - 4.0, content.right() - bar_x, 8.0);
                     // the WinUI front end's bar holds at least 14 px of fill when anything is used
                     let f = if total == 0 { 0.0 } else { (used as f64 / total as f64) as f32 };
-                    draw_progress_with(p, pal, bar, f, bar_look(8.0, 14.0, pal, look.high_contrast));
+                    crate::theme_style::Style::current().progress(p, pal, bar, f, bar_look(8.0, 14.0, pal, look.high_contrast), 1.0);
                 }
             }
             None => {
-                p.text(Face::Ui, 12.0, x, cy(2.0), "-", pal.muted, room);
+                p.theme_text(Face::Ui, 12.0, x, cy(2.0), "-", pal.muted, room);
             }
         }
     }
@@ -463,7 +465,7 @@ impl Header {
             p.rbox(self.details_at, 4.0, fill);
         }
         let color = if self.coverage.is_some() { look.ink.link } else { look.pal.faint };
-        p.text(Face::Ui, 12.0, x, y, "Details", color, width + 1.0);
+        p.theme_text(Face::Ui, 12.0, x, y, "Details", color, width + 1.0);
     }
 }
 
@@ -488,27 +490,27 @@ pub struct Look {
 }
 
 fn dotted_width(p: &mut Painter, parts: &[String]) -> f32 {
-    let gap = 2.0 * SPREAD + p.measure(Face::Ui, 12.0, "·");
-    parts.iter().map(|part| p.measure(Face::Ui, 12.0, part)).sum::<f32>() + parts.len().saturating_sub(1) as f32 * gap
+    let gap = 2.0 * SPREAD + p.theme_measure(Face::Ui, 12.0, "·");
+    parts.iter().map(|part| p.theme_measure(Face::Ui, 12.0, part)).sum::<f32>() + parts.len().saturating_sub(1) as f32 * gap
 }
 
 /// Draws `parts` from `x` on the line through `cy`, `SPREAD` apart with a faint dot between
 /// each two, in at most `room`. A part that does not fit is cut short with an ellipsis and
 /// ends the line. Returns the width drawn.
 fn dotted(p: &mut Painter, x: f32, cy: f32, parts: &[String], ink: Rgb, dot: Rgb, room: f32) -> f32 {
-    let dot_w = p.measure(Face::Ui, 12.0, "\u{b7}");
+    let dot_w = p.theme_measure(Face::Ui, 12.0, "\u{b7}");
     let mut at = 0.0;
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             if at + SPREAD + dot_w + SPREAD >= room {
                 break;
             }
-            p.text(Face::Ui, 12.0, x + at + SPREAD, cy, "\u{b7}", dot, dot_w + 1.0);
+            p.theme_text(Face::Ui, 12.0, x + at + SPREAD, cy, "\u{b7}", dot, dot_w + 1.0);
             at += SPREAD + dot_w + SPREAD;
         }
-        let w = p.measure(Face::Ui, 12.0, part);
+        let w = p.theme_measure(Face::Ui, 12.0, part);
         let left = (room - at).max(0.0);
-        p.text(Face::Ui, 12.0, x + at, cy, part, ink, left);
+        p.theme_text(Face::Ui, 12.0, x + at, cy, part, ink, left);
         if w > left {
             return room;
         }
@@ -561,10 +563,10 @@ fn paint_brand(p: &mut Painter, card: Rect, pal: &Palette, ink: &Ink, logo: Opti
     let x = mark.right() + 14.0;
     let room = (card.right() - PAD_X - x).max(0.0);
     // the name over what it is, the two lines 2 px apart and centred together on the mark
-    let name_w = p.measure(Face::Semibold, 17.0, "Sprawl");
-    p.text(Face::Semibold, 17.0, x, card.cy() - 9.0, "Sprawl", ink.text0, name_w + 1.0);
-    p.text(Face::Ui, 14.0, x + name_w + 5.0, card.cy() - 8.5, env!("CARGO_PKG_VERSION"), pal.faint, (room - name_w - 5.0).max(0.0));
-    p.text(Face::Ui, 12.0, x, card.cy() + 11.0, "Disk space analyser", pal.faint, room);
+    let name_w = p.theme_measure(Face::Semibold, 17.0, "Sprawl");
+    p.theme_text(Face::Semibold, 17.0, x, card.cy() - 9.0, "Sprawl", ink.text0, name_w + 1.0);
+    p.theme_text(Face::Ui, 14.0, x + name_w + 5.0, card.cy() - 8.5, env!("CARGO_PKG_VERSION"), pal.faint, (room - name_w - 5.0).max(0.0));
+    p.theme_text(Face::Ui, 12.0, x, card.cy() + 11.0, "Disk space analyser", pal.faint, room);
 }
 
 #[cfg(test)]

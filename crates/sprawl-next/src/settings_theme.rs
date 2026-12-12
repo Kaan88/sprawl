@@ -2,19 +2,13 @@
 //! the presets as pictures, and all 21 options in the groups Colour, Shape, Feel and Text and
 //! space, each a labelled dropdown row in a card.
 //!
-//! What can be drawn. The options that make colours (Light or dark, Accent and its strength,
-//! Surfaces, Contrast, Risk colours, Folder icons) are live: the page and the preview take the
-//! pick at once, and a Save writes the `look.<option>` keys the WinUI front end reads. The
-//! presets, Copy theme, Paste theme, Back to Sprawl's own and the Windows colour dialog work on
-//! all 21 options. The looks the toolkit cannot draw yet (see [`UNAVAILABLE`]: shapes, press
-//! feedback, bars, selection, text and space, the backdrop) are shown with the value picked,
-//! fixed, each row saying why in one line, so that nothing is imitated that the page could not
-//! draw.
+//! Theme changes preview live and write the same settings as the WinUI front end on Save.
 
-use mdshared_ui::controls::button::{self, Kind};
-use mdshared_ui::controls::checkbox::{self, State as TickState};
+use crate::theme_style::DrawTheme;
+use crate::theme_style::button::{self, Kind};
+use crate::theme_style::checkbox::{self, State as TickState};
 use mdshared_ui::controls::chip::{self, Chip};
-use mdshared_ui::controls::field::{self, FramedField};
+use crate::theme_style::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::gfx::{rgb, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -24,36 +18,6 @@ use sprawl_shell::theme_options::PRESETS;
 use crate::look::Ink;
 use crate::settings_data::Draft;
 use crate::settings_rows::{self, Built};
-
-/// The options whose look this front end cannot draw yet, and why in one short line, as the row
-/// says it when the option is fixed. Everything else on the page is live. What each one needs is
-/// in the batch's report (the toolkit's missing look, or this window's wiring).
-pub const UNAVAILABLE: [(&str, &str); 14] = [
-    ("backdrop", sprawl_shell::later::THEME),
-    ("corners", sprawl_shell::later::THEME),
-    ("chips", sprawl_shell::later::THEME),
-    ("tabs", sprawl_shell::later::THEME),
-    ("controls", sprawl_shell::later::THEME),
-    ("ticks", sprawl_shell::later::THEME),
-    ("bars", sprawl_shell::later::THEME),
-    ("selection", sprawl_shell::later::THEME),
-    ("press", sprawl_shell::later::THEME),
-    ("motion", sprawl_shell::later::THEME),
-    ("finish", sprawl_shell::later::THEME),
-    ("smalltext", sprawl_shell::later::THEME),
-    ("text", sprawl_shell::later::THEME),
-    ("density", sprawl_shell::later::THEME),
-];
-
-/// How many of the page's options are live.
-pub fn drawn_count() -> usize {
-    sprawl_shell::theme_options::OPTS.len() - UNAVAILABLE.len()
-}
-
-/// Why option `key` is fixed (its look is not drawn yet), or None when it is live.
-pub fn unavailable(key: &str) -> Option<&'static str> {
-    UNAVAILABLE.iter().find(|(k, _)| *k == key).map(|(_, why)| *why)
-}
 
 /// What a press on the Preset block can land on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +72,13 @@ const PRESET_H: f32 = 137.0;
 
 /// The height of the preview's card at width `w`.
 fn preview_h(w: f32) -> f32 {
-    if w < NARROW { PREVIEW_H + 120.0 } else { PREVIEW_H }
+    if w < NARROW {
+        PREVIEW_H + 120.0
+    } else if crate::theme_style::Style::current().tab_style().shape == mdshared_ui::segments::TabShape::Pills {
+        PREVIEW_H + 24.0
+    } else {
+        PREVIEW_H
+    }
 }
 
 /// What the page holds between one frame and the next.
@@ -137,7 +107,7 @@ pub(crate) fn wrap(p: &mut Painter, face: Face, size: f32, w: f32, text: &str) -
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match lines.last_mut() {
-            Some(last) if p.measure(face, size, &format!("{last} {word}")) <= w => {
+            Some(last) if p.theme_measure(face, size, &format!("{last} {word}")) <= w => {
                 last.push(' ');
                 last.push_str(word);
             }
@@ -253,9 +223,10 @@ impl ThemeUi {
     }
 
     /// The height of form `i` at width `w`: its heading, its card and the room after.
-    fn height(&mut self, p: &mut Painter, i: usize, w: f32) -> f32 {
-        let f = &mut self.forms[i].form;
-        f.layout(p, Rect::new(0.0, 0.0, w, 4000.0));
+    fn height(&mut self, p: &mut Painter, pal: &Palette, i: usize, w: f32) -> f32 {
+        let b = &mut self.forms[i];
+        b.layout(p, pal, Rect::new(0.0, 0.0, w, 4000.0));
+        let f = &b.form;
         (0..f.rows().len()).map(|r| f.rect_of_row(r).bottom()).fold(0.0, f32::max) + 1.0
     }
 
@@ -266,7 +237,7 @@ impl ThemeUi {
         self.hits.clear();
         self.late = None;
         let cw = ((body.w - COLUMN_GAP) / 2.0).floor();
-        let wide = self.wide(p, body);
+        let wide = self.wide(p, pal, body);
         self.shown.clear();
         if wide {
             let (a, b) = (Rect::new(body.x, body.y, cw, body.h), Rect::new(body.x + cw + COLUMN_GAP, body.y, cw, body.h));
@@ -303,16 +274,16 @@ impl ThemeUi {
     /// Draws the form that has a dropdown open, now that every card is down.
     fn draw_late(&mut self, p: &mut Painter, pal: &Palette, caret_on: bool) {
         if let Some((i, r)) = self.late.take() {
-            self.forms[i].form.draw(p, pal, r, caret_on);
+            self.forms[i].draw(p, pal, r, caret_on);
         }
     }
 
     /// Whether every block fits `body` in two columns: the preview, the presets, Feel and Text
     /// and space in the first, Colour and Shape in the second. The preview is measured as it
     /// will be drawn there (taller in a narrow column).
-    pub fn wide(&mut self, p: &mut Painter, body: Rect) -> bool {
+    pub fn wide(&mut self, p: &mut Painter, pal: &Palette, body: Rect) -> bool {
         let cw = ((body.w - COLUMN_GAP) / 2.0).floor();
-        let hs: Vec<f32> = (0..4).map(|i| self.height(p, i, cw.max(1.0))).collect();
+        let hs: Vec<f32> = (0..4).map(|i| self.height(p, pal, i, cw.max(1.0))).collect();
         let left = HEADING_H + preview_h(cw) + GAP + HEADING_H + PRESET_H + GAP + hs[2] + GAP + hs[3];
         let right = hs[0] + GAP + hs[1];
         body.w >= WIDE && left.max(right) <= body.h
@@ -320,11 +291,11 @@ impl ThemeUi {
 
     /// Draws form `i` where `r` says; the height its groups take.
     fn form(&mut self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, caret_on: bool) -> f32 {
-        let h = self.height(p, i, r.w);
+        let h = self.height(p, pal, i, r.w);
         if self.forms[i].form.popup_open() {
             self.late = Some((i, r));
         } else {
-            self.forms[i].form.draw(p, pal, r, caret_on);
+            self.forms[i].draw(p, pal, r, caret_on);
         }
         self.shown.push((i, Rect::new(r.x, r.y, r.w, h.min(r.h))));
         h
@@ -332,10 +303,10 @@ impl ThemeUi {
 
     /// A heading, as the form draws its own, with a line after it.
     fn heading(p: &mut Painter, pal: &Palette, r: Rect, title: &str, note: &str) {
-        p.text(Face::Semibold, 14.0, r.x, r.y + 9.5, title, pal.text, r.w);
+        p.theme_text(Face::Semibold, 14.0, r.x, r.y + 9.5, title, pal.text, r.w);
         if !note.is_empty() {
-            let at = p.measure(Face::Semibold, 14.0, title) + 10.0;
-            p.text(Face::Ui, 11.5, r.x + at, r.y + 10.0, note, pal.faint, (r.w - at).max(0.0));
+            let at = p.theme_measure(Face::Semibold, 14.0, title) + 10.0;
+            p.theme_text(Face::Ui, 11.5, r.x + at, r.y + 10.0, note, pal.faint, (r.w - at).max(0.0));
         }
     }
 
@@ -344,7 +315,7 @@ impl ThemeUi {
         Self::heading(p, pal, r, "Preview", "each pick shows at once on the whole window");
         let narrow = r.w < NARROW;
         let card = Rect::new(r.x, r.y + HEADING_H, r.w, preview_h(r.w));
-        p.frame(card, 8.0, ink.card, pal.line);
+        crate::theme_style::card(p, pal, card, 8.0, ink.card, pal.line);
         let x = card.x + 14.0;
         let mut y = card.y + 14.0;
         let right_w = 250.0f32.min(card.w - 28.0);
@@ -356,13 +327,14 @@ impl ThemeUi {
         } else {
             p.icon(glyph::FOLDER, 16.0, ic.cx(), ic.cy(), pal.folder);
         }
-        p.text(Face::Semibold, 14.0, x + 24.0, y + 10.0, "Downloads", ink.text0, left_w);
-        let name_w = p.measure(Face::Semibold, 14.0, "Downloads");
-        p.text(Face::Ui, 14.0, x + 24.0 + name_w + 10.0, y + 10.0, "12.4 GB", ink.accent_text, left_w);
+        p.theme_text(Face::Semibold, 14.0, x + 24.0, y + 10.0, "Downloads", ink.text0, left_w);
+        let name_w = p.theme_measure(Face::Semibold, 14.0, "Downloads");
+        p.theme_text(Face::Ui, 14.0, x + 24.0 + name_w + 10.0, y + 10.0, "12.4 GB", ink.accent_text, left_w);
         y += 31.0;
         // how an explanation reads
-        for line in wrap(p, Face::Ui, 12.0, left_w, "Installers you ran once. This is how an explanation reads.") {
-            p.text(Face::Ui, 12.0, x, y + 7.0, &line, pal.faint, left_w);
+        let note_size = crate::theme_style::Style::current().note_size();
+        for line in wrap(p, Face::Ui, note_size, left_w, "Installers you ran once. This is how an explanation reads.") {
+            p.theme_note(pal, x, y + 7.0, &line, pal.faint, left_w);
             y += 16.0;
         }
         y += 6.0;
@@ -370,8 +342,12 @@ impl ThemeUi {
         let mut cx = x;
         for (label, on) in [("Folders", false), ("Files", true), ("Caches", false)] {
             let chip = Chip::new(label);
-            let w = chip.width(p);
+            let w = crate::theme_style::chip_width(p, &chip);
             let r = Rect::new(cx, y, w, chip::HEIGHT);
+            if crate::theme_style::choice_chip(p, pal, r, label, ChoiceLook::default(), on) {
+                cx = r.right() + 6.0;
+                continue;
+            }
             if on {
                 p.rbox(r, r.h / 2.0, ink.wash);
             }
@@ -389,7 +365,14 @@ impl ThemeUi {
             p.rbox(Rect::new(dx, y + 3.0, 9.0, 9.0), 4.5, c);
             dx += 18.0;
         }
-        p.text(Face::Ui, 12.0, dx + 2.0, y + 7.5, "Safe, slow, yours, never", pal.faint, (left_w - (dx - x) - 2.0).max(0.0));
+        p.theme_text(Face::Ui, 12.0, dx + 2.0, y + 7.5, "Safe, slow, yours, never", pal.faint, (left_w - (dx - x) - 2.0).max(0.0));
+        let style = crate::theme_style::Style::current();
+        if !narrow && style.tab_style().shape == mdshared_ui::segments::TabShape::Pills {
+            use mdshared_ui::segments::{Segment, UnderlineState, draw_tabs_styled};
+            let tabs = [Segment::new("Tree View"), Segment::new("File View")];
+            draw_tabs_styled(p, pal, Rect::new(x, y + 21.0, left_w, 25.0), &tabs,
+                UnderlineState { selected: Some(0), ..UnderlineState::default() }, style.tab_style(), None);
+        }
         // the right-hand controls
         let (rx, mut ry) = if narrow { (x, y + 28.0) } else { (card.right() - 14.0 - right_w, card.y + 14.0) };
         let scan = Rect::new(rx, ry, button::width(p, "Scan", Kind::Primary), 28.0);
@@ -401,10 +384,9 @@ impl ThemeUi {
         ry += 36.0;
         // a bar, 62 % full, washed so the figure on it reads
         let bar = Rect::new(rx, ry, right_w, 20.0);
-        p.rbox(bar, 3.0, pal.line);
-        p.rbox_a(Rect::new(bar.x, bar.y, (bar.w * 0.62).round(), bar.h), 3.0, pal.accent, 0.45);
-        let figure = p.measure(Face::Ui, 12.0, "62.0 %");
-        p.text(Face::Ui, 12.0, bar.right() - 6.0 - figure, bar.cy(), "62.0 %", ink.text0, 60.0);
+        crate::theme_style::Style::current().preview_progress(p, pal, bar);
+        let figure = p.theme_measure(Face::Ui, 12.0, "62.0 %");
+        p.theme_text(Face::Ui, 12.0, bar.right() - 6.0 - figure, bar.cy(), "62.0 %", ink.text0, 60.0);
         ry += 28.0;
         // a field
         let field = Rect::new(rx, ry, right_w, 26.0);
@@ -413,16 +395,17 @@ impl ThemeUi {
         ry += 33.0;
         // a selected row
         let row = Rect::new(rx, ry, right_w, 24.0);
-        p.rbox(row, 3.0, pal.on);
-        p.text(Face::Ui, 12.0, row.x + 10.0, row.cy(), "Selected row", ink.text0, row.w - 20.0);
+        if style.selection_fill() { p.rbox(row, style.control_radius(3.0), pal.on); }
+        style.selection_bar(p, pal, row, true);
+        p.theme_text(Face::Ui, 12.0, row.x + 10.0, row.cy(), "Selected row", ink.text0, row.w - 20.0);
         HEADING_H + card.h
     }
 
     /// The presets as pictures, and the three buttons under them. Returns the height used.
     fn presets(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, d: &Draft, r: Rect, pointer: Pointer) -> f32 {
-        Self::heading(p, pal, r, "Preset", "sets every option; those that return in Sprawl 2.1 are kept in it");
+        Self::heading(p, pal, r, "Preset", "sets every option");
         let card = Rect::new(r.x, r.y + HEADING_H, r.w, PRESET_H);
-        p.frame(card, 8.0, ink.card, pal.line);
+        crate::theme_style::card(p, pal, card, 8.0, ink.card, pal.line);
         let current = d.preset();
         let inner = Rect::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 54.0);
         let each = (inner.w - 8.0 * (PRESETS.len() as f32 - 1.0)) / PRESETS.len() as f32;
@@ -445,8 +428,8 @@ impl ThemeUi {
             p.rbox(Rect::new(b.x + 8.0, b.bottom() - 8.0 - 9.0, b.w * 0.38, 9.0), 3.0, accent);
             let label = Rect::new(b.x, b.bottom() + 5.0, b.w, 16.0);
             let face = if on { Face::Semibold } else { Face::Ui };
-            let w = p.measure(face, 12.0, name).min(label.w);
-            p.text(face, 12.0, label.cx() - w / 2.0, label.cy(), name, if on { ink.text0 } else { pal.muted }, label.w);
+            let w = p.theme_measure(face, 12.0, name).min(label.w);
+            p.theme_text(face, 12.0, label.cx() - w / 2.0, label.cy(), name, if on { ink.text0 } else { pal.muted }, label.w);
         }
         // Copy theme, Paste theme and the custom accent (Back to Sprawl's own is the page's reset)
         let y = inner.bottom() + 5.0 + 16.0 + 10.0;

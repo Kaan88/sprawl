@@ -13,10 +13,11 @@
 //! the AI's proposals matched, the AI's config, the community's fetch, a part's biggest files)
 //! was worked out with the read or when it was asked for.
 
-use mdshared_ui::check::{self, Tick};
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::DrawTheme;
+use crate::theme_style::check::{self, Tick};
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::controls::checkbox::State as TickState;
-use mdshared_ui::controls::field;
+use crate::theme_style::field;
 use mdshared_ui::controls::stackbar::{self, Part as BarPart, StackLook};
 use mdshared_ui::gfx::{mix, rgb, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -245,11 +246,11 @@ impl D<'_, '_> {
     /// The mockup's small label: semibold, upper case, quiet.
     fn lab(&mut self, x: f32, cy: f32, text: &str, w: f32) {
         let t3 = self.t.t3;
-        self.p.text(Face::Semibold, LAB, x, cy, &text.to_uppercase(), t3, w);
+        self.p.theme_text(Face::Semibold, LAB, x, cy, &text.to_uppercase(), t3, w);
     }
 
     fn tag_w(&mut self, text: &str) -> f32 {
-        self.p.measure(Face::Ui, 11.5, text) + 14.0
+        self.p.theme_measure(Face::Ui, 11.5, text) + 14.0
     }
 
     /// An outlined tag in `c`, at `x`: its width.
@@ -257,7 +258,7 @@ impl D<'_, '_> {
         let w = self.tag_w(text);
         let r = Rect::new(x, cy - 9.5, w, 19.0);
         self.p.outline(r, 9.5, c);
-        self.p.text(Face::Ui, 11.5, x + 7.0, cy, text, c, w);
+        self.p.theme_text(Face::Ui, 11.5, x + 7.0, cy, text, c, w);
         w
     }
 
@@ -322,11 +323,11 @@ impl D<'_, '_> {
         for (i, piece) in pieces.iter().enumerate() {
             if i > 0 {
                 let sep = if so_far.ends_with('.') { " " } else { " \u{b7} " };
-                at += self.p.text(Face::Ui, 12.0, at, cy, sep, t.t3, room);
+                at += self.p.theme_text(Face::Ui, 12.0, at, cy, sep, t.t3, room);
                 so_far += sep;
             }
             let text = crate::cleaners_page::piece_text(piece, i == 0);
-            at += self.p.text(Face::Ui, 12.0, at, cy, &text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
+            at += self.p.theme_text(Face::Ui, 12.0, at, cy, &text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
             so_far += &text;
         }
         so_far
@@ -349,7 +350,7 @@ struct RowLine {
 fn row_line(d: &mut D, title_x: f32, tw: f32, sx: f32, right: f32, line: &str) -> RowLine {
     let x = (title_x + 160.0).max(title_x + tw + 10.0);
     let room = sx - 100.0 - x;
-    if room > 0.0 && d.p.measure(Face::Ui, 12.0, line) <= room {
+    if room > 0.0 && d.p.theme_measure(Face::Ui, 12.0, line) <= room {
         return RowLine { beside: true, h: PART_H, cy: PART_H / 2.0, x, w: room };
     }
     let w = (right - 12.0 - title_x).max(1.0);
@@ -398,7 +399,7 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let (shc, shh) = (geo.sheet_content, geo.sheet_list.h);
     again |= clamp(&mut pg.flow.sheet_scroll, shc, shh);
     if again {
-        p.frame(pane, 8.0, f.ink.card, f.pal.line);
+        p.theme_frame(pane, 8.0, f.ink.card, f.pal.line);
         draw_once(pg, p, pane, f);
     }
 }
@@ -562,11 +563,11 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart], held: b
     d.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, why);
     let (line, details) = pg.status();
     let link = "Details";
-    let lw = if details.is_empty() { 0.0 } else { d.p.measure(Face::Ui, 12.0, link) };
+    let lw = if details.is_empty() { 0.0 } else { d.p.theme_measure(Face::Ui, 12.0, link) };
     let lx = at - 8.0 - lw;
     if lw > 0.0 {
         let hot = d.hover == Some(Hit::StatusDetails);
-        d.p.text(Face::Ui, 12.0, lx, cy, link, if hot { t.t0 } else { t.link }, lw + 1.0);
+        d.p.theme_text(Face::Ui, 12.0, lx, cy, link, if hot { t.t0 } else { t.link }, lw + 1.0);
         d.hits.push((Rect::new(lx - 2.0, cy - 10.0, lw + 4.0, 20.0), Hit::StatusDetails));
     }
     let Some(_) = pg.report() else {
@@ -579,7 +580,7 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart], held: b
                 None => "Press Check to read the folders the cleaners look at.".into(),
             },
         };
-        d.p.text(Face::Ui, 15.0, x, cy, &msg, t.t2, lx - x - 12.0);
+        d.p.theme_text(Face::Ui, 15.0, x, cy, &msg, t.t2, lx - x - 12.0);
         if reading.is_some() {
             let phase = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1600) as f32 / 1600.0;
             let pal = d.pal;
@@ -591,16 +592,16 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart], held: b
     let head = if total > 0 { total_size(total, estimated) } else { "Nothing to clean".into() };
     #[cfg(test)]
     d.rendered_sizes.push(("headline", head.clone()));
-    let w = d.p.text(Face::Semibold, 20.0, x, cy, &head, t.t0, at - x);
+    let w = d.p.theme_text(Face::Semibold, 20.0, x, cy, &head, t.t0, at - x);
     if total > 0 {
         let rest = format!("in {apps} {} caches, logs and crash reports", if apps == 1 { "application's" } else { "applications'" });
-        d.p.text(Face::Ui, 15.0, x + w + 10.0, cy + 1.0, &rest, t.t2, (at - x - w - 10.0).max(0.0));
+        d.p.theme_text(Face::Ui, 15.0, x + w + 10.0, cy + 1.0, &rest, t.t2, (at - x - w - 10.0).max(0.0));
     }
     // the status line and its Details, right-aligned before Check again
     let room = (at - 8.0 - lw - 10.0 - (x + w + 380.0)).max(60.0);
     let shown = d.p.elide(Face::Ui, 12.0, &line, room);
-    let sw = d.p.measure(Face::Ui, 12.0, &shown);
-    d.p.text(Face::Ui, 12.0, lx - (if lw > 0.0 { 8.0 } else { 0.0 }) - sw, cy, &shown, t.t3, sw + 1.0);
+    let sw = d.p.theme_measure(Face::Ui, 12.0, &shown);
+    d.p.theme_text(Face::Ui, 12.0, lx - (if lw > 0.0 { 8.0 } else { 0.0 }) - sw, cy, &shown, t.t3, sw + 1.0);
     // the kinds, biggest first
     let pal = d.pal;
     let bar = Rect::new(x, r.y + 48.0, right - x, 12.0);
@@ -655,19 +656,19 @@ fn rail_row(pg: &CleanersPage, d: &mut D, x: f32, y: f32, w: f32, e: Entry, mark
             lx += 14.0;
         }
         Mark::Text(s) => {
-            d.p.text(Face::Semibold, 12.0, lx + 2.0, cy, s, t.t3, 14.0);
+            d.p.theme_text(Face::Semibold, 12.0, lx + 2.0, cy, s, t.t3, 14.0);
             lx += 14.0;
         }
     }
     lx += 9.0;
-    let sw = 50.0f32.max(d.p.measure(Face::Ui, 12.0, sz));
+    let sw = 50.0f32.max(d.p.theme_measure(Face::Ui, 12.0, sz));
     let sx = r.right() - 10.0;
-    d.p.text_right(Face::Ui, 12.0, sx, cy, sz, t.t2);
-    let cw = d.p.measure(Face::Ui, 12.0, count);
+    d.p.theme_text_right(Face::Ui, 12.0, sx, cy, sz, t.t2);
+    let cw = d.p.theme_measure(Face::Ui, 12.0, count);
     let cx = sx - sw - 8.0;
-    d.p.text_right(Face::Ui, 12.0, cx, cy, count, t.t3);
+    d.p.theme_text_right(Face::Ui, 12.0, cx, cy, count, t.t3);
     let face = if pg.entry == e { Face::Semibold } else { Face::Ui };
-    d.p.text(face, 13.0, lx, cy, label, t.t1, (cx - cw - 6.0 - lx).max(0.0));
+    d.p.theme_text(face, 13.0, lx, cy, label, t.t1, (cx - cw - 6.0 - lx).max(0.0));
     d.hits.push((r, hit));
     r.bottom() + 2.0
 }
@@ -743,7 +744,7 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
 
 fn list_head(d: &mut D, r: Rect, title: &str, right: f32) -> f32 {
     let t = d.t;
-    d.p.text(Face::Semibold, 14.0, r.x + 12.0, r.y + HEAD_H / 2.0, title, t.t0, (right - r.x - 12.0).max(0.0));
+    d.p.theme_text(Face::Semibold, 14.0, r.x + 12.0, r.y + HEAD_H / 2.0, title, t.t0, (right - r.x - 12.0).max(0.0));
     d.hline(r.x, r.y + HEAD_H - 1.0, r.w);
     r.y + HEAD_H
 }
@@ -754,7 +755,7 @@ fn kind_head(d: &mut D, x: f32, y: f32, w: f32, label: &str, right: &str) -> f32
     d.p.fill(r, t.rowopen);
     d.hline(x, r.bottom() - 1.0, w);
     d.lab(x + 12.0, r.cy(), label, w * 0.6);
-    d.p.text_right(Face::Semibold, 12.0, r.right() - 12.0, r.cy(), right, t.t1);
+    d.p.theme_text_right(Face::Semibold, 12.0, r.right() - 12.0, r.cy(), right, t.t1);
     r.bottom()
 }
 
@@ -869,15 +870,15 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             b => size(b),
         };
         let sx = row.right() - 12.0;
-        let szw = d.p.measure(Face::Ui, 13.0, &size_text);
-        d.p.text_right(Face::Ui, 13.0, sx, cy, &size_text, t.t1);
+        let szw = d.p.theme_measure(Face::Ui, 13.0, &size_text);
+        d.p.theme_text_right(Face::Ui, 13.0, sx, cy, &size_text, t.t1);
         let sub = pg.app_sub(c);
         let size_room = szw.max(56.0);
-        let name_room = d.p.measure(Face::Ui, 13.0, &c.name).clamp(80.0, 140.0);
+        let name_room = d.p.theme_measure(Face::Ui, 13.0, &c.name).clamp(80.0, 140.0);
         let sub_x = (sx - size_room - 10.0 - 150.0).max(x + 66.0 + name_room + 10.0);
-        d.p.text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - size_room - 10.0 - sub_x).max(0.0));
+        d.p.theme_text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - size_room - 10.0 - sub_x).max(0.0));
         let name_c = if bytes > 0 { t.t0 } else { t.t2 };
-        d.p.text(Face::Ui, 13.0, x + 66.0, cy, &c.name, name_c, (sub_x - 10.0 - x - 66.0).max(0.0));
+        d.p.theme_text(Face::Ui, 13.0, x + 66.0, cy, &c.name, name_c, (sub_x - 10.0 - x - 66.0).max(0.0));
         d.hline(x, row.bottom() - 1.0, w);
         y = row.bottom();
         if open {
@@ -900,7 +901,7 @@ fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Repo
         (_, true) => size(true_bytes),
     };
     let title_x = x + 91.0;
-    let tw = d.p.measure(Face::Ui, 13.0, &p.title).min(150.0);
+    let tw = d.p.theme_measure(Face::Ui, 13.0, &p.title).min(150.0);
     let sx = view.right() - 12.0;
     let pieces = pg.part_pieces(c, p);
     let line = joined(&pieces);
@@ -927,9 +928,9 @@ fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Repo
     }
     let dot = if p.info { t.t3 } else if p.class == Class::Privacy { t.privacy } else { risk_colour(&t, pg.part_risk(p)) };
     d.dot(x + 76.0, cy, dot);
-    d.p.text_right(Face::Ui, 13.0, sx, cy, &size_text, if bytes > 0 { t.t1 } else { t.t3 });
-    let title_room = if lay.beside { 150.0 } else { (sx - d.p.measure(Face::Ui, 13.0, &size_text) - 12.0 - title_x).max(0.0) };
-    d.p.text(Face::Ui, 13.0, title_x, cy, &p.title, if bytes > 0 { t.t0 } else { t.t2 }, title_room);
+    d.p.theme_text_right(Face::Ui, 13.0, sx, cy, &size_text, if bytes > 0 { t.t1 } else { t.t3 });
+    let title_room = if lay.beside { 150.0 } else { (sx - d.p.theme_measure(Face::Ui, 13.0, &size_text) - 12.0 - title_x).max(0.0) };
+    d.p.theme_text(Face::Ui, 13.0, title_x, cy, &p.title, if bytes > 0 { t.t0 } else { t.t2 }, title_room);
     let drawn = if lay.beside {
         d.pieces(lay.x, cy, &pieces, lay.w)
     } else {
@@ -999,7 +1000,7 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
                 None => size(f.bytes),
             };
             let title_x = x + 91.0;
-            let tw = d.p.measure(Face::Ui, 13.0, title).min(150.0);
+            let tw = d.p.theme_measure(Face::Ui, 13.0, title).min(150.0);
             let sx = view.right() - 12.0;
             let pieces = pg.privacy_pieces(f);
             let line = joined(&pieces);
@@ -1016,8 +1017,8 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             let ticked = pg.cleanup.privacy_ticked().contains(&k);
             d.tick_unless_running(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), pg.frozen());
             d.dot(x + 76.0, cy, t.privacy);
-            d.p.text(Face::Ui, 13.0, title_x, cy, title, t.t0, 150.0);
-            d.p.text_right(Face::Ui, 13.0, sx, cy, &right, t.t1);
+            d.p.theme_text(Face::Ui, 13.0, title_x, cy, title, t.t0, 150.0);
+            d.p.theme_text_right(Face::Ui, 13.0, sx, cy, &right, t.t1);
             let drawn = if lay.beside {
                 d.pieces(lay.x, cy, &pieces, lay.w)
             } else {
@@ -1063,8 +1064,8 @@ fn builtin_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         }
         let row = Rect::new(view.x, y, view.w, PART_H);
         let n = def.parts.len();
-        d.p.text(Face::Ui, 13.0, view.x + 20.0, row.cy(), &def.name, t.t0, view.w * 0.5);
-        d.p.text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), &format!("{n} {}", if n == 1 { "part" } else { "parts" }), t.t3);
+        d.p.theme_text(Face::Ui, 13.0, view.x + 20.0, row.cy(), &def.name, t.t0, view.w * 0.5);
+        d.p.theme_text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), &format!("{n} {}", if n == 1 { "part" } else { "parts" }), t.t3);
         d.hline(view.x, row.bottom() - 1.0, view.w);
         y = row.bottom();
     }
@@ -1077,10 +1078,10 @@ fn setting_row(d: &mut D, view: Rect, y: f32, label: &str, sub: &str) -> Rect {
     let h = if sub.is_empty() { 44.0 } else { 46.0 };
     let r = Rect::new(view.x, y, view.w, h);
     if sub.is_empty() {
-        d.p.text(Face::Ui, 13.0, r.x + 12.0, r.cy(), label, t.t1, r.w * 0.6);
+        d.p.theme_text(Face::Ui, 13.0, r.x + 12.0, r.cy(), label, t.t1, r.w * 0.6);
     } else {
-        d.p.text(Face::Ui, 13.0, r.x + 12.0, r.y + 15.0, label, t.t1, r.w * 0.6);
-        d.p.text(Face::Ui, 11.5, r.x + 12.0, r.y + 32.0, sub, t.t3, r.w * 0.6);
+        d.p.theme_text(Face::Ui, 13.0, r.x + 12.0, r.y + 15.0, label, t.t1, r.w * 0.6);
+        d.p.theme_text(Face::Ui, 11.5, r.x + 12.0, r.y + 32.0, sub, t.t3, r.w * 0.6);
     }
     d.hline(r.x, r.bottom() - 1.0, r.w);
     r
@@ -1154,8 +1155,8 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             d.hits.push((row, hit));
             let state = if pg.community_uses(def) { "In use" } else { "Off" };
             d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, row.x + 21.0, row.cy(), t.t3);
-            d.p.text(Face::Ui, 13.0, row.x + 36.0, row.cy(), &def.name, t.t0, row.w - 110.0);
-            d.p.text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), state, t.t3);
+            d.p.theme_text(Face::Ui, 13.0, row.x + 36.0, row.cy(), &def.name, t.t0, row.w - 110.0);
+            d.p.theme_text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), state, t.t3);
             d.hline(row.x, row.bottom() - 1.0, row.w);
         }
         if open {
@@ -1190,8 +1191,8 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         };
         let r = Rect::new(view.x, y, view.w, 40.0);
         let room = (r.right() - 12.0 - 8.0 - (r.x + 12.0)).max(0.0);
-        let nw = d.p.text(Face::Semibold, 13.0, r.x + 12.0, r.cy(), &c.name, t.t0, room * 0.5);
-        d.p.text(Face::Ui, 12.0, r.x + 24.0 + nw, r.cy(), &now, t.t3, (room - nw - 12.0).max(0.0));
+        let nw = d.p.theme_text(Face::Semibold, 13.0, r.x + 12.0, r.cy(), &c.name, t.t0, room * 0.5);
+        d.p.theme_text(Face::Ui, 12.0, r.x + 24.0 + nw, r.cy(), &now, t.t3, (room - nw - 12.0).max(0.0));
         y = r.bottom();
         for part in &c.parts {
             d.dot(view.x + 30.0, y + 9.0, risk_colour(&t, part.risk));
@@ -1242,8 +1243,8 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     }
     for (path, bytes) in list {
         let r = Rect::new(view.x, y, view.w, PART_H);
-        d.p.text(Face::Mono, 12.0, r.x + 12.0, r.cy(), &pg.shown_text(&path.display().to_string()), t.t2, r.w - 130.0);
-        d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &size(*bytes), t.t1);
+        d.p.theme_text(Face::Mono, 12.0, r.x + 12.0, r.cy(), &pg.shown_text(&path.display().to_string()), t.t2, r.w - 130.0);
+        d.p.theme_text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &size(*bytes), t.t1);
         d.hline(r.x, r.bottom() - 1.0, r.w);
         y = r.bottom();
     }
@@ -1332,9 +1333,9 @@ fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> 
                     Some(g) => format!("{}, {}", sprawl_shell::format::plural(g.files, "file"), size(g.bytes)),
                     None => "its program decides".into(),
                 };
-                let ww = d.p.measure(Face::Ui, 12.5, &what);
-                d.p.text_right(Face::Ui, 12.5, x + w, y + 9.0, &what, t.t2);
-                d.p.text(Face::Ui, 12.5, x, y + 9.0, &pg.shown_text(&it.title), t.t1, (w - ww - 10.0).max(0.0));
+                let ww = d.p.theme_measure(Face::Ui, 12.5, &what);
+                d.p.theme_text_right(Face::Ui, 12.5, x + w, y + 9.0, &what, t.t2);
+                d.p.theme_text(Face::Ui, 12.5, x, y + 9.0, &pg.shown_text(&it.title), t.t1, (w - ww - 10.0).max(0.0));
                 y += 21.0;
             }
             let mut biggest: Vec<&(std::path::PathBuf, u64)> = items.iter().filter_map(|it| it.got.as_ref()).flat_map(|g| g.biggest.iter()).collect();
@@ -1344,15 +1345,15 @@ fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> 
             }
             for (path, b) in biggest.into_iter().take(PREVIEW_FILES) {
                 let sz = size(*b);
-                let sw = d.p.measure(Face::Ui, 12.0, &sz);
-                d.p.text_right(Face::Ui, 12.0, x + w, y + 8.0, &sz, t.t2);
-                d.p.text(Face::Mono, 11.5, x, y + 8.0, &pg.shown_text(&path.display().to_string()), t.t2, (w - sw - 10.0).max(0.0));
+                let sw = d.p.theme_measure(Face::Ui, 12.0, &sz);
+                d.p.theme_text_right(Face::Ui, 12.0, x + w, y + 8.0, &sz, t.t2);
+                d.p.theme_text(Face::Mono, 11.5, x, y + 8.0, &pg.shown_text(&path.display().to_string()), t.t2, (w - sw - 10.0).max(0.0));
                 y += 18.0;
             }
             y
         }
         _ => {
-            d.p.text(Face::Semibold, 15.0, x, y + 12.0, "Counting what would go...", t.t0, (right - x - 8.0).max(1.0));
+            d.p.theme_text(Face::Semibold, 15.0, x, y + 12.0, "Counting what would go...", t.t0, (right - x - 8.0).max(1.0));
             y += 30.0;
             y + d.para(Face::Ui, 12.5, x, y, w, "Nothing is deleted: this only looks.", t.t2)
         }
@@ -1382,7 +1383,7 @@ fn details_lab(d: &mut D, x: f32, y: f32, text: &str) -> f32 {
 #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
 fn fact(d: &mut D, x: f32, y: f32, w: f32, name: &str, text: &str, face: Face, c: Rgb) -> f32 {
     let t3 = d.t.t3;
-    d.p.text(Face::Ui, 12.5, x, y + 9.0, name, t3, 92.0);
+    d.p.theme_text(Face::Ui, 12.5, x, y + 9.0, name, t3, 92.0);
     // a path breaks after a backslash, as the mockup's <wbr> lets it, else anywhere
     let text = if face == Face::Mono { text.replace('\\', "\\\u{200B}") } else { text.to_string() };
     let h = d.p.paragraph_wrapped(face, if face == Face::Mono { 12.0 } else { 12.5 }, x + 104.0, y, (w - 104.0).max(1.0), &text, c, mdshared_ui::gfx::Wrap::Anywhere);
@@ -1391,8 +1392,8 @@ fn fact(d: &mut D, x: f32, y: f32, w: f32, name: &str, text: &str, face: Face, c
 
 fn title_line(d: &mut D, x: f32, y: f32, w: f32, title: &str, right: &str) -> f32 {
     let t0 = d.t.t0;
-    let rw = d.p.measure(Face::Semibold, 15.0, right);
-    d.p.text_right(Face::Semibold, 15.0, x + w, y + 10.0, right, t0);
+    let rw = d.p.theme_measure(Face::Semibold, 15.0, right);
+    d.p.theme_text_right(Face::Semibold, 15.0, x + w, y + 10.0, right, t0);
     let h = d.para(Face::Semibold, 15.0, x, y, (w - rw - 12.0).max(1.0), title, t0);
     y + h.max(20.0)
 }
@@ -1402,10 +1403,10 @@ fn title_line(d: &mut D, x: f32, y: f32, w: f32, title: &str, right: &str) -> f3
 #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
 fn fact_link(d: &mut D, x: f32, y: f32, w: f32, tw: f32, link: &str, hit: Hit) -> f32 {
     let t = d.t;
-    let lw = d.p.measure(Face::Ui, 12.5, link);
+    let lw = d.p.theme_measure(Face::Ui, 12.5, link);
     let hot = d.hover.as_ref() == Some(&hit);
     let (lx, ly) = if x + 104.0 + tw + 8.0 + lw <= x + w { (x + 104.0 + tw + 8.0, y) } else { (x + 104.0, y + 18.0) };
-    d.p.text(Face::Ui, 12.5, lx, ly + 9.0, link, if hot { t.t0 } else { t.link }, lw + 1.0);
+    d.p.theme_text(Face::Ui, 12.5, lx, ly + 9.0, link, if hot { t.t0 } else { t.link }, lw + 1.0);
     d.hits.push((Rect::new(lx - 2.0, ly, lw + 4.0, 18.0), hit));
     ly + 25.0
 }
@@ -1451,7 +1452,7 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         let more = p.findings.len() - 1;
         if more > 0 {
             let line = if more == 1 { "and 1 more place".to_string() } else { format!("and {more} more places") };
-            d.p.text(Face::Ui, 12.0, x + 104.0, y - 2.0, &line, t.t3, w - 104.0);
+            d.p.theme_text(Face::Ui, 12.0, x + 104.0, y - 2.0, &line, t.t3, w - 104.0);
             y += 16.0;
         }
     }
@@ -1469,15 +1470,15 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
     if p.clears && !p.info {
         let days = pg.part_days(p);
         let text = if days == 0 { "Everything in it goes.".to_string() } else { format!("What changed in the last {} stays.", sprawl_shell::format::plural(days as u64, "day")) };
-        let tw = d.p.text(Face::Ui, 12.5, x + 104.0, y + 9.0, &text, t.t1, w - 104.0);
-        d.p.text(Face::Ui, 12.5, x, y + 9.0, "Keeps", t.t3, 92.0);
+        let tw = d.p.theme_text(Face::Ui, 12.5, x + 104.0, y + 9.0, &text, t.t1, w - 104.0);
+        d.p.theme_text(Face::Ui, 12.5, x, y + 9.0, "Keeps", t.t3, 92.0);
         y = fact_link(d, x, y, w, tw, "Keep more days", Hit::KeepMore);
     }
     // where the cleaner comes from, and its definition
     if let Some(dd) = def {
         let from = if dd.builtin { "Sprawl's built-in cleaners".to_string() } else { dd.pack.clone() };
-        let tw = d.p.text(Face::Ui, 12.5, x + 104.0, y + 9.0, &from, t.t1, w - 104.0);
-        d.p.text(Face::Ui, 12.5, x, y + 9.0, "From", t.t3, 92.0);
+        let tw = d.p.theme_text(Face::Ui, 12.5, x + 104.0, y + 9.0, &from, t.t1, w - 104.0);
+        d.p.theme_text(Face::Ui, 12.5, x, y + 9.0, "From", t.t3, 92.0);
         let showing = pg.definitions.contains(&c.id);
         y = fact_link(d, x, y, w, tw, if showing { "Hide the definition" } else { "Show the definition" }, Hit::Definition);
         if showing {
@@ -1525,8 +1526,8 @@ fn biggest_files(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, p: &s
     let Some((_, _, count, top)) = pg.files_list.as_ref().filter(|(k, g, _, _)| *k == p.key && Some(*g) == gen) else { return y };
     y = details_lab(d, x, y, &format!("The folder's biggest files ({} in all)", sprawl_shell::format::thousands(*count)));
     for (name, bytes) in top {
-        d.p.text(Face::Mono, 12.0, x, y + 9.0, name, t.t2, w - 90.0);
-        d.p.text_right(Face::Ui, 12.0, x + w, y + 9.0, &size(*bytes), t.t2);
+        d.p.theme_text(Face::Mono, 12.0, x, y + 9.0, name, t.t2, w - 90.0);
+        d.p.theme_text_right(Face::Ui, 12.0, x + w, y + 9.0, &size(*bytes), t.t2);
         y += 20.0;
     }
     y
@@ -1636,15 +1637,15 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
     let (_, safe_bytes, safe_up_to) = pg.safe();
     // what each piece takes, to know what fits
     let names = ["Pick", "Review", "Clean"];
-    let name_w: Vec<f32> = names.iter().enumerate().map(|(i, n)| d.p.measure(if i == 0 { Face::Semibold } else { Face::Ui }, 12.5, n)).collect();
+    let name_w: Vec<f32> = names.iter().enumerate().map(|(i, n)| d.p.theme_measure(if i == 0 { Face::Semibold } else { Face::Ui }, 12.5, n)).collect();
     let steps_w = 3.0 * 27.0 + name_w.iter().map(|w| w + 7.0).sum::<f32>() + 2.0 * 23.0 + 14.0;
     let steps_short = 3.0 * 27.0 + name_w[0] + 7.0 + 2.0 * 23.0 + 14.0;
     let bw = |d: &mut D, l: &str, k: Kind| d.button_w(l, None, k);
     let safe_short = "Tick the safe ones".to_string();
     let safe_long = if safe_bytes > 0 { format!("{safe_short} \u{b7} {}{}", if safe_up_to { "up to " } else { "" }, size(safe_bytes)) } else { safe_short.clone() };
     let lead = "Free at least";
-    let gb_w = d.p.measure(Face::Ui, 12.0, "GB");
-    let lead_w = d.p.measure(Face::Ui, 12.0, lead) + 10.0;
+    let gb_w = d.p.theme_measure(Face::Ui, 12.0, "GB");
+    let lead_w = d.p.theme_measure(Face::Ui, 12.0, lead) + 10.0;
     let n_parts = pg.ticked_parts();
     let review = match n_parts {
         0 => "Review\u{2026}".to_string(),
@@ -1664,8 +1665,8 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
     let pieces = pg.bar_pieces();
     // the line asks for the room of its warnings, and of its first piece
     let kept: Vec<Piece> = pieces.iter().filter(|p| p.keep).cloned().collect();
-    let first = pieces.first().map_or(0.0, |p| d.p.measure(Face::Ui, 12.0, &p.text));
-    let title_w = d.p.measure(Face::Semibold, 15.0, &title).max(d.p.measure(Face::Ui, 12.0, &joined(&kept))).max(first) + 8.0;
+    let first = pieces.first().map_or(0.0, |p| d.p.theme_measure(Face::Ui, 12.0, &p.text));
+    let title_w = d.p.theme_measure(Face::Semibold, 15.0, &title).max(d.p.theme_measure(Face::Ui, 12.0, &joined(&kept))).max(first) + 8.0;
     let fit = bar_fit(bar.w - 32.0, steps_w, steps_short, right_w, lead_w, size_w, title_w);
     let mut x = bar.x + 16.0;
     // the three steps: Pick now
@@ -1677,14 +1678,14 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
                 let accent = d.pal.accent;
                 let on = d.pal.on_accent;
                 d.p.rbox(circle, 10.0, accent);
-                d.p.text_center(Face::Semibold, 11.0, circle, "1", on);
+                d.p.theme_text_center(Face::Semibold, 11.0, circle, "1", on);
             } else {
                 d.p.outline(circle, 10.0, t.t3);
-                d.p.text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), t.t3);
+                d.p.theme_text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), t.t3);
             }
             x = circle.right() + 7.0;
             if now || fit.step_names {
-                let tw = d.p.text(if now { Face::Semibold } else { Face::Ui }, 12.5, x, cy, name, if now { t.t0 } else { t.t3 }, 80.0);
+                let tw = d.p.theme_text(if now { Face::Semibold } else { Face::Ui }, 12.5, x, cy, name, if now { t.t0 } else { t.t3 }, 80.0);
                 x += tw + 7.0;
             }
             if i < 2 {
@@ -1705,14 +1706,14 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
     d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, preview_why);
     let not_read = (!have).then_some(WHY_NOT_READ);
     d.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, not_read);
-    d.p.text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
+    d.p.theme_text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
     right -= gb_w + 8.0;
     let goal = Rect::new(right - 64.0, cy - 15.0, 64.0, 30.0);
     geo.goal = goal;
     right = goal.x - 8.0;
     if fit.lead {
         let lw = lead_w - 10.0;
-        d.p.text(Face::Ui, 12.0, right - lw, cy, lead, t.t2, lw + 1.0);
+        d.p.theme_text(Face::Ui, 12.0, right - lw, cy, lead, t.t2, lw + 1.0);
         right -= lead_w;
     }
     d.vline(right, bar.y + 16.0, bar.h - 32.0);
@@ -1724,8 +1725,8 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
     d.button_left_of(&mut right, cy, 30.0, &safe_label, None, Kind::Secondary, Hit::TickSafe, not_read);
     // what is ticked, in the room left; its warnings are never what is cut to fit
     let room = (right - 8.0 - x).max(0.0);
-    d.p.text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
-    let (shown, fits) = fit_pieces(&mut |s| d.p.measure(Face::Ui, 12.0, s), &pieces, room);
+    d.p.theme_text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
+    let (shown, fits) = fit_pieces(&mut |s| d.p.theme_measure(Face::Ui, 12.0, s), &pieces, room);
     if fits {
         let _drawn = d.pieces(x, cy + 10.0, &shown, room);
         #[cfg(test)]
@@ -1742,7 +1743,7 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
     d.p.fill(Rect::new(ground.x, top, ground.w, extra + 1.0), t.rowopen);
     d.hline(bar.x, top, bar.w);
     let x = bar.x + 16.0;
-    if d.p.measure(Face::Ui, 12.0, &text) <= width {
+    if d.p.theme_measure(Face::Ui, 12.0, &text) <= width {
         d.pieces(x, top + 6.0 + height / 2.0, &shown, width);
     } else {
         let ink = if shown.iter().any(|p| matches!(p.tone, Tone::Warn | Tone::Note)) { t.warn } else { t.t2 };

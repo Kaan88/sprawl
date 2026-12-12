@@ -3,6 +3,7 @@
 //! part's card and what the scan can't see. Heights are worked out from the widths and the text,
 //! never from what a press did, so a press moves nothing above the pointer.
 
+use crate::theme_style::DrawTheme;
 use mdshared_ui::controls::button::Kind;
 use mdshared_ui::gfx::{Face, Rect};
 
@@ -25,9 +26,9 @@ pub fn head(pg: &AdvisorPage, k: &mut K, head: Rect, geo: &mut Geo) {
     let (x0, right) = (head.x + 12.0, head.right() - 12.0);
     let top = head.cy() - FIELD_H / 2.0;
     let usable = pg.report.is_some() && pg.blocked.is_none();
-    let (sort_lab, show_lab) = (k.p.measure(Face::Ui, 12.0, "Sort"), k.p.measure(Face::Ui, 12.0, "Show"));
-    let sort_w = k.p.measure(Face::Ui, 13.0, pg.sort_dd.selected_label()) + FIELD_PAD;
-    let show_natural = k.p.measure(Face::Ui, 13.0, pg.show_dd.selected_label()) + FIELD_PAD;
+    let (sort_lab, show_lab) = (k.p.theme_measure(Face::Ui, 12.0, "Sort"), k.p.theme_measure(Face::Ui, 12.0, "Show"));
+    let sort_w = k.p.theme_measure(Face::Ui, 13.0, pg.sort_dd.selected_label()) + FIELD_PAD;
+    let show_natural = k.p.theme_measure(Face::Ui, 13.0, pg.show_dd.selected_label()) + FIELD_PAD;
     // the words Sort and Show beside their fields, unless the two fields as they are need the
     // room: a field says what it is (Recommended, Can clean now) and is never cut for a label
     let labelled = x0 + sort_lab + 5.0 + sort_w + 10.0 + show_lab + 5.0 + show_natural <= right;
@@ -35,17 +36,17 @@ pub fn head(pg: &AdvisorPage, k: &mut K, head: Rect, geo: &mut Geo) {
     let show_x = if labelled { show_lab_x + show_lab + 5.0 } else { sort_x + sort_w + 8.0 };
     let show_w = show_natural.min((right - show_x).max(48.0));
     if labelled {
-        k.p.text(Face::Ui, 12.0, x0, head.cy(), "Sort", t.t3, sort_lab + 1.0);
-        k.p.text(Face::Ui, 12.0, show_lab_x, head.cy(), "Show", t.t3, show_lab + 1.0);
+        k.p.theme_text(Face::Ui, 12.0, x0, head.cy(), "Sort", t.t3, sort_lab + 1.0);
+        k.p.theme_text(Face::Ui, 12.0, show_lab_x, head.cy(), "Show", t.t3, show_lab + 1.0);
     }
     let pal = k.pal;
     let sort = Rect::new(sort_x, top, sort_w, FIELD_H);
     let show = Rect::new(show_x, top, show_w, FIELD_H);
     let look = |k: &K, hit: &Hit| mdshared_ui::dropdown::Look { hovered: k.hover.as_ref() == Some(hit), focused: false, disabled: !usable };
     let l = look(k, &Hit::SortMenu);
-    mdshared_ui::dropdown::draw_dropdown(k.p, &pal, sort, &pg.sort_dd, l);
+    mdshared_ui::dropdown::draw_dropdown_styled(k.p, &pal, sort, &pg.sort_dd, l, crate::theme_style::Style::current().field(), k.hc);
     let l = look(k, &Hit::ShowMenu);
-    mdshared_ui::dropdown::draw_dropdown(k.p, &pal, show, &pg.show_dd, l);
+    mdshared_ui::dropdown::draw_dropdown_styled(k.p, &pal, show, &pg.show_dd, l, crate::theme_style::Style::current().field(), k.hc);
     if usable {
         k.hits.push((sort, Hit::SortMenu));
         k.hits.push((show, Hit::ShowMenu));
@@ -57,12 +58,12 @@ pub fn head(pg: &AdvisorPage, k: &mut K, head: Rect, geo: &mut Geo) {
 /// again: its field is `at` (right edge `right`), the room going to the left of it. The room it
 /// takes.
 pub fn more(pg: &AdvisorPage, k: &mut K, right: f32, cy: f32, geo: &mut Geo) -> f32 {
-    let w = k.p.measure(Face::Ui, 13.0, "More") + FIELD_PAD;
+    let w = k.p.theme_measure(Face::Ui, 13.0, "More") + FIELD_PAD;
     let at = Rect::new(right - w, cy - FIELD_H / 2.0, w, FIELD_H);
     let usable = pg.report.is_some() && pg.blocked.is_none();
     let look = mdshared_ui::dropdown::Look { hovered: k.hover.as_ref() == Some(&Hit::MoreMenu), focused: false, disabled: !usable };
     let pal = k.pal;
-    mdshared_ui::dropdown::draw_dropdown(k.p, &pal, at, &pg.more_dd, look);
+    mdshared_ui::dropdown::draw_dropdown_styled(k.p, &pal, at, &pg.more_dd, look, crate::theme_style::Style::current().field(), k.hc);
     if usable {
         k.hits.push((at, Hit::MoreMenu));
     }
@@ -121,7 +122,7 @@ fn options_card(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32) -> f32 {
         let tx = x + 10.0;
         let head = format!("Options to free {}", size(need));
         if draw {
-            k.p.text(Face::Semibold, 14.0, tx, y + 9.0, &head, t.t0, inner - 70.0);
+            k.p.theme_text(Face::Semibold, 14.0, tx, y + 9.0, &head, t.t0, inner - 70.0);
         }
         y += 22.0;
         let intro = "Lowest cost first. These are alternatives: do not add their totals together. Nothing runs until you choose items and confirm the review.";
@@ -309,7 +310,7 @@ pub fn growth(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
     for gr in g.grew.iter().filter(|gr| gr.node < tree.nodes.len()) {
         let show_w = k.button_w("Show", None, Kind::Secondary);
         let delta = signed(gr.delta);
-        let dw = k.p.measure(Face::Ui, 12.0, &delta);
+        let dw = k.p.theme_measure(Face::Ui, 12.0, &delta);
         let room = (w - show_w - dw - 24.0).max(40.0);
         let path = crate::advisor_draw::shown_text(pg, &tree.path_of(gr.node).display().to_string());
         let why = gr.why.join("; ");
@@ -320,7 +321,7 @@ pub fn growth(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
         if !why.is_empty() {
             k.para(Face::Ui, 12.0, x, y + 5.0 + ph, room, &why, t.t3);
         }
-        k.p.text_right(Face::Ui, 12.0, x + w - show_w - 10.0, y + h / 2.0, &delta, t.warn);
+        k.p.theme_text_right(Face::Ui, 12.0, x + w - show_w - 10.0, y + h / 2.0, &delta, t.warn);
         k.button(Rect::new(x + w - show_w, y + (h - 28.0) / 2.0, show_w, 28.0), "Show", None, Kind::Secondary, Hit::GrowthShow(gr.node), false);
         k.hline(view.x, y + h, view.w);
         y += h + 1.0;

@@ -16,11 +16,10 @@ path = "src/main.rs"
 
 # The toolkit, every crate at one commit of its `main` (its docs/PORTING.md, "Depend on it").
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
-# Now at the head of its branch port/integration-layers: port/integration with feat/frosted-menus
-# (frosted menus, the menu bar's joined mode) and main's composition layers (J1) merged in.
 [dependencies]
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "e0843a4aed982759abc449fa43667a2d3d50470b", features = ["host", "layers"] }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "e0843a4aed982759abc449fa43667a2d3d50470b" }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1ed523c7a6a4d688e78efe1e2656810641af91bb" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1ed523c7a6a4d688e78efe1e2656810641af91bb", features = ["host", "layers"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1ed523c7a6a4d688e78efe1e2656810641af91bb" }
 # The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 # The toolkit's own file dialog crate (the same version and features), named only for File >

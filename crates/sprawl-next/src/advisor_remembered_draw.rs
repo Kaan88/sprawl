@@ -6,6 +6,7 @@
 //! (Keep it, Not now, I still use this, Manage this Steam library myself) and the findings'
 //! "Not recommended again" fold. Heights come from the widths and the text, never from a press.
 
+use crate::theme_style::DrawTheme;
 use mdshared_ui::controls::button::Kind;
 use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::glyph;
@@ -33,7 +34,7 @@ fn fold(k: &mut K, view: Rect, y: f32, text: &str, open: bool, hit: Hit) -> f32 
     k.hline(view.x, r.bottom() - 1.0, view.w);
     let cy = r.cy();
     k.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, view.x + 18.0, cy, t.t3);
-    k.p.text(Face::Semibold, 13.0, view.x + 34.0, cy, text, t.t0, view.w - 46.0);
+    k.p.theme_text(Face::Semibold, 13.0, view.x + 34.0, cy, text, t.t0, view.w - 46.0);
     k.hits.push((r, hit));
     r.bottom()
 }
@@ -75,7 +76,7 @@ pub fn remembered(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32, geo: &mut
     // what was learned on this PC
     if let Some(text) = rem::learned(m) {
         let x = view.x + 12.0;
-        k.p.text(Face::Semibold, 13.0, x, y + 18.0, rem::LEARNED_TITLE, t.t0, view.w - 24.0);
+        k.p.theme_text(Face::Semibold, 13.0, x, y + 18.0, rem::LEARNED_TITLE, t.t0, view.w - 24.0);
         y += 30.0;
         y += k.para(Face::Ui, 12.0, x, y, view.w - 24.0, &text, t.t2) + 8.0;
         let mut left = x;
@@ -99,7 +100,7 @@ pub fn remembered(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32, geo: &mut
     // the rule files of the user's own that didn't pass the checks
     if let Some(r) = pg.report.as_ref().filter(|r| !r.refused.is_empty()) {
         let x = view.x + 12.0;
-        k.p.text(Face::Semibold, 13.0, x, y + 18.0, "Rule files not used", t.warn, view.w - 24.0);
+        k.p.theme_text(Face::Semibold, 13.0, x, y + 18.0, "Rule files not used", t.warn, view.w - 24.0);
         y += 30.0;
         y += k.para(Face::Ui, 12.0, x, y, view.w - 24.0, "These files in your rules folder didn't pass Sprawl's checks, so nothing in them is offered. Fix or remove them.", t.t3) + 6.0;
         for (file, why) in &r.refused {

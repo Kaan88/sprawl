@@ -1,9 +1,10 @@
 //! The workspace shown on the table tabs before the first scan.
 
+use crate::theme_style::DrawTheme;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::host::KeyPress;
@@ -170,8 +171,8 @@ impl Welcome {
         let width = (pane.w - 2.0 * PAD).min(1100.0);
         let top = pane.y + if pane.h < 350.0 { 12.0 } else { 22.0 };
         let bottom = pane.bottom() - 10.0;
-        p.text(Face::Semibold, 24.0, left, top + 15.0, "Where did the space go?", ink.text0, width);
-        p.text(Face::Ui, 13.0, left, top + 43.0, "Pick a drive or a folder: Sprawl shows what uses the space, as a tree, a table of file types and a map you can fly through.", pal.muted, width);
+        p.theme_text(Face::Semibold, 24.0, left, top + 15.0, "Where did the space go?", ink.text0, width);
+        p.theme_text(Face::Ui, 13.0, left, top + 43.0, "Pick a drive or a folder: Sprawl shows what uses the space, as a tree, a table of file types and a map you can fly through.", pal.muted, width);
 
         let cols = ((width + GAP) / (CARD_W + GAP)).floor().max(1.0) as usize;
         let cards = self.drives.len() + 1;
@@ -197,26 +198,26 @@ impl Welcome {
                         self.hits.push((action, rect));
                         let driving = self.drives.get(i);
                         let base = if driving.is_some() { ink.ground } else { ink.card };
-                        p.frame(rect, 8.0, fill(action, base, pal, hover, pressed), self.outline(action, ink, pal));
+                        p.theme_frame(rect, 8.0, fill(action, base, pal, hover, pressed), self.outline(action, ink, pal));
                         paint_card(p, rect, driving, now, pal, ink);
                     }
                 }
                 Row::Recent(i) => {
                     if i == 0 {
-                        p.text(Face::Semibold, 13.0, left, y + 11.0, "Scanned before", ink.text0, width);
+                        p.theme_text(Face::Semibold, 13.0, left, y + 11.0, "Scanned before", ink.text0, width);
                     }
                     let rect = Rect::new(left, y + if i == 0 { 19.0 } else { 0.0 }, width.min(780.0), RECENT_H);
                     let action = Action::Recent(i);
                     self.hits.push((action, rect));
                     let color = fill(action, ink.card, pal, hover, pressed);
-                    if self.focused == Some(action) { p.frame(rect, 5.0, color, ink.link); } else { p.rbox(rect, 5.0, color); }
+                    if self.focused == Some(action) { p.theme_frame(rect, 5.0, color, ink.link); } else { p.rbox(rect, 5.0, color); }
                     let (path, at, bytes) = &self.recent[i];
                     let label = path.display().to_string();
                     let path_w = rect.w - 234.0;
                     p.icon(glyph::FOLDER, 14.0, rect.x + 14.0, rect.cy(), pal.muted);
-                    p.text(Face::Ui, 12.0, rect.x + 28.0, rect.cy(), &label, ink.text0, path_w);
-                    p.text(Face::Ui, 12.0, rect.x + 40.0 + path_w, rect.cy(), &crate::listing::size(*bytes), pal.muted, 82.0);
-                    p.text(Face::Ui, 12.0, rect.right() - 106.0, rect.cy(), &facts::ago(*at, now), pal.muted, 102.0);
+                    p.theme_text(Face::Ui, 12.0, rect.x + 28.0, rect.cy(), &label, ink.text0, path_w);
+                    p.theme_text(Face::Ui, 12.0, rect.x + 40.0 + path_w, rect.cy(), &crate::listing::size(*bytes), pal.muted, 82.0);
+                    p.theme_text(Face::Ui, 12.0, rect.right() - 106.0, rect.cy(), &facts::ago(*at, now), pal.muted, 102.0);
                 }
                 Row::Admin => {
                     let action = Action::RestartAdmin;
@@ -238,8 +239,8 @@ impl Welcome {
             if visible {
                 let rect = Rect::new(x, bottom - 24.0, 80.0, 24.0);
                 self.hits.push((action, rect));
-                p.frame(rect, 5.0, fill(action, ink.ground, pal, hover, pressed), self.outline(action, ink, pal));
-                p.text_center(Face::Ui, 12.0, rect, label, ink.text0);
+                p.theme_frame(rect, 5.0, fill(action, ink.ground, pal, hover, pressed), self.outline(action, ink, pal));
+                p.theme_text_center(Face::Ui, 12.0, rect, label, ink.text0);
             }
         }
     }
@@ -289,16 +290,16 @@ fn paint_card(p: &mut Painter, rect: Rect, drive: Option<&DriveCard>, now: Syste
         let space = facts::space_text(&card.drive, card.space, crate::listing::size);
         let last = facts::last_text(card.last.as_ref(), now, crate::listing::size);
         p.icon(glyph::DRIVE, 16.0, x + 9.0, y + 19.0, color);
-        p.text(Face::Semibold, 15.0, x + 25.0, y + 19.0, &name, ink.text0, width - 25.0);
+        p.theme_text(Face::Semibold, 15.0, x + 25.0, y + 19.0, &name, ink.text0, width - 25.0);
         p.rbox(Rect::new(x, y + 34.0, width, 6.0), 3.0, pal.line);
         p.rbox(Rect::new(x, y + 34.0, (fraction as f32 * width).max(6.0), 6.0), 3.0, color);
-        p.text(Face::Ui, 12.0, x, y + 55.0, &space, ink.text0, width);
-        p.text(Face::Ui, 12.0, x, y + 74.0, &last, pal.muted, width);
+        p.theme_text(Face::Ui, 12.0, x, y + 55.0, &space, ink.text0, width);
+        p.theme_text(Face::Ui, 12.0, x, y + 74.0, &last, pal.muted, width);
     } else {
         p.icon(glyph::FOLDER, 16.0, x + 9.0, y + 19.0, pal.muted);
-        p.text(Face::Semibold, 15.0, x + 25.0, y + 19.0, "A folder...", ink.text0, width - 25.0);
+        p.theme_text(Face::Semibold, 15.0, x + 25.0, y + 19.0, "A folder...", ink.text0, width - 25.0);
         for (i, line) in ["Any folder, or several at once (Shift+F3).", "A WizTree or Sprawl CSV opens", "with Ctrl+O."].into_iter().enumerate() {
-            p.text(Face::Ui, 12.0, x, y + 42.0 + i as f32 * 16.0, line, pal.muted, width);
+            p.theme_text(Face::Ui, 12.0, x, y + 42.0 + i as f32 * 16.0, line, pal.muted, width);
         }
     }
 }

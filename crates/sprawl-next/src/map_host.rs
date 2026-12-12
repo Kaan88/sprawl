@@ -193,7 +193,7 @@ impl Next {
         if map.is_some() && wake_map(cx.anim(), now, false, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
-        self.page.paint_over(p, view);
+        self.page.paint_over(p, view, Some(cx.anim()));
     }
 
     fn paint_map_surface(&mut self, p: &mut Painter, view: &View, map: Option<(Rect, bool)>, now: Instant, target: MapLayer, mut output: impl FnMut(SurfaceOp, &mut crate::map::MapView, &mut Painter) -> bool) {

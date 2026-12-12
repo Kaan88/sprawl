@@ -1,6 +1,7 @@
 //! The first-run setup and the offer a successful scan can show before setup has been offered.
 
-use mdshared_ui::controls::button::{self, Kind};
+use crate::theme_style::DrawTheme;
+use crate::theme_style::button::{self, Kind};
 use mdshared_ui::gfx::{rgb, Face, Painter, Rect, Wrap};
 use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
@@ -264,10 +265,10 @@ impl Wizard {
         let card = Rect::new(window.cx() - w / 2.0, window.cy() - h / 2.0, w, h);
         p.fill_a_over_chrome(window, rgb(if page.dark { 0x000000 } else { 0x18263C }), 0.48);
         p.shadow(card, 10.0, page.dark);
-        p.frame(card, 10.0, page.pal.popup, page.pal.line);
+        p.theme_frame(card, 10.0, page.pal.popup, page.pal.line);
         let inner = card.inset(20.0);
         let title = format!("Step {} of {}", self.step + 1, WIZARD.len());
-        p.text(Face::Semibold, 13.0, inner.x, inner.y + 8.0, &title, page.pal.text, inner.w);
+        p.theme_text(Face::Semibold, 13.0, inner.x, inner.y + 8.0, &title, page.pal.text, inner.w);
         let mut top = inner.y + 25.0;
         if let Some(note) = self.note.as_deref().or(self.loading.map(|_| "Reading your saved choices...")) {
             top += p.paragraph_wrapped(Face::Ui, 13.0, inner.x, top, inner.w, note, page.pal.text, Wrap::Anywhere) + 8.0;
@@ -286,7 +287,7 @@ impl Wizard {
             labels.push((Action::Next, next));
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
-        self.rows.form.draw(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none());
+        self.rows.draw(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none());
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -313,9 +314,9 @@ impl Offer {
         let card = Rect::new(view.w - 393.0, view.h - height - 43.0, 372.0, height);
         self.card = card;
         p.shadow(card, 8.0, page.dark);
-        p.frame(card, 8.0, page.pal.popup, page.pal.line);
+        p.theme_frame(card, 8.0, page.pal.popup, page.pal.line);
         let inner = card.inset(14.0);
-        p.text(Face::Semibold, 14.0, inner.x, inner.y + 9.0, "Set up Sprawl?", page.pal.text, inner.w);
+        p.theme_text(Face::Semibold, 14.0, inner.x, inner.y + 9.0, "Set up Sprawl?", page.pal.text, inner.w);
         p.paragraph_wrapped(Face::Ui, 13.0, inner.x, inner.y + 24.0, inner.w,
             self.note.as_deref().unwrap_or("An AI to explain unknown folders, faster scans as administrator, and history to see what grows. All optional."), page.pal.muted, Wrap::Anywhere);
         let footer = Rect::new(inner.x, inner.bottom() - 27.0, inner.w, 28.0);

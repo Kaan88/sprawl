@@ -7,9 +7,10 @@
 //! The measures are the mockup's and the Cleaners page's (`cleaners_draw`): a 300 px rail of
 //! 29 px rows, a 396 px pane, 40 px heads, 34 px group headings, 42 px rows, a 62 px bar.
 
+use crate::theme_style::DrawTheme;
 use mdshared_ui::controls::button::Kind;
 use mdshared_ui::controls::checkbox::State as TickState;
-use mdshared_ui::controls::field;
+use crate::theme_style::field;
 use mdshared_ui::controls::stackbar::{self, Part as BarPart, StackLook};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -62,7 +63,7 @@ pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     again |= clamp(&mut pg.rail_scroll, rc, rh);
     again |= clamp(&mut pg.cl.borrow_mut().flow.sheet_scroll, shc, shh);
     if again {
-        p.frame(pane, 8.0, f.ink.card, f.pal.line);
+        p.theme_frame(pane, 8.0, f.ink.card, f.pal.line);
         draw_once(pg, p, pane, f);
     }
 }
@@ -217,7 +218,7 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) 
     // More: Find duplicate files and Compare options, beside Check again
     at -= crate::advisor_more_draw::more(pg, k, at, cy, geo);
     if let Some(why) = pg.blocked {
-        k.p.text(Face::Ui, 15.0, x, cy, why, t.t2, at - x - 12.0);
+        k.p.theme_text(Face::Ui, 15.0, x, cy, why, t.t2, at - x - 12.0);
         return;
     }
     if pg.report.is_none() {
@@ -228,7 +229,7 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) 
         } else {
             "Looking at the scan..."
         };
-        k.p.text(Face::Ui, 15.0, x, cy, msg, t.t2, at - x - 12.0);
+        k.p.theme_text(Face::Ui, 15.0, x, cy, msg, t.t2, at - x - 12.0);
         if pg.analysing() {
             let phase = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1600) as f32 / 1600.0;
             let pal = k.pal;
@@ -238,12 +239,12 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) 
     }
     let tot = pg.totals();
     let head = size(tot.can_clean());
-    let w = k.p.text(Face::Semibold, 20.0, x, cy, &head, t.t0, at - x);
+    let w = k.p.theme_text(Face::Semibold, 20.0, x, cy, &head, t.t0, at - x);
     let rest = format!("can {}be cleaned from {}", if done { "still " } else { "" }, drive(pg));
-    k.p.text(Face::Ui, 15.0, x + w + 10.0, cy + 1.0, &rest, t.t2, (at - x - w - 10.0).max(0.0));
+    k.p.theme_text(Face::Ui, 15.0, x + w + 10.0, cy + 1.0, &rest, t.t2, (at - x - w - 10.0).max(0.0));
     if let Some(when) = pg.checked_at {
         let line = format!("Checked {}", crate::cleaners_page::minutes_ago(when));
-        k.p.text_right(Face::Ui, 12.0, at - 4.0, cy, &line, t.t3);
+        k.p.theme_text_right(Face::Ui, 12.0, at - 4.0, cy, &line, t.t3);
     }
     // one bar: what can be cleaned by what it costs, and what needs administrator as stripes
     let values = [size(tot.safe.1), size(tot.slow.1), size(tot.own.1), size(tot.admin.1)];
@@ -268,10 +269,10 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) 
             k.dot(lx + 4.5, ly, part.fill);
         }
         lx += 15.0;
-        lx += k.p.text(Face::Ui, 12.0, lx, ly, &label, t.t2, 400.0);
-        lx += k.p.text(Face::Semibold, 12.0, lx, ly, part.value, t.t0, 200.0);
+        lx += k.p.theme_text(Face::Ui, 12.0, lx, ly, &label, t.t2, 400.0);
+        lx += k.p.theme_text(Face::Semibold, 12.0, lx, ly, part.value, t.t0, 200.0);
         if part.hatch {
-            lx += k.p.text(Face::Ui, 12.0, lx, ly, " more", t.t2, 100.0);
+            lx += k.p.theme_text(Face::Ui, 12.0, lx, ly, " more", t.t2, 100.0);
         }
         lx += 18.0;
     }
@@ -286,7 +287,7 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) 
         let text = format!("Not counted here: {}", elsewhere.join(", "));
         let room = (right - lx).max(0.0);
         let shown = k.p.elide(Face::Ui, 12.0, &text, room);
-        k.p.text_right(Face::Ui, 12.0, right, ly, &shown, t.t3);
+        k.p.theme_text_right(Face::Ui, 12.0, right, ly, &shown, t.t3);
     }
 }
 
@@ -334,14 +335,14 @@ fn rail_row(pg: &AdvisorPage, k: &mut K, x: f32, y: f32, w: f32, e: Entry, mark:
         }
     }
     lx += 9.0;
-    let sw = 58.0f32.max(k.p.measure(Face::Ui, 12.0, sz));
+    let sw = 58.0f32.max(k.p.theme_measure(Face::Ui, 12.0, sz));
     let sx = r.right() - 10.0;
-    k.p.text_right(Face::Ui, 12.0, sx, cy, sz, t.t2);
-    let cw = k.p.measure(Face::Ui, 12.0, count);
+    k.p.theme_text_right(Face::Ui, 12.0, sx, cy, sz, t.t2);
+    let cw = k.p.theme_measure(Face::Ui, 12.0, count);
     let cx = sx - sw - 8.0;
-    k.p.text_right(Face::Ui, 12.0, cx, cy, count, t.t3);
+    k.p.theme_text_right(Face::Ui, 12.0, cx, cy, count, t.t3);
     let face = if pg.entry == e { Face::Semibold } else { Face::Ui };
-    k.p.text(face, 13.0, lx, cy, label, t.t1, (cx - cw - 6.0 - lx).max(0.0));
+    k.p.theme_text(face, 13.0, lx, cy, label, t.t1, (cx - cw - 6.0 - lx).max(0.0));
     k.hits.push((r, hit));
     r.bottom() + 2.0
 }
@@ -421,7 +422,7 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
     if matches!(pg.entry, Entry::All | Entry::Group(_)) && pg.report.is_some() && pg.blocked.is_none() {
         crate::advisor_more_draw::head(pg, k, Rect::new(list.x, list.y, list.w, HEAD_H), geo);
     } else {
-        k.p.text(Face::Semibold, 14.0, list.x + 12.0, list.y + HEAD_H / 2.0, title, t.t0, list.w - 24.0);
+        k.p.theme_text(Face::Semibold, 14.0, list.x + 12.0, list.y + HEAD_H / 2.0, title, t.t0, list.w - 24.0);
     }
     k.hline(list.x, list.y + HEAD_H - 1.0, list.w);
     let top = list.y + HEAD_H;
@@ -514,14 +515,14 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
                 k.hline(view.x, r.bottom() - 1.0, view.w);
                 let cy = r.cy();
                 k.p.icon(glyph::OPEN, 13.0, view.x + 20.0, cy, t.link);
-                let nw = k.p.text(Face::Semibold, 13.0, view.x + 34.0, cy, "Application caches", t.t0, view.w * 0.5);
+                let nw = k.p.theme_text(Face::Semibold, 13.0, view.x + 34.0, cy, "Application caches", t.t0, view.w * 0.5);
                 let cnt = format!("{}", tot.caches.0);
-                let cw = k.p.text(Face::Ui, 13.0, view.x + 34.0 + nw + 8.0, cy, &cnt, t.t3, 60.0);
+                let cw = k.p.theme_text(Face::Ui, 13.0, view.x + 34.0 + nw + 8.0, cy, &cnt, t.t3, 60.0);
                 let sz = size(tot.caches.1);
-                let szw = k.p.measure(Face::Semibold, 13.0, &sz);
-                k.p.text_right(Face::Semibold, 13.0, view.right() - 14.0, cy, &sz, t.t0);
+                let szw = k.p.theme_measure(Face::Semibold, 13.0, &sz);
+                k.p.theme_text_right(Face::Semibold, 13.0, view.right() - 14.0, cy, &sz, t.t0);
                 let hx = view.x + 34.0 + nw + 8.0 + cw + 12.0;
-                k.p.text(Face::Ui, 12.0, hx, cy, "opens the Cleaners tab", t.t3, (view.right() - 14.0 - szw - 12.0 - hx).max(0.0));
+                k.p.theme_text(Face::Ui, 12.0, hx, cy, "opens the Cleaners tab", t.t3, (view.right() - 14.0 - szw - 12.0 - hx).max(0.0));
                 k.hits.push((r, hit));
                 y = r.bottom();
             }
@@ -551,7 +552,7 @@ fn compressed_list(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
     let cl = pg.cl.borrow();
     let list = &cl.memory.compressed;
     if list.is_empty() {
-        k.p.text(Face::Ui, 13.0, view.x + 12.0, y + 20.0, "Nothing compressed by Sprawl.", t.t2, view.w - 24.0);
+        k.p.theme_text(Face::Ui, 13.0, view.x + 12.0, y + 20.0, "Nothing compressed by Sprawl.", t.t2, view.w - 24.0);
         k.hline(view.x, y + 39.0, view.w);
         return y + 40.0;
     }
@@ -586,7 +587,7 @@ fn compressed_list(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
         let when = sprawl_core::local_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(c.when));
         let state = if gone { " \u{b7} the folder is gone" } else { "" };
         let sub = format!("{} on {} \u{b7} saved {} of {}{state}", c.alg.to_uppercase(), when, size(c.saved), size(c.size));
-        k.p.text(Face::Ui, 12.0, x, top + path_h + 8.0, &sub, t.t3, room);
+        k.p.theme_text(Face::Ui, 12.0, x, top + path_h + 8.0, &sub, t.t3, room);
         k.hline(view.x, r.bottom() - 1.0, view.w);
         y = r.bottom();
     }
@@ -636,20 +637,20 @@ fn group_head(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, s: &crate::adviso
     }
     let bytes = pg.group_bytes(s);
     let sz = if s.group == Group::Held || bytes == 0 { String::new() } else if matches!(s.group, Group::Uninstall | Group::Howto) { format!("about {}", size(bytes)) } else { size(bytes) };
-    let szw = k.p.measure(Face::Semibold, 13.0, &sz);
-    k.p.text_right(Face::Semibold, 13.0, view.right() - 14.0, cy, &sz, t.t0);
+    let szw = k.p.theme_measure(Face::Semibold, 13.0, &sz);
+    k.p.theme_text_right(Face::Semibold, 13.0, view.right() - 14.0, cy, &sz, t.t0);
     let mut right = view.right() - 14.0 - szw - 14.0;
     // what needs administrator: 1.0.16's Restart as administrator, beside the group it unlocks
     if s.group == Group::Admin && !sprawl_core::is_elevated() {
         k.button_left_of(&mut right, cy, 26.0, "Restart as administrator", None, Kind::Secondary, Hit::RestartAdmin, false);
         right -= 6.0;
     }
-    let nw = k.p.text(Face::Semibold, 13.0, x, cy, s.group.title(), t.t0, (right - x).max(0.0));
+    let nw = k.p.theme_text(Face::Semibold, 13.0, x, cy, s.group.title(), t.t0, (right - x).max(0.0));
     x += nw + 8.0;
     let n = if s.group == Group::Unseen { String::new() } else { s.rows.len().to_string() };
-    x += k.p.text(Face::Ui, 13.0, x, cy, &n, t.t3, (right - x).max(0.0)) + 12.0;
+    x += k.p.theme_text(Face::Ui, 13.0, x, cy, &n, t.t3, (right - x).max(0.0)) + 12.0;
     let bin_on = pg.cl.borrow().recycle_on;
-    k.p.text(Face::Ui, 12.0, x, cy, s.group.hint(bin_on), t.t3, (right - x).max(0.0));
+    k.p.theme_text(Face::Ui, 12.0, x, cy, s.group.hint(bin_on), t.t3, (right - x).max(0.0));
     r.bottom()
 }
 
@@ -766,13 +767,13 @@ pub(crate) fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row
         (b, false, _) => size(b),
     };
     let sx = view.right() - 14.0;
-    k.p.text_right(Face::Ui, 13.0, sx, cy, &sz, t.t0);
+    k.p.theme_text_right(Face::Ui, 13.0, sx, cy, &sz, t.t0);
     let tag = if why.is_some() { "Held back" } else { row_tag(f, bin_on, tickable) };
     let tw = k.tag_w(tag);
     let tx = sx - 100.0 - tw;
     k.tag(tx, cy, tag, t.t2);
     let room = (tx - 10.0 - x).max(0.0);
-    let title_w = k.p.text(Face::Ui, 13.0, x, cy - 8.0, &shown_text(pg, &f.title), t.t0, room);
+    let title_w = k.p.theme_text(Face::Ui, 13.0, x, cy - 8.0, &shown_text(pg, &f.title), t.t0, room);
     if matches!(f.source, Source::Model(_)) && title_w + 40.0 < room {
         let link = t.link;
         k.tag(x + title_w + 8.0, cy - 8.0, "AI", link);
@@ -787,7 +788,7 @@ pub(crate) fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row
         (None, None) => f.owner.clone().unwrap_or_else(|| risk_label(f.risk).to_string()),
     };
     let sub = shown_text(pg, &format!("{owner} \u{b7} {}", f.path.display()));
-    k.p.text(Face::Ui, 12.0, x, cy + 9.0, &sub, t.t3, room);
+    k.p.theme_text(Face::Ui, 12.0, x, cy + 9.0, &sub, t.t3, room);
     rr.bottom()
 }
 
@@ -864,7 +865,7 @@ fn lab_at(k: &mut K, x: f32, y: f32, text: &str) -> f32 {
 #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
 fn fact(k: &mut K, x: f32, y: f32, w: f32, name: &str, text: &str, face: Face, c: Rgb) -> f32 {
     let t3 = k.t.t3;
-    k.p.text(Face::Ui, 12.5, x, y + 9.0, name, t3, 92.0);
+    k.p.theme_text(Face::Ui, 12.5, x, y + 9.0, name, t3, 92.0);
     let text = if face == Face::Mono { text.replace('\\', "\\\u{200B}") } else { text.to_string() };
     let h = k.p.paragraph_wrapped(face, if face == Face::Mono { 12.0 } else { 12.5 }, x + 104.0, y, (w - 104.0).max(1.0), &text, c, mdshared_ui::gfx::Wrap::Anywhere);
     y + h.max(18.0) + 7.0
@@ -882,8 +883,8 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
         (b, false) => size(b),
     };
     let t0 = t.t0;
-    let rw = k.p.measure(Face::Semibold, 15.0, &right);
-    k.p.text_right(Face::Semibold, 15.0, x + w, y + 10.0, &right, t0);
+    let rw = k.p.theme_measure(Face::Semibold, 15.0, &right);
+    k.p.theme_text_right(Face::Semibold, 15.0, x + w, y + 10.0, &right, t0);
     y += k.para(Face::Semibold, 15.0, x, y, (w - rw - 12.0).max(1.0), &shown_text(pg, &f.title), t0).max(20.0);
     // the tags: its risk, what is done to it, its application open
     let bin_on = pg.cl.borrow().recycle_on;
@@ -1027,8 +1028,8 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     let safe_short = "Tick the safe ones".to_string();
     let safe_long = if safe_bytes > 0 { format!("{safe_short} \u{b7} {}", size(safe_bytes)) } else { safe_short.clone() };
     let lead = "Free at least";
-    let gb_w = k.p.measure(Face::Ui, 12.0, "GB");
-    let lead_w = k.p.measure(Face::Ui, 12.0, lead) + 10.0;
+    let gb_w = k.p.theme_measure(Face::Ui, 12.0, "GB");
+    let lead_w = k.p.theme_measure(Face::Ui, 12.0, lead) + 10.0;
     let bw = |k: &mut K, l: &str, kind: Kind| k.button_w(l, None, kind);
     let right_w = bw(k, &review, Kind::Primary) + 20.0 + bw(k, "Tick", Kind::Secondary) + 8.0 + gb_w + 8.0 + 64.0 + 8.0 + 20.0
         + if none { 0.0 } else { bw(k, "Untick all", Kind::Subtle) + 8.0 }
@@ -1045,7 +1046,7 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
         _ => format!("frees {}{}", if up_to { "up to " } else { "" }, size(bytes)),
     };
     let first = sub.split_inclusive(". ").next().unwrap_or("").trim_end().to_string();
-    let title_w = k.p.measure(Face::Semibold, 15.0, &title).max(k.p.measure(Face::Ui, 12.0, &first)) + 8.0;
+    let title_w = k.p.theme_measure(Face::Semibold, 15.0, &title).max(k.p.theme_measure(Face::Ui, 12.0, &first)) + 8.0;
     let fit = crate::cleaners_draw::bar_fit(bar.w - 32.0, names_w + 14.0, short_w + 14.0, right_w, lead_w, size_w, title_w);
     let mut x = bar.x + 16.0;
     if fit.steps {
@@ -1061,14 +1062,14 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     k.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
     k.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, !have);
-    k.p.text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
+    k.p.theme_text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
     right -= gb_w + 8.0;
     let goal = Rect::new(right - 64.0, cy - 15.0, 64.0, 30.0);
     geo.goal = goal;
     right = goal.x - 8.0;
     if fit.lead {
         let lw = lead_w - 10.0;
-        k.p.text(Face::Ui, 12.0, right - lw, cy, lead, t.t2, lw + 1.0);
+        k.p.theme_text(Face::Ui, 12.0, right - lw, cy, lead, t.t2, lw + 1.0);
         right -= lead_w;
     }
     k.vline(right, bar.y + 16.0, bar.h - 32.0);
@@ -1079,10 +1080,10 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     let safe_label = if fit.safe_size { safe_long } else { safe_short };
     k.button_left_of(&mut right, cy, 30.0, &safe_label, None, Kind::Secondary, Hit::TickSafe, !have);
     let room = (right - 8.0 - x).max(0.0);
-    k.p.text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
+    k.p.theme_text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
     let sub = whole_sentences(k.p, &sub, room);
     let sub_c = if said.is_some() || pg.note.is_some() { t.warn } else if pg.window_note.is_some() { t.t2 } else { t.t3 };
-    k.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);
+    k.p.theme_text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);
     let _ = mix;
 }
 

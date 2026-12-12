@@ -122,11 +122,11 @@ pub fn fixed(page: &Page) -> Vec<(String, String)> {
 }
 
 /// The page drawn in the window under its title row.
-pub fn paint(page: &Page, sp: &mut SettingsPage, p: &mut Painter, v: &View) {
+pub fn paint(page: &Page, sp: &mut SettingsPage, p: &mut Painter, v: &View, anim: Option<&mut mdshared_ui::anim::Animator>) {
     sp.high_contrast = page.high_contrast;
-    p.fill(Rect::new(0.0, 0.0, v.w, v.h), sp.palette().page);
+    if p.frost_key().is_none() { p.fill(Rect::new(0.0, 0.0, v.w, v.h), sp.palette().page); }
     page.paint_title(p, v);
-    sp.draw(p, Rect::new(0.0, chrome::TITLE_H, v.w, v.h - chrome::TITLE_H), v.caret_on);
+    sp.draw_animated(p, Rect::new(0.0, chrome::TITLE_H, v.w, v.h - chrome::TITLE_H), v.caret_on, anim);
 }
 
 /// The index of `THEME_CHOICES` saved in `s` (0, Like Windows, when none).
