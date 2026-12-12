@@ -27,9 +27,6 @@ pub const OTHER_PLACE_DELETE: &str = concat!(returns_in!("Deleting results from 
 pub const THEME: &str = returns_in!("This theme option", "returns");
 pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 
-/// The administrator permission for Claude Code and Codex, under its switch.
-pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
-
 /// Settings > Scanning's Add folder (the system's folder dialog): the program folders already
 /// listed are kept, and each can be removed.
 pub const PROGRAM_FOLDERS: &str = returns_in!("Adding program folders", "returns");

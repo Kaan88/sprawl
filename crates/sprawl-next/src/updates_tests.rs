@@ -38,6 +38,7 @@ pub(crate) fn window(answer: Result<Option<Avail>, String>) -> (Next, Arc<Atomic
     n.profile = true;
     n.saves = true;
     n.drives_asked = true;
+    n.page.settings.remember("wizard_done", "1");
     let (posted, messages) = std::sync::mpsc::channel();
     n.post = Some(Poster::Test(posted));
     let written: Written = Arc::default();
@@ -267,7 +268,7 @@ fn the_daily_look_stays_quiet_twice_then_says_so_and_a_good_look_starts_over() {
 }
 
 #[test]
-fn the_automatic_look_needs_the_switch_and_a_run_that_may_go_online_and_no_wizard() {
+fn the_automatic_look_needs_completed_setup_and_the_switch_and_a_run_that_may_go_online() {
     let (mut n, _, _, _) = window(Ok(None));
     assert!(n.update_auto(), "the switch is on by default");
     n.page.settings.remember("oUpdates", "0");
@@ -277,7 +278,8 @@ fn the_automatic_look_needs_the_switch_and_a_run_that_may_go_online_and_no_wizar
     assert!(!n.update_auto(), "working offline");
     n.page.settings.remember("offline", "0");
     n.page.settings.remember("wizard_done", "0");
-    assert!(n.update_auto(), "the port has no wizard to wait for");
+    assert!(!n.update_auto(), "setup is still open");
+    n.page.settings.remember("wizard_done", "1");
     n.profile = false;
     assert!(!n.update_auto(), "a timing run");
     n.profile = true;
@@ -317,7 +319,7 @@ fn a_switch_that_is_off_sends_nothing_at_start_or_a_day_later() {
 }
 
 #[test]
-fn a_fresh_profile_with_no_wizard_done_gets_its_first_look_after_the_first_frame() {
+fn a_fresh_profile_gets_its_first_look_after_setup_is_done() {
     let (mut n, looks, _, messages) = window(Ok(None));
     n.page.settings = Settings::default();
     assert_eq!(n.page.settings.bool("wizard_done"), None);
@@ -327,8 +329,113 @@ fn a_fresh_profile_with_no_wizard_done_gets_its_first_look_after_the_first_frame
     assert!(nothing_was_asked(&looks), "not before the first frame");
     n.drives_asked = true;
     n.update_tick(now, |_| {});
+    assert!(nothing_was_asked(&looks));
+    n.page.settings.remember("wizard_done", "1");
+    n.update_tick(now, |_| {});
     deliver(&mut n, &messages);
     assert_eq!(looks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn network_choices_saved_on_finish_can_keep_the_held_first_look_from_sending() {
+    for key in ["offline", "oUpdates"] {
+        let (mut n, looks, _, _) = window(Ok(None));
+        n.page.settings.forget("wizard_done");
+        let now = Instant::now();
+        n.update_tick(now, |_| {});
+        n.page.settings.remember(key, if key == "offline" { "1" } else { "0" });
+        n.page.settings.remember("wizard_done", "1");
+        n.update_tick(now, |_| {});
+        assert!(nothing_was_asked(&looks), "saved {key}");
+    }
+}
+
+#[test]
+fn a_stale_window_checks_the_other_windows_network_choices_before_releasing_setup() {
+    for (key, value) in [("offline", "1"), ("oUpdates", "0")] {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-update-consent").unwrap();
+        let file = dir.path().join("Sprawl/settings.ini");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        let (mut second, looks, _, messages) = window(Ok(None));
+        let fixture = file.clone();
+        second.updater.network_settings = Some(Arc::new(move || Settings::load_from(&fixture)));
+        second.page.settings.forget("wizard_done");
+        let now = Instant::now();
+        second.update_tick(now, |_| {});
+        assert!(second.updater.schedule.held());
+
+        let mut first = Settings::load_from(&file);
+        first.set(key, value);
+        first.save_unstamped_to(&file).unwrap();
+        let mut second_save = second.page.settings.clone();
+        second_save.set_bool("wizard_done", true);
+        second_save.save_unstamped_to(&file).unwrap();
+        second.page.settings = second_save;
+        assert!(second.update_auto(), "this window's stale in-memory choices still allow updates");
+        let mut retry = None;
+        second.update_tick(now, |at| retry = Some(at));
+        let Msg::Update(Answer::Deferred) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected saved policy veto") };
+        second.update_answer(Answer::Deferred);
+        assert!(nothing_was_asked(&looks), "the saved {key} vetoes the held check");
+        assert!(!second.updater.running);
+        assert!(second.updater.schedule.held(), "a veto cannot consume the held check");
+        let mut settings = Settings::load_from(&file);
+        settings.set(key, if key == "offline" { "0" } else { "1" });
+        settings.save_unstamped_to(&file).unwrap();
+        second.update_tick(retry.expect("a held check retries"), |_| {});
+        deliver(&mut second, &messages);
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        assert!(!second.updater.schedule.held());
+    }
+}
+
+#[test]
+fn update_dispatch_reads_the_saved_policy_on_its_worker() {
+    let (mut n, looks, _, messages) = window(Ok(None));
+    let window_thread = std::thread::current().id();
+    n.updater.network_settings = Some(Arc::new(move || {
+        assert_ne!(std::thread::current().id(), window_thread);
+        Settings::default()
+    }));
+    n.update_look(true);
+    deliver(&mut n, &messages);
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_held_update_backs_off_after_each_saved_policy_veto() {
+    let (mut n, looks, _, messages) = window(Ok(None));
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let saved = offline.clone();
+    n.updater.network_settings = Some(Arc::new(move || {
+        let mut settings = Settings::default();
+        settings.remember("wizard_done", "1");
+        settings.remember("offline", if saved.load(Ordering::Acquire) { "1" } else { "0" });
+        settings
+    }));
+    n.page.settings.forget("wizard_done");
+    let mut now = Instant::now();
+    n.update_tick(now, |_| {});
+    n.page.settings.remember("wizard_done", "1");
+    for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+        let due = now + Duration::from_secs(seconds);
+        let mut armed = None;
+        n.update_tick(now, |at| armed = Some(at));
+        let Msg::Update(answer @ Answer::Deferred) = messages.recv_timeout(Duration::from_secs(5)).unwrap()
+            else { panic!("the saved offline setting should veto the check") };
+        n.update_answer(answer);
+        assert_eq!(armed, Some(due));
+        assert!(n.updater.schedule.held());
+        n.update_tick(due - Duration::from_millis(1), |_| panic!("the current retry is already armed"));
+        assert!(!n.updater.running);
+        now = due;
+    }
+    assert_eq!(looks.load(Ordering::SeqCst), 0);
+    offline.store(false, Ordering::Release);
+    n.update_tick(now, |_| {});
+    deliver(&mut n, &messages);
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    assert!(!n.updater.schedule.held());
 }
 
 #[test]

@@ -7,11 +7,12 @@
 //! in the row) are put on the form by id after it is made, and again when it is remade.
 
 use mdshared_ui::settings::{Form, FieldSuffix, Row, RowControls, Style, Value};
-use sprawl_advisor::config::Provider;
+use sprawl_advisor::{config::Provider, llm::models};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec};
 use sprawl_shell::wizard_logic;
 
 use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY, RECOVERY_HELP};
+use crate::settings_ai::{Action as AiAction, Field as AiField};
 
 /// What a row says of what a run that reads none of the user's data did not read (the recent
 /// searches, History on disk): never a count or a "Nothing yet" it does not know.
@@ -19,6 +20,8 @@ pub const NOT_READ: &str = "This run reads none of your data.";
 
 /// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
 pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
+const AI_ACTION_SLOT: usize = AiField::Effort as usize + 1;
+const AI_RISK_SLOT: usize = AI_ACTION_SLOT + AiAction::Remove as usize + 1;
 
 /// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
 /// nothing yet: the page says which function of the WinUI front end each one is waiting for.
@@ -38,6 +41,7 @@ pub enum Act {
     ClearRecent,
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
     RestoreDefaults,
+    Ai(AiAction),
     /// Copy the command that adds Sprawl to Claude Code.
     CopyMcpSetup,
     /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
@@ -45,11 +49,9 @@ pub enum Act {
     NotWired(&'static str),
 }
 
-/// What the row of a button that is not wired says, by the WinUI function it waits for: the AI
-/// rows and adding a program folder return in 2.1.
+/// What the row of a button that is not wired says, by the WinUI function it waits for.
 pub fn unwired_reason(why: &str) -> &'static str {
     match why.split(':').next().unwrap_or(why) {
-        w if w.starts_with("Wiz") => sprawl_shell::later::AI,
         "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
         "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
         _ => crate::settings_data::RETURNS_IN_2_1,
@@ -61,6 +63,7 @@ pub fn unwired_reason(why: &str) -> &'static str {
 pub enum Slot {
     /// A setting of the draft, by key.
     Pref(&'static str),
+    Ai(AiField),
     /// A fixed drive Search may read (its root, `D:\`).
     Drive(String),
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
@@ -181,6 +184,45 @@ fn alert_rows_explain_what_the_checks_read() {
 
 #[cfg(test)]
 #[test]
+fn settings_shows_setup_ai_choices_and_allows_editing_community_downloads() {
+    use crate::settings_data::{Env, Store, WIZARD_PROVIDER};
+    use sprawl_shell::settings::Settings;
+    let mut settings = Settings::default();
+    settings.remember(WIZARD_PROVIDER, "open-ai");
+    settings.remember("aiWebLookup", "1");
+    settings.remember("communityFetch", "1");
+    let draft = Draft::new(settings, Env::default(), Store::Never);
+    let mut rows = build(&draft, Sec::Ai, None, 0);
+    rows.refresh(&draft, true);
+    assert_eq!(rows.form.value(rows.id_of("ai").unwrap()), Some(Value::Choice(4)));
+    let web = rows.id_of("aiWebLookup").unwrap();
+    assert_eq!(rows.form.value(web), Some(Value::Bool(true)));
+    assert!(rows.form.disabled_reason(web).is_some());
+    let community = rows.id_of("communityFetch").unwrap();
+    assert_eq!(rows.form.value(community), Some(Value::Bool(true)));
+    assert_eq!(rows.form.disabled_reason(community), None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_wizard_renders_the_full_privacy_recycle_bin_and_network_disclosures() {
+    let d = Draft::for_setup(Default::default(), Default::default(), crate::settings_data::Store::Never);
+    let painted_text = |section| {
+        build_setup(&d, section, 0).form.rows().iter().filter_map(|row| match row {
+            Row::Toggle { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let cleaning = painted_text(5);
+    for key in ["privacyCleaners", "recycleOwn"] {
+        assert!(cleaning.iter().any(|label| label == prefs::get(key).unwrap().help));
+    }
+    assert!(painted_text(1).iter().any(|label| label.contains("may read small text files") && label.contains("request log")));
+    assert!(painted_text(0).iter().any(|label| label.contains("Ctrl+Shift+S") && label.contains("nothing else that sends data")));
+}
+
+#[cfg(test)]
+#[test]
 fn saved_scan_controls_describe_saving_and_retention() {
     let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
     assert_eq!(help("searchSnapshots"), "Search applies this change when the save completes");
@@ -224,6 +266,11 @@ impl<'a> Rows<'a> {
     fn add(&mut self, slot: Slot, make: impl FnOnce(u32) -> Row) -> u32 {
         let id = self.slots.len() as u32 + 1;
         self.slots.push(slot);
+        self.push_row(id, make);
+        id
+    }
+
+    fn push_row(&mut self, id: u32, make: impl FnOnce(u32) -> Row) {
         self.rows.push(make(id));
         if std::mem::take(&mut self.fresh) {
             self.first.push(id);
@@ -231,7 +278,6 @@ impl<'a> Rows<'a> {
         if let Some(key) = self.key.take() {
             self.keys.push((key, id));
         }
-        id
     }
 
     fn mark(&mut self, id: u32, m: Mark) {
@@ -267,6 +313,104 @@ impl<'a> Rows<'a> {
         id
     }
 
+    // Reserve ids for optional AI rows so changing their visibility preserves the
+    // identity of the other controls, including text fields with active selections.
+    fn ai_row(&mut self, base: usize, slot: Slot, make: impl FnOnce(u32) -> Row) -> u32 {
+        let offset = match slot {
+            Slot::Ai(field) => field as usize,
+            Slot::Act(Act::Ai(action)) => AI_ACTION_SLOT + action as usize,
+            Slot::Plain => AI_RISK_SLOT,
+            _ => unreachable!("provider editor slot"),
+        };
+        self.slots[base + offset] = slot;
+        let id = (base + offset + 1) as u32;
+        self.push_row(id, make);
+        id
+    }
+
+    fn ai_choice(&mut self, base: usize, field: AiField, label: &str, labels: &[&str], at: usize) {
+        self.key = Some(field.key());
+        let id = self.ai_row(base, Slot::Ai(field), |id| Row::choice(id, label, labels, at));
+        self.mark(id, Mark::Dropdown);
+    }
+
+    fn ai_text(&mut self, base: usize, field: AiField, label: &str, value: &str, hint: &str) {
+        self.key = Some(field.key());
+        self.ai_row(base, Slot::Ai(field), |id| {
+            let row = Row::text(id, label, value).placeholder(hint);
+            if field == AiField::Key { row.secret() } else { row }
+        });
+    }
+
+    fn ai_action(&mut self, base: usize, action: AiAction, label: &str, button: &str, hint: &str) {
+        let id = self.ai_row(base, Slot::Act(Act::Ai(action)), |id| Row::action(id, label, button));
+        if !hint.is_empty() { self.mark(id, Mark::Describe(hint.into())); }
+    }
+
+    fn ai(&mut self) {
+        let base = self.slots.len();
+        self.slots.resize(base + AI_RISK_SLOT + 1, Slot::Plain);
+        let editor = &self.d.ai;
+        let ai = &editor.config;
+        let fields = wizard_logic::provider_fields(ai.provider);
+        let labels: Vec<_> = Provider::ALL.iter().map(|p| p.label()).collect();
+        let at = Provider::ALL.iter().position(|p| *p == ai.provider).unwrap_or(0);
+        self.ai_choice(base, AiField::Provider, "Provider", &labels, at);
+        if !ai.customs.is_empty() {
+            let mut names = vec!["Choose a saved provider…"];
+            names.extend(ai.customs.iter().map(|entry| entry.name.as_str()));
+            let at = editor.saved_provider_pick();
+            self.ai_choice(base, AiField::Saved, "Saved providers", &names, at);
+        }
+        if fields.url {
+            let presets = models::preset_names();
+            let names: Vec<_> = presets.iter().map(String::as_str).collect();
+            self.ai_choice(base, AiField::Service, "Service", &names, models::preset_index(&ai.base_url));
+            self.ai_text(base, AiField::Address, "Server address", &ai.base_url, "https://api.openai.com/v1");
+            self.ai_text(base, AiField::Name, "Name for this provider", &ai.custom, "Optional");
+        }
+        if fields.key {
+            let hint = if editor.key_read_failed { "Couldn't check the saved API key" } else { wizard_logic::key_hint(editor.forgetting(), editor.has_key) };
+            self.ai_text(base, AiField::Key, "API key", editor.typed(), hint);
+        }
+        if fields.model {
+            let hint = if ai.provider == Provider::OpenAi { "Enter a model name" } else { "Provider default" };
+            self.ai_text(base, AiField::Model, "Model", &ai.model, hint);
+            let choices = editor.model_choices();
+            if !choices.is_empty() {
+                let mut labels = vec!["Choose a model…"];
+                labels.extend(choices.iter().map(String::as_str));
+                self.ai_choice(base, AiField::ModelList, "Available models", &labels, editor.model_pick());
+            }
+            let levels = editor.effort_levels();
+            if !levels.is_empty() {
+                let default = wizard_logic::effort_default(ai.provider, &levels);
+                let mut labels = vec![default.as_str()];
+                labels.extend(levels.iter().map(String::as_str));
+                let at = wizard_logic::effort_pick(&levels, ai.efforts.get(ai.model.trim()));
+                self.ai_choice(base, AiField::Effort, "Reasoning effort", &labels, at);
+            }
+        }
+        if fields.codex_risk {
+            let id = self.ai_row(base, Slot::Plain, |id| Row::toggle(id, sprawl_advisor::llm::codex::RISK, false));
+            self.mark(id, Mark::Paragraph);
+        }
+        if fields.model {
+            let help = if fields.load_models { "Checks the server and loads its list of models." } else { "Sends a short test message using your sign-in." };
+            self.ai_action(base, AiAction::Test, "Check the AI connection", "Test connection", help);
+        }
+        if fields.key && editor.has_key && !editor.forgetting() {
+            self.ai_action(base, AiAction::Forget, "Forget the saved API key", "Forget key", "The key is removed when you save.");
+        }
+        if fields.url && editor.has_saved_provider() {
+            self.ai_action(base, AiAction::Remove, "Remove this saved provider", "Remove", "The provider is removed when you save.");
+        }
+        self.ai_action(base, AiAction::Detect, "Find providers on this PC", "Detect local providers", "");
+        if editor.detected.as_ref().is_some_and(|found| found.suggest().provider != Provider::Off) {
+            self.ai_action(base, AiAction::UseDetected, "Use the suggested provider", "Use detected provider", "");
+        }
+    }
+
     /// The words of a setting's row: its name, without what its group already says.
     fn label_of(p: &Pref) -> String {
         let label = p.label.trim_end_matches(" (as administrator)");
@@ -282,7 +426,7 @@ impl<'a> Rows<'a> {
     /// The row of a setting of the draft by its kind.
     fn pref(&mut self, p: &'static Pref) {
         let v = self.d.get(p.key).to_string();
-        let help = help_of(p);
+        let help = if self.d.setup { String::new() } else { help_of(p) };
         let label = Self::label_of(p);
         let label = label.as_str();
         let id = match &p.kind {
@@ -479,24 +623,7 @@ impl<'a> Rows<'a> {
                 }
                 self.paragraph(&text);
             }
-            "ai" => {
-                let ai = &env.ai;
-                let f = wizard_logic::provider_fields(ai.provider);
-                let labels: Vec<&str> = Provider::ALL.iter().map(|p| p.label()).collect();
-                let at = Provider::ALL.iter().position(|p| *p == ai.provider).unwrap_or(0);
-                let id = self.add(Slot::Act(Act::NotWired("WizProvider")), |id| Row::choice(id, "Provider", &labels, at));
-                self.mark(id, Mark::Dropdown);
-                if f.url {
-                    self.add(Slot::Act(Act::NotWired("WizUrl")), |id| Row::text(id, "Server address", ai.base_url.clone()).placeholder("https://api.openai.com/v1"));
-                }
-                if f.key {
-                    let hint = wizard_logic::key_hint(false, env.has_key);
-                    self.add(Slot::Act(Act::NotWired("WizKey")), |id| Row::text(id, "API key", "").placeholder(hint).secret());
-                }
-                if f.model {
-                    self.add(Slot::Act(Act::NotWired("WizModel")), |id| Row::text(id, "Model", ai.model.clone()).placeholder("Model name"));
-                }
-            }
+            "ai" => self.ai(),
             "aiLog" => {
                 self.action(Act::NotWired("PfB_logOpen: open the request log"), p.label, "Open", &env.log);
                 self.action(Act::NotWired("PfB_logClear: clear the request log"), "Clear the request log", "Clear", "");
@@ -549,7 +676,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
                 }
                 // the web lookup shows once a provider is chosen (`wizard_provider_rows`)
                 "aiWebLookup" => {
-                    if d.env.ai.provider != Provider::Off {
+                    if d.ai.config.provider != Provider::Off {
                         r.key = Some(key);
                         r.pref(p);
                     }
@@ -570,13 +697,81 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         if *name == "Privacy and backups" {
             r.describe(name, "Put back asks first, then takes effect at once.");
         }
+        if *name == "Offline and downloads" {
+            r.describe(name, &d.env.community_status);
+        }
         if *name == "Low space" || (*name == "Folder growth" && only.is_some()) {
-            if let Some(status) = d.env.alert_task.status() {
+            if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
                 r.describe(name, status);
             }
         }
     }
     finish(r, only, true, sec != Sec::Ai)
+}
+
+pub(crate) fn build_setup(d: &Draft, step: usize, list_page: usize) -> Built {
+    use crate::settings_data::WIZARD_PROVIDER;
+    let mut rows = Rows::new(d, list_page);
+    let (title, _, subtitle, keys) = prefs::WIZARD[step];
+    rows.header(if step == 0 { "Welcome to Sprawl" } else { title });
+    rows.paragraph(subtitle);
+    if step == 0 {
+        rows.paragraph("A few choices before you start, all optional, and each one is in Settings (Ctrl+Shift+S) too. Once setup is finished or skipped, Sprawl looks on GitHub for a newer version (Network turns that off); nothing else that sends data is on unless you choose it. Recent searches are kept on this PC; Scanning and search turns that off.");
+        for (title, _, subtitle, _) in &prefs::WIZARD[1..] {
+            rows.paragraph(&format!("{title} · {subtitle}"));
+        }
+    }
+    for &key in keys {
+        if key == "aiWebLookup" && d.index(WIZARD_PROVIDER) == 0 {
+            continue;
+        }
+        rows.key = Some(key);
+        let pref = prefs::get(key).expect("wizard preference");
+        match key {
+            "ai" => {
+                let labels: Vec<_> = Provider::ALL.iter().map(|p| p.label()).collect();
+                let id = rows.add(Slot::Pref(WIZARD_PROVIDER), |id| Row::choice(id, "Provider", &labels, d.index(WIZARD_PROVIDER)));
+                rows.mark(id, Mark::Dropdown);
+                rows.paragraph("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup. See Logs and integrations for the request log.");
+                rows.paragraph("Manage API keys and test connections in Settings.");
+                if wizard_logic::provider_at(d.index(WIZARD_PROVIDER)) == Provider::Codex {
+                    rows.paragraph(sprawl_advisor::llm::codex::RISK);
+                }
+            }
+            "searchDrivesOn" => {
+                if !d.env.drives.is_empty() {
+                    let count = sprawl_shell::format::plural(d.env.drives.len() as u64, "fixed drive");
+                    rows.key = None;
+                    rows.paragraph(&format!("{count} available for Search"));
+                    rows.key = Some(key);
+                }
+                rows.custom(pref);
+            }
+            _ => rows.setup_pref(pref),
+        }
+        rows.key = None;
+    }
+    if keys.contains(&"snapshots") {
+        rows.header("Disk space alerts");
+        if let Some(status) = d.env.alert_task.status_from_settings(&d.settings) {
+            rows.paragraph(status);
+        }
+        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+            rows.setup_pref(prefs::get(key).expect("alert preference"));
+        }
+    }
+    let mut built = finish(rows, None, false, false);
+    built.refresh(d, false);
+    built
+}
+
+impl Rows<'_> {
+    fn setup_pref(&mut self, pref: &'static Pref) {
+        self.pref(pref);
+        if !pref.help.is_empty() {
+            self.paragraph(pref.help);
+        }
+    }
 }
 
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
@@ -634,6 +829,25 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    pub(crate) fn keep_form(&mut self, draft: &Draft, mut before: Form) {
+        before.set_rows(self.form.rows().to_vec());
+        self.form = before;
+        self.apply();
+        self.refresh(draft, true);
+    }
+
+    pub(crate) fn set_community_status(&mut self, status: &str) {
+        for (heading, text) in self.group_help.iter_mut().filter(|(heading, _)| heading == "Offline and downloads") {
+            status.clone_into(text);
+            self.form.describe_group(heading, status);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn group_description(&self, heading: &str) -> Option<&str> {
+        self.group_help.iter().find(|(name, _)| name == heading).map(|(_, text)| text.as_str())
+    }
+
     pub(crate) fn set_alert_status(&mut self, status: &str) {
         for (group, text) in self.group_help.iter_mut().filter(|(name, _)| matches!(name.as_str(), "Low space" | "Folder growth")) {
             status.clone_into(text);
@@ -697,6 +911,9 @@ impl Built {
     /// and the page allow (Work offline, Keep scan history, the settings not wired yet).
     pub fn refresh(&mut self, d: &Draft, values: bool) {
         let offline = d.on("offline");
+        let ai_fixed = d.ai.unavailable(&d.store);
+        let ai_refusal = d.ai.request_refusal(&d.store, d.ai_saved_offline, offline);
+        if let Some(id) = self.id_of("offline") { self.form.set_value(id, Value::Bool(offline)); }
         for (i, slot) in self.slots.clone().iter().enumerate() {
             let id = i as u32 + 1;
             if let Slot::Look(key) = slot {
@@ -707,11 +924,22 @@ impl Built {
                 continue;
             }
             let Slot::Pref(key) = slot else {
-                // the AI rows (shown as the draft of a provider that is saved by the AI step),
-                // and Add folder: each says when it returns
-                if let Slot::Act(Act::NotWired(why)) = slot {
-                    self.form.set_disabled(id, Some(unwired_reason(why).into()));
-                }
+                let reason = match slot {
+                    Slot::Ai(AiField::ModelList) => {
+                        self.form.set_value(id, Value::Choice(d.ai.model_pick()));
+                        ai_fixed
+                    }
+                    Slot::Ai(AiField::Effort) => {
+                        let saved = d.ai.config.efforts.get(d.ai.config.model.trim());
+                        self.form.set_value(id, Value::Choice(wizard_logic::effort_pick(&d.ai.effort_levels(), saved)));
+                        ai_fixed
+                    }
+                    Slot::Ai(_) | Slot::Act(Act::Ai(AiAction::Forget | AiAction::Remove)) => ai_fixed,
+                    Slot::Act(Act::Ai(_)) => ai_refusal.or_else(|| d.ai.running().then_some("An AI check is running")),
+                    Slot::Act(Act::NotWired(why)) => Some(unwired_reason(why)),
+                    _ => continue,
+                };
+                self.form.set_disabled(id, reason.map(String::from));
                 continue;
             };
             let Some(p) = prefs::get(key) else { continue };
@@ -727,11 +955,19 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if not_wired(key) {
+            let reason = if *key == "oExplorer" && d.env.explorer_busy {
+                Some(crate::settings_data::MENU_BUSY)
+            } else if *key == "oExplorer" && d.env.explorer_unavailable {
+                Some(crate::settings_data::MENU_UNAVAILABLE)
+            } else if *key == crate::community_downloads::SETTING && d.env.community_loading {
+                Some("Reading your community cleaner preference.")
+            } else if not_wired(key) && !(d.setup && crate::settings_data::setup_only(key)) {
                 Some(not_wired_reason(key))
             } else if crate::settings_data::is_admin(key) && !d.env.elevated {
                 // greyed unless elevated: the store they are kept in takes no other writer
                 Some(crate::settings_data::ADMIN_ONLY)
+            } else if *key == "aiWebLookup" && !d.setup {
+                ai_refusal
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
             } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {

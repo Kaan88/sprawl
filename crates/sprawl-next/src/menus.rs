@@ -55,6 +55,7 @@ pub enum Cmd {
     Exit,
     /// Options, Settings... (Ctrl+Shift+S): the Settings page over the window.
     Settings,
+    SetupWizard,
     Tweaks,
     About,
     Shortcuts,
@@ -101,6 +102,8 @@ pub enum Cmd {
     /// File, Delete (to Recycle Bin) (Delete) and Delete (No undelete possible) (Shift+Delete,
     /// `true`): the rows picked in Tree View, File View or Search, through the manual Delete.
     Delete(bool),
+    /// File, Wipe Free Space on the Selected Drive: asks about the reviewed volume.
+    WipeFree,
 }
 
 /// The results table's column ids, shared with the page.
@@ -179,8 +182,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         // the manual Delete of the rows picked in Tree View, File View or Search (deleting.rs)
         on(Cmd::Delete(false), "Delete (to Recycle Bin)", "Delete").sep(),
         on(Cmd::Delete(true), "Delete (No undelete possible)", "Shift+Delete"),
-        // overwrites a drive's free space: wired to nothing in the window step
-        off("Wipe Free Space on the Selected Drive...", ""),
+        on(Cmd::WipeFree, "Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
         on(Cmd::View(ViewCmd::CopyInfo), "Copy file and size info to clipboard", "Ctrl+Shift+C"),
         on(Cmd::ExportTypes, "Export File Types to CSV file...", "Ctrl+Shift+X"),
@@ -240,8 +242,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
         Node::new(on(Cmd::RestartAdmin, "Restart as Administrator", "").checked(false).sep()),
         Node::new(on(Cmd::AlwaysAdmin, "Always Run as Administrator", "").checked(s.bool("oAlwaysAdmin").unwrap_or(false))),
         Node::new(on(Cmd::ExplorerMenu, "Add \"Scan with Sprawl\" to Explorer", "").checked(t.explorer)),
-        // the setup wizard: Part 4, with Settings
-        Node::new(off("Setup Wizard...", "").checked(false).sep()),
+        Node::new(on(Cmd::SetupWizard, "Setup Wizard...", "").checked(false).sep()),
     ]
 }
 
@@ -365,6 +366,14 @@ mod tests {
         let menus = [file(), options(&s, Ticks::from(&s, false)), help(&s)];
         assert_eq!(menus.iter().map(|m| m.title()).collect::<Vec<_>>(), ["&File", "&Options", "&Help"]);
         assert!(menus.iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn free_space_wipe_is_a_file_command_without_a_shortcut() {
+        let menu = file_nodes();
+        let wipe = menu.iter().map(|node| &node.item).find(|item| item.id == Cmd::WipeFree).unwrap();
+        assert_eq!(wipe.label, "Wipe Free Space on the Selected Drive...");
+        assert!(wipe.enabled && wipe.hint.is_empty());
     }
 
     #[test]

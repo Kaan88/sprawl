@@ -56,7 +56,7 @@ pub fn command_section(cmd: Cmd) -> Option<Sec> {
     }
 }
 
-fn section_index(section: Sec) -> usize {
+pub(crate) fn section_index(section: Sec) -> usize {
     Sec::ALL.iter().position(|&s| s == section).unwrap_or(0)
 }
 
@@ -103,16 +103,13 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
 }
 
 /// What the page shows of the system, from what the window already has (the fixed drives it
-/// read on its thread after the first frame) and from the machine, read only: the AI provider,
-/// whether a key is saved for it, the five administrator permissions. Explorer's menu is read
+/// read on its thread after the first frame) and from the machine, read only: the five
+/// administrator permissions. Explorer's menu is read
 /// by the caller, through the window's [`MenuIo`](settings_data::MenuIo). A picture uses
 /// [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
     env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
-    env.ai = sprawl_advisor::config::AiConfig::load();
-    // read only: `has_key` would move a key kept under the app's old name
-    env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
     // the registry backups, read once here as 1.0.16 reads them when the page shows them (never
     // in a run that reads none of the user's)
     env.backups = (!crate::clean_flow::process_sealed()).then(sprawl_advisor::regclean::backups);
@@ -286,14 +283,105 @@ fn folder(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(|a| PathBuf::from(a).join("Sprawl")).filter(|p| p.is_dir())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ModalCaption {
+    Redraw,
+    Drag,
+    Close,
+    Maximize,
+    Minimize,
+}
+
 impl Next {
+    /// The caption belongs to the window even while Settings or setup owns content input.
+    pub(crate) fn modal_caption_input(&mut self, width: f32, event: &Event) -> Option<ModalCaption> {
+        let at = |x, y| caption_at(width, x, y).map(Hover::Caption);
+        match *event {
+            Event::PointerMove { x, y } if y < chrome::TITLE_H => {
+                self.page.hover = at(x, y);
+                Some(ModalCaption::Redraw)
+            }
+            Event::Press { x, y, button: Button::Left, clicks } if y < chrome::TITLE_H => {
+                if let Some(over) = at(x, y) {
+                    self.page.armed.press(over);
+                    Some(ModalCaption::Redraw)
+                } else {
+                    Some(if clicks == 2 { ModalCaption::Maximize } else { ModalCaption::Drag })
+                }
+            }
+            Event::Release { x, y, button: Button::Left } if matches!(self.page.armed.held(), Some(Hover::Caption(_))) => {
+                Some(match self.page.armed.release(at(x, y).as_ref()) {
+                    Some(Hover::Caption(WinButton::Close)) => ModalCaption::Close,
+                    Some(Hover::Caption(WinButton::Max)) => ModalCaption::Maximize,
+                    Some(Hover::Caption(WinButton::Min)) => ModalCaption::Minimize,
+                    _ => ModalCaption::Redraw,
+                })
+            }
+            Event::PointerMove { .. } | Event::PointerLeave => {
+                self.page.hover = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn modal_caption_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(effect) = self.modal_caption_input(cx.size().0, event) else { return false };
+        match effect {
+            ModalCaption::Close => self.close_window(cx),
+            ModalCaption::Maximize => cx.toggle_maximize(),
+            ModalCaption::Minimize => cx.minimize(),
+            ModalCaption::Drag => cx.drag_window(),
+            ModalCaption::Redraw => {}
+        }
+        cx.request_redraw_all();
+        true
+    }
+
     /// Opens Settings on General or the requested section. An open draft stays staged.
     pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>, section: Sec) {
         let opened = self.open_settings_section(section, platform_dark(), env_of);
         if opened {
             cx.set_title("Settings - Sprawl");
         }
+        self.refresh_settings_alert_status();
         cx.request_redraw_all();
+    }
+
+    fn refresh_settings_alert_status(&mut self) {
+        let Some(sp) = self.settings_open.as_ref().filter(|sp| sp.section_of() == Sec::History) else { return };
+        let Some(post) = self.post.clone() else { return };
+        let task = sp.draft.env.alert_task.clone();
+        self.settings_alert_read_id += 1;
+        let id = self.settings_alert_read_id;
+        std::thread::spawn(move || {
+            if let Some(status) = task.status() {
+                post.send(Msg::AlertStatus(id, status));
+            }
+        });
+    }
+
+    pub(crate) fn take_settings_alert_status(&mut self, id: u64, status: &str) {
+        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_alert_read_id) {
+            sp.take_alert_status(status);
+        }
+    }
+
+    fn read_settings_community_choice(&mut self, read: impl FnOnce() -> Option<bool> + Send + 'static) {
+        let Some(post) = self.post.clone() else { return };
+        let Some(sp) = self.settings_open.as_mut() else { return };
+        if sp.draft.env.community.is_some() || crate::community_downloads::Preferences::read(&sp.draft.settings).choice.is_some() {
+            return;
+        }
+        let id = self.settings_community_read_id;
+        sp.draft.env.community_loading = true;
+        std::thread::spawn(move || post.send(Msg::SettingsCommunityChoice(id, read())));
+    }
+
+    pub(crate) fn take_settings_community_choice(&mut self, id: u64, choice: Option<bool>) {
+        if let Some(sp) = self.settings_open.as_mut().filter(|_| id == self.settings_community_read_id) {
+            sp.take_community_fallback(choice);
+        }
     }
 
     /// [`open_settings`](Self::open_settings) but the window's title and redraw: true when the
@@ -304,6 +392,7 @@ impl Next {
             if !sp.closing() {
                 sp.open(sec);
             }
+            self.load_settings_keep_list();
             return false;
         }
         // not over a review: a setting saved there (the Recycle Bin) would change what its
@@ -322,10 +411,14 @@ impl Next {
             body.hide();
         }
         let mut env = env(&self.page);
+        env.ai_io = env.ai_io.or(self.ai_io);
         // the Keep list as the Advisor's memory has it (read now, when no read has: 1.0.16's
         // `memory_ready`); a picture's stand-ins stay
         if env.kept.is_none() {
             env.kept = self.keep_list();
+        }
+        if let Some(status) = self.community_status() {
+            env.community_status = status;
         }
         // how many recent searches are kept, as their file holds them now (a picture's stand-in
         // stays)
@@ -338,7 +431,10 @@ impl Next {
         // "Scan with Sprawl" is read, and Save adds or removes it, through the window's own seam
         // (the registry's only in the window `main` makes)
         env.menu = self.explorer_menu;
-        env.explorer = (self.explorer_menu.installed)();
+        let explorer = self.read_explorer_menu();
+        env.explorer = explorer.value().unwrap_or(self.page.explorer_menu);
+        env.explorer_busy = explorer == settings_data::MenuRead::Busy;
+        env.explorer_unavailable = explorer == settings_data::MenuRead::Unavailable;
         env.alert_task = self.alert_task.clone();
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
@@ -349,7 +445,16 @@ impl Next {
             sp.draft.history.base = sprawl_advisor::history::base_dir();
             sp.draft.history.wake = self.history_disk_wake.clone();
         }
+        if let Some(proxy) = self.proxy.clone() {
+            sp.ai_wake = Some(std::sync::Arc::new(move || { proxy.send(Msg::SettingsAi); }));
+        }
         self.settings_open = Some(sp);
+        self.load_settings_keep_list();
+        self.settings_alert_read_id += 1;
+        self.settings_community_read_id += 1;
+        if self.saves {
+            self.read_settings_community_choice(settings_data::read_community_choice);
+        }
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
         true
     }
@@ -359,20 +464,24 @@ impl Next {
         self.page.slots.get(self.page.tab).is_some_and(|s| s.sheet_open()).then_some(SETTINGS_OVER_REVIEW)
     }
 
-    /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
-    fn close_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// Leave the Settings page and restore the saved appearance.
+    fn leave_settings(&mut self) {
         // a Clear History still running goes on; the window waits for it at its close
         self.keep_history_clears();
         self.settings_open = None;
-        cx.cancel_timer(SCROLL);
-        cx.cancel_timer(FIND_TIMER);
         if let Some(t) = self.title_before.take() {
             self.page.title = t;
         }
+        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
+        self.mode = saved_mode(&self.page.settings);
+    }
+
+    fn show_settings_closed(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.cancel_timer(SCROLL);
+        cx.cancel_timer(FIND_TIMER);
         let root = self.page.tree.as_ref().map(|t| t.root_path.clone());
         self.set_title(cx, root.as_deref());
-        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
-        self.set_mode(cx, saved_mode(&self.page.settings));
+        self.set_mode(cx, self.mode);
         cx.request_redraw_all();
     }
 
@@ -390,11 +499,18 @@ impl Next {
     /// (the caption's Close, Alt+F4 and the taskbar's Close, a timed close), and a page with
     /// changes not saved asks to save them, close without them, or stay.
     pub(crate) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.close_after_operation(true, |next, out| next.settings_outcome(cx, out));
+    }
+
+    pub(crate) fn close_after_operation(&mut self, requested: bool, effect: impl FnOnce(&mut Self, Outcome)) {
+        if !requested || self.hold_setup_close() {
+            return;
+        }
         let out = match self.settings_open.as_mut() {
             Some(sp) => sp.ask_close(),
             None => Outcome::Quit,
         };
-        self.settings_outcome(cx, out);
+        effect(self, out);
     }
 
     /// What the page asked of the window.
@@ -413,6 +529,10 @@ impl Next {
                 self.quit_saved(view);
                 Outcome::Quit
             }
+            Outcome::Closed | Outcome::DiscardAndQuit => {
+                self.leave_settings();
+                out
+            }
             Outcome::Saved(keys) => self.take_saved(view, &keys).map_or(Outcome::Redraw, Outcome::Mode),
             Outcome::AskPutBack(i) => {
                 let busy = self.put_back_refusal();
@@ -429,6 +549,20 @@ impl Next {
     fn keep_list(&mut self) -> Option<Vec<String>> {
         let body = self.page.slots.get_mut(crate::page::CLEANERS_TAB).and_then(|s| s.body())?;
         body.keep_list().map(|k| k.iter().map(|p| p.display().to_string()).collect())
+    }
+
+    fn load_settings_keep_list(&mut self) {
+        if self.settings_open.as_ref().is_some_and(|sp| sp.section_of() == Sec::Cleaning && sp.draft.env.kept.is_none()) {
+            if let Some(kept) = self.keep_list() {
+                if let Some(sp) = &mut self.settings_open {
+                    sp.take_keep_list(kept);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn community_status(&mut self) -> Option<String> {
+        self.page.slots.get_mut(crate::page::CLEANERS_TAB)?.body()?.community_status()
     }
 
     /// Settings' Keep list Add or Remove: made and saved at once by the Cleaners tab's memory
@@ -509,7 +643,11 @@ impl Next {
         match out {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
-            Outcome::Closed => return self.close_settings(cx),
+            Outcome::Closed => return self.show_settings_closed(cx),
+            Outcome::DiscardAndQuit => {
+                self.show_settings_closed(cx);
+                return self.quit_window(cx);
+            }
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
@@ -607,11 +745,15 @@ impl Next {
         if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
             sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
         }
+        if self.ai_io.is_some() && keys.contains(&crate::settings_ai::CLI_ADMIN_KEY) {
+            sprawl_advisor::ELEVATED_CLAUDE_CODE.store((self.admin_io.get)(crate::settings_ai::CLI_ADMIN_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
         // Explorer's menu is not in the file: Options ticks what the Save left in the registry
         if keys.contains(&"oExplorer") {
             let there = sp.draft.env.explorer;
+            self.explorer_menu_pending |= sp.draft.env.explorer_busy;
             self.page.set_explorer_menu(there);
         }
         let sp = self.settings_open.as_ref()?;
@@ -645,12 +787,22 @@ impl Next {
         })
     }
 
-    fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {
+    pub(crate) fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {
         if keys.is_empty() {
             return None;
         }
         let saved = with_saved(&self.page.settings, written, keys);
         let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
+        if stored.iter().any(|key| matches!(*key, "offline" | "oUpdates")) {
+            self.reset_held_update_retry();
+        }
+        if stored.iter().any(|key| crate::alert_task::changes_task(key)) {
+            self.settings_alert_read_id += 1;
+            if let Some(sp) = self.settings_open.as_mut() {
+                sp.saved_alert_settings();
+            }
+            self.refresh_settings_alert_status();
+        }
         if stored.contains(&"decimal") {
             sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
         }
@@ -706,7 +858,9 @@ impl Next {
             cx.request_redraw_all();
             return true;
         }
-        let (w, _) = cx.size();
+        if self.modal_caption_event(cx, event) {
+            return true;
+        }
         match event {
             // the system's light or dark and contrast, for the page's Like Windows (the window
             // takes them too)
@@ -724,44 +878,14 @@ impl Next {
                 return false;
             }
             Event::Focus(true) => {
+                self.refresh_settings_alert_status();
                 if let Some(sp) = self.settings_open.as_mut() {
-                    sp.refresh_alert_status();
+                    sp.refresh_ai_offline();
                 }
                 return false;
             }
             Event::CloseRequested => {
                 self.close_window(cx);
-                return true;
-            }
-            Event::PointerMove { x, y } if *y < chrome::TITLE_H => {
-                let over = caption_at(w, *x, *y).map(Hover::Caption);
-                if over != self.page.hover {
-                    self.page.hover = over;
-                    cx.request_redraw_all();
-                }
-                return true;
-            }
-            Event::PointerMove { .. } | Event::PointerLeave if self.page.hover.take().is_some() => cx.request_redraw_all(),
-            Event::Press { x, y, button: Button::Left, clicks } if *y < chrome::TITLE_H => {
-                match caption_at(w, *x, *y) {
-                    Some(b) => {
-                        self.page.armed.press(Hover::Caption(b));
-                    }
-                    None if *clicks == 2 => cx.title_double_click(),
-                    None => cx.drag_window(),
-                }
-                cx.request_redraw_all();
-                return true;
-            }
-            Event::Release { x, y, button: Button::Left } if self.page.armed.held().is_some() => {
-                let over = caption_at(w, *x, *y).map(Hover::Caption);
-                match self.page.armed.release(over.as_ref()) {
-                    Some(Hover::Caption(WinButton::Close)) => self.close_window(cx),
-                    Some(Hover::Caption(WinButton::Max)) => cx.toggle_maximize(),
-                    Some(Hover::Caption(WinButton::Min)) => cx.minimize(),
-                    _ => {}
-                }
-                cx.request_redraw_all();
                 return true;
             }
             _ => {}
@@ -771,7 +895,12 @@ impl Next {
             return false;
         }
         let Some(sp) = self.settings_open.as_mut() else { return false };
+        let before = sp.section_of();
         let out = sp.event(cx, event);
+        if before != sp.section_of() {
+            self.load_settings_keep_list();
+            self.refresh_settings_alert_status();
+        }
         self.settings_outcome(cx, out);
         cx.request_redraw_all();
         true
@@ -806,6 +935,37 @@ mod tests {
     use crate::settings_data::tests::scratch;
     use crate::settings_page::Outcome;
     use crate::Args;
+
+    #[test]
+    fn settings_skips_the_legacy_community_read_with_a_saved_choice() {
+        let (mut n, _, _, messages) = crate::updates_tests::window(Ok(None));
+        n.saves = false;
+        n.page.settings.remember("communityFetch", "0");
+        assert!(n.open_settings_section(Sec::Ai, true, |_| Env::default()));
+        n.read_settings_community_choice(|| panic!("the saved choice must skip the legacy read"));
+        let sp = n.settings_open.as_ref().unwrap();
+        assert!(!sp.draft.env.community_loading && !sp.draft.on("communityFetch"));
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn settings_reads_the_legacy_community_choice_on_a_worker_when_needed() {
+        let (mut n, _, _, messages) = crate::updates_tests::window(Ok(None));
+        n.saves = false;
+        assert!(n.open_settings_section(Sec::Ai, true, |_| Env::default()));
+        let ui = std::thread::current().id();
+        n.read_settings_community_choice(move || {
+            assert_ne!(std::thread::current().id(), ui);
+            Some(true)
+        });
+        assert!(n.settings_open.as_ref().unwrap().draft.env.community_loading);
+        let Msg::SettingsCommunityChoice(id, choice) = messages.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+            else { panic!("no community choice") };
+        n.take_settings_community_choice(id, choice);
+        let sp = n.settings_open.as_ref().unwrap();
+        assert!(sp.draft.on("communityFetch"));
+        assert!(!sp.draft.env.community_loading && !sp.draft.dirty());
+    }
     use mdshared_ui::gfx::Gfx;
 
     #[test]

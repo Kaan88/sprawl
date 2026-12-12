@@ -16,7 +16,7 @@ use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use sprawl_shell::manual_delete::{self as md, Picked};
 
-use crate::deleting::{Btn, Modal, Scene};
+use crate::deleting::{Btn, Scene};
 use crate::page;
 use crate::rowmenu::{MapTile, SearchRows};
 use crate::tabs::DeleteRows;
@@ -139,7 +139,7 @@ impl Next {
         if let Some(foot) = self.page.deleting.foot.take() {
             self.page.said = (!foot.is_empty()).then_some(foot);
         }
-        let running = self.page.deleting.run.is_some();
+        let running = self.page.deleting.is_running();
         if running != self.delete_file_op {
             self.delete_file_op = running;
             if let Some(b) = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body()) {
@@ -185,10 +185,8 @@ impl Next {
             }
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
-                let scene = self.delete_scene();
-                self.page.deleting.answer(&scene, btn);
                 self.page.delete_bar.cancel();
-                self.delete_settle();
+                self.answer_delete_sheet(btn, !is_escape(event), |next, out| next.settings_outcome(cx, out));
             }
             cx.request_redraw_all();
             return true;
@@ -225,11 +223,28 @@ impl Next {
         }
     }
 
+    pub(crate) fn answer_delete_sheet(&mut self, btn: Btn, acknowledged: bool, effect: impl FnOnce(&mut Self, crate::settings_page::Outcome)) {
+        if matches!(self.page.deleting.modals.front(), Some(crate::deleting::Modal::Recovery { .. })) {
+            if let Some(crate::deleting::Modal::Recovery { ack, .. }) = self.page.deleting.modals.pop_front() {
+                if acknowledged && btn == Btn::No { self.acknowledge_wipe_recovery(ack); }
+            }
+            return;
+        }
+        let scene = if matches!(self.page.deleting.modals.front(), Some(crate::deleting::Modal::ConfirmWipe { .. })) {
+            self.wipe_scene()
+        } else {
+            self.delete_scene()
+        };
+        let close = self.page.deleting.answer(&scene, btn);
+        self.delete_settle();
+        self.close_after_operation(close, effect);
+    }
+
     /// An event on the sheet: the button it answers, if any. `double_click`: the system's
     /// double-click time (a press within it of the sheet's first drawing is not counted).
     pub(crate) fn delete_sheet_event(&mut self, event: &Event, now: Instant, double_click: std::time::Duration) -> Option<Btn> {
         let m = self.page.deleting.modals.front_mut()?;
-        let two = matches!(m, Modal::Confirm { .. });
+        let two = m.two_buttons();
         let ui = m.ui();
         // the words' scroll bar first
         let (bars, mut vp) = crate::delete_draw::sheet_bars(ui);
@@ -280,6 +295,7 @@ pub(crate) fn is_escape(event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deleting::Modal;
     use crate::{find, Marks, Page};
     use sprawl_shell::settings::Settings;
     use std::sync::atomic::AtomicBool;

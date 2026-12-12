@@ -141,13 +141,23 @@ fn host_allowed(host: &str, hosts: &[&str]) -> bool {
 /// only to a host in `hosts` (exact names, or `.example.com` for any host under it). For
 /// downloads, such as Sprawl's own updates.
 pub fn download(url: &str, hosts: &[&str], headers: &[(&str, String)], max: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    download_checked(url, hosts, headers, max, timeout, &mut || Ok(()))
+}
+
+/// A caller's policy can veto each request, including a redirect after a request already sent.
+pub fn download_checked(url: &str, hosts: &[&str], headers: &[(&str, String)], max: usize, timeout: Duration, permit: &mut dyn FnMut() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    download_requests(url, hosts, permit, |url| request_raw("GET", url, headers, None, timeout, None, max))
+}
+
+fn download_requests(url: &str, hosts: &[&str], permit: &mut dyn FnMut() -> Result<(), String>, mut request: impl FnMut(&str) -> Result<Raw, String>) -> Result<Vec<u8>, String> {
     let mut url = url.to_string();
     for _ in 0..6 {
         let (secure, host, _, _) = split_url(&url)?;
         if !secure || !host_allowed(&host, hosts) {
             return Err(format!("refused to download from {host}"));
         }
-        let r = request_raw("GET", &url, headers, None, timeout, None, max)?;
+        permit()?;
+        let r = request(&url)?;
         match r.status {
             200..=299 => return Ok(r.body),
             301 | 302 | 303 | 307 | 308 => url = r.location.ok_or("a redirect without an address")?,
@@ -155,6 +165,21 @@ pub fn download(url: &str, hosts: &[&str], headers: &[(&str, String)], max: usiz
         }
     }
     Err("too many redirects".into())
+}
+
+#[test]
+fn download_checks_policy_again_before_following_a_redirect() {
+    let offline = std::cell::Cell::new(false);
+    let requests = std::cell::Cell::new(0);
+    let result = download_requests("https://github.com/release", &["github.com"], &mut || {
+        if offline.get() { Err("Working offline".into()) } else { Ok(()) }
+    }, |_| {
+        requests.set(requests.get() + 1);
+        offline.set(true);
+        Ok(Raw { status: 302, retry_after: None, location: Some("https://github.com/asset".into()), body: Vec::new() })
+    });
+    assert_eq!(result, Err("Working offline".into()));
+    assert_eq!(requests.get(), 1);
 }
 
 /// POST `body` (JSON) to `url` with `headers`.
@@ -253,6 +278,9 @@ fn request_raw(verb: &str, url: &str, headers: &[(&str, String)], body: Option<&
         }
         let body = body.unwrap_or(&[]);
         let len = u32::try_from(body.len()).map_err(|_| "request too big".to_string())?;
+        if crate::offline() {
+            return Err(crate::OFFLINE_MSG.into());
+        }
         if WinHttpSendRequest(request.0, null(), 0, body.as_ptr().cast(), len, len, 0) == 0 {
             return Err(last_error(&format!("sending to {host}")));
         }
@@ -381,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "WinHTTP integration test opens a real loopback connection"]
     fn posts_to_a_local_server() {
         let _one = NET.lock().unwrap_or_else(|e| e.into_inner());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

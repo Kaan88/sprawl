@@ -43,9 +43,14 @@ use sprawl_shell::reg_backups::{self, Answer, Offer};
 use sprawl_shell::wizard_logic::SettingsHit;
 
 use crate::look::{self, Ink};
+use crate::settings_ai::Action as AiAction;
 use crate::settings_data::{self, Draft, Env, Store, MODE_KEY};
 use crate::settings_rows::{self, Act, Built, Slot};
 use crate::settings_theme::{self, ThemeHit, ThemeUi};
+
+#[cfg(test)]
+#[path = "settings_page_ai_tests.rs"]
+mod ai_tests;
 
 /// The rail's width, and the room beside the groups.
 pub const RAIL_W: f32 = 262.0;
@@ -114,6 +119,8 @@ pub enum Outcome {
     PutBack(Offer),
     /// Close the window: nothing is left unsaved that the user did not choose to leave.
     Quit,
+    /// Discard the draft and close Settings before asking the window to quit.
+    DiscardAndQuit,
     /// The Keep list's Add (of the typed path) or Remove (of the row's path): the window saves
     /// it at once and gives the page what it says and the list as it is now
     /// ([`SettingsPage::keep_done`]).
@@ -233,6 +240,7 @@ pub struct SettingsPage {
     focus: Focus,
     /// The line in the bar: what a button not wired yet is waiting for, what was saved, or why not.
     note: Option<(String, bool)>,
+    alert_status: Option<String>,
     /// Windows' icon font can be drawn (the host asks its `Gfx`).
     pub icon_face: bool,
     pub high_contrast: bool,
@@ -271,6 +279,7 @@ pub struct SettingsPage {
     asking: Option<Asking>,
     /// How many questions were asked, for each one's generation.
     asked: u64,
+    pub(crate) ai_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
@@ -302,6 +311,12 @@ fn is_save_key(key: &KeyName, mods: Mods) -> bool {
 }
 
 impl SettingsPage {
+    pub(crate) fn refresh_explorer_menu(&mut self, state: crate::settings_data::MenuRead) {
+        if self.draft.env.explorer_busy || self.draft.env.explorer_unavailable {
+            self.draft.take_explorer_snapshot(state, true);
+            self.remake();
+        }
+    }
     /// The page for `settings`, opened on `sec` (an index of `Sec::ALL`). `env` is what the page
     /// shows that the settings file does not hold, `store` where Save writes. `settings` are
     /// what Save writes over: a [`settings_data::snapshot`] of the store.
@@ -322,6 +337,7 @@ impl SettingsPage {
             pick: 0,
             focus: Focus::Page,
             note: None,
+            alert_status: None,
             icon_face: false,
             high_contrast: false,
             system_dark: true,
@@ -340,6 +356,7 @@ impl SettingsPage {
             keep_swallow: false,
             asking: None,
             asked: 0,
+            ai_wake: None,
         }
     }
 
@@ -451,10 +468,10 @@ impl SettingsPage {
         }
         self.disarm();
         self.sec = sec.min(Sec::ALL.len() - 1);
+        if self.section_of() == Sec::Ai { self.refresh_ai_offline(); }
         self.group = 0;
         self.first_page();
         self.close_find();
-        self.refresh_alert_status();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
@@ -489,7 +506,7 @@ impl SettingsPage {
         }
     }
 
-    fn section_of(&self) -> Sec {
+    pub(crate) fn section_of(&self) -> Sec {
         Sec::ALL[self.sec]
     }
 
@@ -505,6 +522,11 @@ impl SettingsPage {
     /// Makes the form of section `sec` (or of one group of it) when it has none yet.
     fn ensure(&mut self, sec: usize, only: Option<usize>) {
         let edits = self.edits;
+        if Sec::ALL[sec] == Sec::Ai {
+            if let Err(why) = self.draft.ai.load_codex_cache(self.ai_wake.clone()) {
+                self.say(why, true);
+            }
+        }
         if Sec::ALL[sec] == Sec::Theme {
             if self.theme.is_none() {
                 let mut t = ThemeUi::new(&self.draft);
@@ -520,6 +542,11 @@ impl SettingsPage {
         let make = |d: &Draft, page: usize| {
             let mut b = settings_rows::build(d, Sec::ALL[sec], only, page);
             b.refresh(d, true);
+            if Sec::ALL[sec] == Sec::History {
+                if let Some(status) = self.alert_status.as_deref() {
+                    b.set_alert_status(status);
+                }
+            }
             b.synced = edits;
             b
         };
@@ -557,19 +584,119 @@ impl SettingsPage {
     }
 
     /// Another window may have saved alert switches since these forms were built.
-    pub(crate) fn refresh_alert_status(&mut self) {
-        if self.section_of() != Sec::History || self.built[self.sec].is_none() {
-            return;
-        }
-        let Some(status) = self.draft.env.alert_task.status() else { return };
-        if let Some(form) = self.built[self.sec].as_mut() {
+    pub(crate) fn take_alert_status(&mut self, status: &str) {
+        self.alert_status = Some(status.into());
+        let history = crate::settings_host::section_index(Sec::History);
+        if let Some(form) = self.built[history].as_mut() {
             form.set_alert_status(status);
         }
         for ((sec, _), form) in &mut self.one {
-            if *sec == self.sec {
+            if *sec == history {
                 form.set_alert_status(status);
             }
         }
+    }
+
+    pub(crate) fn ai_poll(&mut self) {
+        let note = self.draft.ai.poll();
+        let cache = self.draft.ai.poll_codex_cache();
+        if matches!(cache, Some(false)) { self.say("Couldn't read the Codex model list.", true); }
+        if let Some(fresh) = self.draft.ai.poll_offline() {
+            if let Some(fresh) = fresh {
+                self.draft.take_ai_offline(&fresh);
+            } else {
+                self.draft.ai_saved_offline = true;
+                self.say("Couldn't read Work offline. Try reopening Settings.", true);
+            }
+            self.edits += 1;
+            self.refresh_shown();
+        }
+        if note.is_some() || cache == Some(true) {
+            if let Some(note) = note { self.note = Some(note); }
+            self.update_ai_rows();
+        }
+    }
+
+    fn update_ai_rows(&mut self) {
+        let sec = crate::settings_host::section_index(Sec::Ai);
+        let draft = &self.draft;
+        let update = |old: &mut Built| {
+            let mut fresh = settings_rows::build(draft, Sec::Ai, old.only, self.list_page);
+            std::mem::swap(old, &mut fresh);
+            old.keep_form(draft, fresh.form);
+        };
+        if let Some(built) = self.built[sec].as_mut() { update(built); }
+        for ((section, _), built) in &mut self.one {
+            if *section == sec { update(built); }
+        }
+    }
+
+    fn carry_ai_text(&mut self, previous: Shown) {
+        if self.section_of() != Sec::Ai || self.focus != Focus::Page { return; }
+        let to_wide = match (previous, self.shown) {
+            (Shown::One(0), Shown::All) => true,
+            (Shown::All, Shown::One(0)) => false,
+            _ => return,
+        };
+        let (Some(wide), Some(narrow)) = (self.built[self.sec].as_mut(), self.one.get_mut(&(self.sec, 0))) else { return; };
+        let (old, new) = if to_wide { (narrow, wide) } else { (wide, narrow) };
+        if Self::focused_ai_text(old) {
+            let mut fresh = settings_rows::build(&self.draft, Sec::Ai, old.only, self.list_page);
+            fresh.refresh(&self.draft, true);
+            let form = std::mem::replace(&mut old.form, fresh.form);
+            new.keep_form(&self.draft, form);
+        }
+    }
+
+    fn focused_ai_text(rows: &Built) -> bool {
+        use crate::settings_ai::Field;
+        let focused = rows.form.focus_id().and_then(|id| rows.slot(id));
+        matches!(focused, Some(Slot::Ai(Field::Address | Field::Name | Field::Key | Field::Model)))
+    }
+
+    fn remake_ai(&mut self) {
+        let sec = crate::settings_host::section_index(Sec::Ai);
+        self.built[sec] = None;
+        self.one.retain(|(section, _), _| *section != sec);
+    }
+
+    /// The shown text field keeps its caret. Other layouts pick up the edit when shown.
+    fn forget_other_ai_forms(&mut self) {
+        let sec = self.sec;
+        if self.shown == Shown::All {
+            self.one.retain(|(section, _), _| *section != sec);
+        } else {
+            self.built[sec] = None;
+            self.one.retain(|(section, group), _| *section != sec || self.shown == Shown::One(*group));
+        }
+    }
+
+    pub(crate) fn saved_alert_settings(&mut self) {
+        self.alert_status = None;
+        self.remake();
+    }
+
+    pub(crate) fn refresh_community_status(&mut self, status: String) {
+        if self.draft.env.community_status != status {
+            for form in self.built.iter_mut().flatten().chain(self.one.values_mut()) {
+                form.set_community_status(&status);
+            }
+            self.draft.env.community_status = status;
+        }
+    }
+
+    pub(crate) fn take_community_fallback(&mut self, choice: Option<bool>) {
+        self.draft.take_community_fallback(choice);
+        let ai = crate::settings_host::section_index(Sec::Ai);
+        self.built[ai] = None;
+        self.one.retain(|(sec, _), _| *sec != ai);
+    }
+
+    pub(crate) fn take_keep_list(&mut self, kept: Vec<String>) {
+        self.draft.env.kept = Some(kept);
+        let cleaning = crate::settings_host::section_index(Sec::Cleaning);
+        self.built[cleaning] = None;
+        self.one.retain(|(sec, _), _| *sec != cleaning);
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -632,6 +759,7 @@ impl SettingsPage {
         self.geo = Geometry { area, body, ..Geometry::default() };
 
         // the groups first, so that the header and the rail know what is shown
+        let previous = self.shown;
         self.ensure(self.sec, None);
         let sec = self.sec;
         if self.is_theme() {
@@ -646,12 +774,17 @@ impl SettingsPage {
                 Self::fits(&b.form, body)
             };
             if !all_fit {
+                if self.section_of() == Sec::Ai && previous == Shown::All && self.focus == Focus::Page
+                    && self.reveal.is_none() && self.built[sec].as_ref().is_some_and(Self::focused_ai_text) {
+                    self.group = 0;
+                }
                 let g = self.group.min(self.built[sec].as_ref().map_or(0, |b| b.headings.len()).saturating_sub(1));
                 self.ensure(sec, Some(g));
                 self.shown = Shown::One(g);
             }
         }
         self.sync_shown();
+        self.carry_ai_text(previous);
         if let Some(key) = self.reveal.take() {
             // a row shown fixed takes no keyboard: the bar says why it is fixed
             if let Some(why) = self.reveal_in_shown(key) {
@@ -757,6 +890,9 @@ impl SettingsPage {
         if self.is_theme() {
             return "Back to Sprawl's own";
         }
+        if self.section_of() == Sec::Ai && self.shown == Shown::All {
+            return "Reset offline and downloads…";
+        }
         if matches!(self.shown, Shown::One(_)) { "Reset this group\u{2026}" } else { "Reset this section\u{2026}" }
     }
 
@@ -773,7 +909,7 @@ impl SettingsPage {
         let x = icon.right() + 12.0;
         // Reset sits at the right; the lines at the left may use the room up to it
         let label = self.reset_label();
-        let reset = if matches!(sec, Sec::Ai | Sec::Data) {
+        let reset = if sec == Sec::Data || (sec == Sec::Ai && self.shown == Shown::One(0)) {
             Rect::default()
         } else {
             let w = button::width(p, label, Kind::Secondary);
@@ -1338,7 +1474,7 @@ impl SettingsPage {
             Hit::CloseSave => {
                 self.closing = false;
                 match self.save() {
-                    Outcome::Saved(keys) if self.draft.alert_warning.is_none() => {
+                    Outcome::Saved(keys) if self.draft.alert_warning.is_none() && !self.draft.ai_dirty() => {
                         self.saved_on_close = keys;
                         Outcome::Quit
                     }
@@ -1346,7 +1482,10 @@ impl SettingsPage {
                     other => other,
                 }
             }
-            Hit::Discard => Outcome::Quit,
+            Hit::Discard => {
+                self.closing = false;
+                Outcome::DiscardAndQuit
+            }
             Hit::Stay => self.stay(),
             Hit::Theme(ThemeHit::Preset(i)) => self.pick_preset(i),
             Hit::Theme(ThemeHit::Copy) => self.copy_theme(),
@@ -1693,7 +1832,7 @@ impl SettingsPage {
     /// AI's web lookup, with no provider chosen) is not offered.
     pub fn found(&mut self, _before: &str) {
         self.disarm();
-        let ai_off = self.draft.env.ai.provider == sprawl_advisor::config::Provider::Off;
+        let ai_off = self.draft.ai.config.provider == sprawl_advisor::config::Provider::Off;
         self.hits = settings_data::find(self.find.text()).into_iter().filter(|h| !(ai_off && h.2 == "aiWebLookup")).collect();
         self.pick = 0;
     }
@@ -1769,6 +1908,21 @@ impl SettingsPage {
         let Some(slot) = slot else { return Outcome::Redraw };
         self.note = None;
         self.disarm();
+        if let Slot::Ai(field) = slot {
+            let typing = matches!(value, Value::Text(_));
+            if self.draft.ai.change(*field, value) {
+                if typing {
+                    self.update_ai_rows();
+                } else {
+                    self.remake_ai();
+                    self.reveal = Some(field.key());
+                }
+            } else {
+                self.forget_other_ai_forms();
+                self.refresh_shown();
+            }
+            return Outcome::Redraw;
+        }
         let text = match &value {
             Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
             Value::Choice(i) => i.to_string(),
@@ -1780,6 +1934,9 @@ impl SettingsPage {
             Slot::Pref(key) => {
                 self.draft.set(key, text);
                 self.edits += 1;
+                if *key == "offline" && self.draft.on("offline") {
+                    self.draft.ai.cancel_request();
+                }
                 if *key == MODE_KEY {
                     self.draft.mode_picked();
                     out = Outcome::Mode(self.draft.index(MODE_KEY));
@@ -1819,6 +1976,7 @@ impl SettingsPage {
             self.disarm();
         }
         match slot {
+            Slot::Act(Act::Ai(action)) => self.ai_action(*action),
             Slot::Item(key, i) => {
                 let mut paths = sprawl_advisor::program_folders::parse(self.draft.get(key)).unwrap_or_default();
                 if *i < paths.len() {
@@ -1881,6 +2039,42 @@ impl SettingsPage {
         }
     }
 
+    fn ai_action(&mut self, action: AiAction) -> Outcome {
+        let request = matches!(action, AiAction::Detect | AiAction::Test | AiAction::UseDetected);
+        let draft = &mut self.draft;
+        let offline = draft.on("offline");
+        let refused = if request {
+            draft.ai.request_refusal(&draft.store, draft.ai_saved_offline, offline)
+        } else {
+            draft.ai.unavailable(&draft.store)
+        };
+        if let Some(why) = refused {
+            self.note = Some((why.into(), true));
+            return Outcome::Redraw;
+        }
+        self.note = match action {
+            AiAction::Detect | AiAction::Test => Some(match draft.ai.start(action, &draft.store, &draft.settings, self.ai_wake.clone()) {
+                Ok(note) => (note.into(), false),
+                Err(why) => (why, true),
+            }),
+            AiAction::UseDetected => { draft.ai.use_detected(); None }
+            AiAction::Forget => { draft.ai.forget_key(); None }
+            AiAction::Remove => { draft.ai.remove_provider(); None }
+        };
+        self.remake_ai();
+        Outcome::Redraw
+    }
+
+    pub(crate) fn refresh_ai_offline(&mut self) {
+        self.draft.ai.reload_codex_cache();
+        let refresh = self.draft.ai.refresh_offline(self.draft.store.clone(), self.draft.settings.clone(), self.ai_wake.clone());
+        if let Err(why) = refresh {
+            self.draft.ai_saved_offline = true;
+            self.refresh_shown();
+            self.say(why, true);
+        }
+    }
+
     // ---- the bar and the header ------------------------------------------------------------
 
     /// Cancel: the draft is as it was, and the page is left.
@@ -1902,6 +2096,9 @@ impl SettingsPage {
             self.reveal = Some(bad.key);
             self.note = Some((bad.message, true));
             return Outcome::Redraw;
+        }
+        if self.draft.changed().iter().any(|p| p.key == "offline") {
+            self.draft.ai.cancel_offline_refresh();
         }
         match self.draft.save() {
             Ok(keys) if keys.is_empty() => {
@@ -1932,6 +2129,9 @@ impl SettingsPage {
     }
 
     pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings, follow_theme: bool) {
+        if attempt.keys().any(|key| key == "offline") {
+            self.draft.ai.cancel_offline_refresh();
+        }
         let alert_warning = attempt.alert_warning;
         if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;
@@ -1962,6 +2162,7 @@ impl SettingsPage {
         let sec = self.section_of();
         let only = match self.shown {
             Shown::One(g) => self.built[self.sec].as_ref().and_then(|b| b.headings.get(g).cloned()),
+            Shown::All if sec == Sec::Ai => Some("Offline and downloads".into()),
             _ => None,
         };
         let keys = settings_rows::reset_keys(sec, only.as_deref());
@@ -2071,6 +2272,24 @@ mod tests {
     use crate::settings_data::tests::scratch;
     use mdshared_ui::gfx::Gfx;
     use sprawl_shell::settings::Settings;
+
+    #[test]
+    fn live_alert_status_survives_opening_and_rebuilding_history_forms() {
+        let history = crate::settings_host::section_index(Sec::History);
+        let env = Env { alert_task: crate::alert_task::Task::fixture(|_| true), ..Env::demo() };
+        let mut page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+        page.take_alert_status("Windows couldn't schedule the alert task.");
+        page.open(history);
+        page.ensure(history, None);
+        assert_eq!(page.built[history].as_ref().unwrap().group_description("Low space"), Some("Windows couldn't schedule the alert task."));
+        page.open(0);
+        page.take_alert_status("The alert task is scheduled.");
+        page.remake();
+        page.open(history);
+        let group = crate::settings_data::place("alertLow").unwrap().1;
+        page.ensure(history, Some(group));
+        assert_eq!(page.one[&(history, group)].group_description("Low space"), Some("The alert task is scheduled."));
+    }
 
     /// The page, over a settings file of its own, drawn once into a bitmap of `size` at `scale`.
     struct Rig {
@@ -2972,22 +3191,18 @@ mod tests {
         assert_eq!(pick_look(&mut r, "accent", 0), Outcome::Redraw, "the dropdown is open at Custom colour: Enter keeps it");
     }
 
-    /// Settings > Scanning's administrator rows, as 1.0.16 shows them: Always run as administrator
-    /// is a live switch. The Windows menu, clean-up commands and MCP disk-read permissions
-    /// can change while elevated. The remaining switches show their stored values.
+    /// Settings > Scanning keeps Always run as administrator editable. Changing any of the
+    /// five permissions requires an elevated window.
     #[test]
-    fn the_administrator_rows_are_live_only_where_this_build_acts_on_them() {
+    fn all_five_administrator_permissions_are_editable_only_while_elevated() {
         let why = |r: &mut Rig, key: &str| r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap_or_else(|| panic!("{key} is shown"));
         for elevated in [false, true] {
             let mut r = Rig::new((1360.0, 860.0), 1.0, true);
             r.page.draft.env.elevated = elevated;
             open(&mut r, Sec::Scanning);
             assert_eq!(why(&mut r, "oAlwaysAdmin"), None);
-            for key in crate::settings_data::ADMIN_LIVE {
+            for key in crate::settings_data::ADMIN {
                 assert_eq!(why(&mut r, key), (!elevated).then(|| crate::settings_data::ADMIN_ONLY.to_string()), "{key}");
-            }
-            for key in crate::settings_data::ADMIN_LATER {
-                assert_eq!(why(&mut r, key).as_deref(), Some("Returns in Sprawl 2.1."), "{key}");
             }
         }
         // the store refused a change: the page says so in 1.0.16's words
@@ -3119,10 +3334,10 @@ mod tests {
         r.page.ask_close();
         r.draw();
         let discard = r.page.button_rect("discard");
-        assert_eq!(r.click(discard), Outcome::Quit);
+        assert_eq!(r.click(discard), Outcome::DiscardAndQuit);
         assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal"));
         // Save and close: written, then the window closes
-        r.page.ask_close();
+        assert_eq!(r.page.ask_close(), Outcome::Redraw);
         r.draw();
         let save = r.page.button_rect("close-save");
         assert_eq!(r.click(save), Outcome::Quit);
@@ -3290,7 +3505,7 @@ mod tests {
         // the web lookup is found with a provider, and not without
         r.page.find_text("search the web");
         assert!(r.page.hits().iter().any(|h| h.2 == "aiWebLookup"));
-        r.page.draft.env.ai.provider = sprawl_advisor::config::Provider::Off;
+        r.page.draft.ai.config.provider = sprawl_advisor::config::Provider::Off;
         r.page.find_text("search the web");
         assert!(r.page.hits().iter().all(|h| h.2 != "aiWebLookup"));
     }
@@ -3408,27 +3623,28 @@ mod tests {
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 
-    /// The AI and the community are 2.1's: every control for them is fixed with the shared note
-    /// (the provider rows, the web lookup, the request log, what the AI said about folders, the
-    /// community switch and its interval), and no row anywhere tells the user to change a
-    /// setting "in Sprawl", which was the WinUI front end's.
+    /// Pictures and diagnostic runs cannot use AI settings. Community controls and the log
+    /// actions have their own availability.
     #[test]
-    fn ai_and_community_controls_say_they_return_in_2_1_and_no_row_sends_you_to_sprawl() {
+    fn the_ai_section_shows_community_controls_and_explains_unavailable_actions() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
-        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        let mut env = Env::demo();
+        env.community_status = "winapp2.ini · 1 cleaner".into();
+        r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("aiWebLookup").map(|id| b.form.disabled_reason(id).map(str::to_string)));
-        assert_eq!(why, Some(Some(sprawl_shell::later::AI.to_string())), "aiWebLookup");
+        assert_eq!(why, Some(Some("AI settings are unavailable in this run.".into())), "aiWebLookup");
         for key in ["communityFetch", "tuneCommunityDays"] {
             let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
-            assert_eq!(why, Some(Some(sprawl_shell::later::COMMUNITY.to_string())), "{key}");
+            assert_eq!(why, Some(None), "{key}");
         }
-        // the actions: the provider's rows, the log's Open and Clear, and Forget
+        assert_eq!(r.page.find_shown(|b| b.group_description("Offline and downloads").map(str::to_string)), Some("winapp2.ini · 1 cleaner".into()));
+        // The log's Open and Clear, and forgetting the AI's folder labels.
         let acts = r.page.find_shown(|b| {
             let mut got = Vec::new();
             for (i, slot) in b.slots.iter().enumerate() {
                 if let Slot::Act(Act::NotWired(what)) = slot {
-                    let ai = what.starts_with("Wiz") || ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
+                    let ai = ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
                     if ai {
                         got.push((what.to_string(), b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
                     }
@@ -3436,7 +3652,7 @@ mod tests {
             }
             Some(got)
         }).unwrap();
-        assert!(acts.len() >= 5, "{acts:?}");
+        assert_eq!(acts.len(), 3, "{acts:?}");
         for (what, why) in &acts {
             assert_eq!(why.as_deref(), Some(sprawl_shell::later::AI), "{what}");
         }
@@ -3454,6 +3670,24 @@ mod tests {
         for p in sprawl_shell::prefs::PREFS {
             assert!(!crate::settings_data::not_wired_reason(p.key).contains(&["change it in", " Sprawl"].concat()), "{}", p.key);
         }
+    }
+
+    #[test]
+    fn download_status_refresh_preserves_a_keep_path_in_progress() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        let typed = Value::Text(r"C:\Work\Unfinished".into());
+        let id = r.page.find_shown(|b| {
+            let id = b.slots.iter().position(|slot| *slot == Slot::KeepAdd)? as u32 + 1;
+            b.form.set_value(id, typed.clone());
+            Some(id)
+        }).unwrap();
+        r.page.refresh_community_status("Download finished.".into());
+        assert_eq!(r.page.find_shown(|b| b.form.value(id)), Some(typed));
+        open(&mut r, Sec::Ai);
+        r.page.refresh_community_status("Fetching again.".into());
+        assert_eq!(r.page.find_shown(|b| b.group_description("Offline and downloads").map(str::to_string)), Some("Fetching again.".into()));
     }
 
     /// No internal name ever reaches the user: walking every section (with the lists read and
@@ -3487,10 +3721,10 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 11, "{seen} unwired buttons walked");
+        assert!(seen >= 8, "{seen} unwired buttons walked");
         // a press on one that still got through says its row's reason and changes nothing
         let draft = r.page.draft.get("programFolders").to_string();
-        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("WizModel", sprawl_shell::later::AI)] {
+        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_logOpen", sprawl_shell::later::AI)] {
             let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
             assert!(r.page.note().is_some_and(|(t, _)| t == said), "{what}");
         }
@@ -3582,9 +3816,7 @@ mod tests {
         assert_eq!(r.page.edits, 0);
     }
 
-    /// What the window does not read (the backups, Community cleaners) is said to be not read,
-    /// and a Keep list that couldn't be read says so, never "Nothing yet" or Off as if it were
-    /// known; the alerts and Search's saved scans say when they take effect.
+    /// What the window does not read (the backups and Keep list) says so.
     #[test]
     fn what_the_window_does_not_read_says_not_available_here() {
         let notes = |page: &mut SettingsPage| page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| match r {
@@ -3598,9 +3830,6 @@ mod tests {
         assert!(shown.iter().any(|l| l == "Couldn't read the Keep list."), "a Keep list not read says so: {shown:?}");
         assert!(shown.iter().any(|l| l == settings_rows::BACKUPS_NOT_READ), "the backups say none were read: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
-        open(&mut r, Sec::Ai);
-        let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert_eq!(why.as_deref(), Some(sprawl_shell::later::COMMUNITY));
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);

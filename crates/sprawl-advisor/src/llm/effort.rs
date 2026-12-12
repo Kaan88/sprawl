@@ -65,7 +65,7 @@ fn plain(l: &str) -> bool {
 }
 
 /// Known levels first, in [`ORDER`], then the rest as they came.
-fn ordered(mut v: Vec<String>) -> Vec<String> {
+pub(super) fn ordered(mut v: Vec<String>) -> Vec<String> {
     v.retain(|l| plain(l));
     let mut seen = std::collections::HashSet::new();
     v.retain(|l| seen.insert(l.clone()));

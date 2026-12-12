@@ -75,17 +75,20 @@ pub struct Env {
     /// "Scan with Sprawl" is in Explorer's menu now (as read when the page opened, and after a
     /// Save changed it).
     pub explorer: bool,
+    pub explorer_busy: bool,
+    pub explorer_unavailable: bool,
     /// What adds, removes and reads that entry: [`MenuIo::NONE`] (touches nothing) but in the
     /// window `main` makes.
     pub menu: MenuIo,
     /// The task registration result shared with startup and the Settings writer.
     pub(crate) alert_task: crate::alert_task::Task,
-    /// Community cleaners are fetched.
+    /// The legacy memory preference, used when settings.ini has no community choice.
     pub community: Option<bool>,
+    pub community_loading: bool,
+    pub community_status: String,
     /// The AI provider as saved.
     pub ai: AiConfig,
-    /// A key is saved for the provider.
-    pub has_key: bool,
+    pub(crate) ai_io: Option<crate::settings_ai::Io>,
 }
 
 /// `n` registry backups for a picture or a test, newest first: fixture files in no real folder,
@@ -133,11 +136,15 @@ impl Env {
             admin: Vec::new(),
             admin_io: AdminIo::NONE,
             explorer: false,
+            explorer_busy: false,
+            explorer_unavailable: false,
             menu: MenuIo::NONE,
             alert_task: crate::alert_task::Task::default(),
             community: Some(false),
+            community_loading: false,
+            community_status: String::new(),
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
-            has_key: false,
+            ai_io: None,
         }
     }
 }
@@ -171,14 +178,8 @@ impl Default for AdminIo {
     }
 }
 
-/// Permissions changed in Settings only while Sprawl runs as administrator.
-pub const ADMIN_LIVE: [&str; 4] = ["adminShellMenu", crate::advisor_uninstall::PERMISSION, "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
-
-/// The permission for Claude Code and Codex. Settings shows its saved value.
-pub const ADMIN_LATER: [&str; 1] = ["adminClaudeCode"];
-
-/// Why a permission whose feature returns in 2.1 is fixed.
-pub const RETURNS_IN_2_1: &str = sprawl_shell::later::PERMISSIONS;
+/// The message for deferred Settings actions.
+pub const RETURNS_IN_2_1: &str = "Returns in Sprawl 2.1.";
 
 /// Why a permission this build acts on is fixed when Sprawl is not elevated.
 pub const ADMIN_ONLY: &str = "Changed only while Sprawl runs as administrator";
@@ -193,7 +194,7 @@ pub struct MenuIo {
     /// The start's move of the old name's entry over to Sprawl's.
     pub migrate: fn(),
     /// Whether the entry is there.
-    pub installed: fn() -> bool,
+    pub installed: fn() -> MenuRead,
 }
 
 fn changes_nothing(_: bool) -> bool {
@@ -202,15 +203,17 @@ fn changes_nothing(_: bool) -> bool {
 
 fn moves_nothing() {}
 
-fn not_there() -> bool {
-    false
+pub(crate) use sprawl_shell::explorer_menu::MenuRead;
+
+fn not_there() -> MenuRead {
+    MenuRead::Ready(false)
 }
 
 impl MenuIo {
     pub const SYSTEM: MenuIo = MenuIo {
         set: sprawl_shell::explorer_menu::set,
         migrate: sprawl_shell::explorer_menu::migrate,
-        installed: sprawl_shell::explorer_menu::installed,
+        installed: sprawl_shell::explorer_menu::try_installed,
     };
     pub const NONE: MenuIo = MenuIo { set: changes_nothing, migrate: moves_nothing, installed: not_there };
 }
@@ -226,6 +229,8 @@ const NEVER_SAVES: &str = "This run does not save settings.";
 
 /// What a Save says when the menu could not be changed (1.0.16's words).
 pub const MENU_NOT_CHANGED: &str = "couldn't change Explorer's menu";
+pub(crate) const MENU_BUSY: &str = "Explorer's menu is being updated. Try again when it finishes.";
+pub(crate) const MENU_UNAVAILABLE: &str = "Sprawl couldn't read Explorer's menu.";
 
 /// A setting that cannot be saved as it stands: the section and group to show it in, and why.
 #[derive(Clone, Debug, PartialEq)]
@@ -255,9 +260,23 @@ pub struct AdminSaved {
     error: Option<String>,
 }
 
+#[derive(Debug)]
 pub enum WriteError {
     Failed(String),
     Waiting(String),
+}
+
+pub(crate) const WIZARD_DONE: &str = "wizard_done";
+pub(crate) const WIZARD_PROVIDER: &str = "wizardAiProvider";
+const PROVIDER_IDS: [&str; 5] = ["off", "anthropic", "claude-code", "codex", "open-ai"];
+
+pub(crate) fn read_community_choice() -> Option<bool> {
+    sprawl_advisor::memory::Memory::load_app().ok().map(|memory| !memory.community_off)
+}
+
+pub(crate) fn saved_provider(settings: &Settings) -> Option<Provider> {
+    let id = settings.get(WIZARD_PROVIDER)?;
+    PROVIDER_IDS.iter().position(|&known| known == id).map(|index| Provider::ALL[index])
 }
 
 /// Time of a submitted history choice, comparable across windows.
@@ -348,9 +367,12 @@ pub struct Draft {
     pub settings: Settings,
     pub env: Env,
     pub store: Store,
+    pub(crate) ai: crate::settings_ai::Editor,
+    pub(crate) ai_saved_offline: bool,
     /// The window's settings writer, which Save writes through. The user's own file
     /// ([`Store::Real`]) is written through it only; a test's file is written directly without one.
     pub writer: Option<Writer>,
+    pub(crate) setup: bool,
     values: HashMap<&'static str, String>,
     orig: HashMap<&'static str, String>,
     identity: Arc<SaveDraft>,
@@ -359,6 +381,8 @@ pub struct Draft {
     outstanding: HashMap<&'static str, u64>,
     /// The user's history edit, kept until the writer applies or refuses this choice.
     history_edit: Option<HistoryChoice>,
+    explorer_reset_while_busy: bool,
+    community_reset_while_loading: bool,
     /// The Theme page's picks (the 20 options besides Light or dark), as the draft has them and as
     /// the settings had them; and the user's own set (Custom), kept apart so that a preset tried
     /// and left does not lose it.
@@ -491,6 +515,9 @@ pub fn snapshot(store: &Store, fallback: &Settings) -> Settings {
 pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
     if is_admin(key) { return &[]; }
     match key {
+        "ai" => &[],
+        WIZARD_DONE => &[WIZARD_DONE],
+        WIZARD_PROVIDER => &[WIZARD_PROVIDER],
         "searchColumns" => &["searchColsHidden"],
         "searchDrivesOn" => &["searchDrivesOn", "searchDrivesOff", "oSearchDrives"],
         "units" => &["units"],
@@ -548,7 +575,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
             settings.search_drive_lists(&fixed).0.into_iter().collect::<Vec<_>>().join(",")
         }
         "searchColumns" => settings.get("searchColsHidden").unwrap_or("").to_string(),
-        "communityFetch" => on(env.community == Some(true)),
+        crate::community_downloads::SETTING => on(crate::community_downloads::Preferences::read(settings).choice.or(env.community) == Some(true)),
         "oExplorer" => on(env.explorer),
         // the five live in a store only an administrator can write: as it was read
         k if is_admin(k) => on(env.admin.iter().any(|(a, v)| *a == k && *v)),
@@ -563,22 +590,15 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
 /// The five permissions: kept in the store only an administrator can write
 /// (`sprawl_shell::admin_store`), not in the settings file. (Always run as administrator is an
 /// ordinary setting of the file.)
-pub const ADMIN: [&str; 5] = ["adminShellMenu", crate::advisor_uninstall::PERMISSION, "adminClaudeCode", "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
+pub const ADMIN: [&str; 5] = ["adminShellMenu", crate::advisor_uninstall::PERMISSION, crate::settings_ai::CLI_ADMIN_KEY, "adminUserTools", crate::mcp_bridge::DISK_PERMISSION];
 
 pub fn is_admin(key: &str) -> bool {
     ADMIN.contains(&key)
 }
 
-/// Settings the draft holds but Save does not write, shown fixed with their saved state:
-/// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
-///   the Advisor's memory;
-/// - the administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
-/// - the results table's columns: the table keeps its own (`page::TABLE_KEY`), shown and hidden
-///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
+/// The draft leaves 1.0.16's Search column settings alone. The table uses its own column menu.
 pub fn not_wired(key: &str) -> bool {
-    ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai")
-        || key == "searchColumns"
+    key == "searchColumns"
 }
 
 /// Settings 2.0 does not show at all; their rows return in Sprawl 2.1. Search columns: the
@@ -588,34 +608,92 @@ pub fn left_out(key: &str) -> bool {
     key == "searchColumns"
 }
 
+pub(crate) fn setup_only(key: &str) -> bool {
+    matches!(key, "aiWebLookup" | "communityFetch")
+}
+
 /// Why a setting is fixed, in the words its row gives.
-pub fn not_wired_reason(key: &str) -> &'static str {
-    match key {
-        k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
-        "aiWebLookup" => sprawl_shell::later::AI,
-        "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
-        "ai" => sprawl_shell::later::AI,
-        _ => RETURNS_IN_2_1,
-    }
+pub fn not_wired_reason(_key: &str) -> &'static str {
+    RETURNS_IN_2_1
 }
 
 impl Draft {
     /// A draft of `settings`, as they are now. They are what Save writes over: give a
     /// [`snapshot`] of the store, which has nothing staged.
-    pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
+    pub fn new(settings: Settings, mut env: Env, store: Store) -> Draft {
+        let ai = crate::settings_ai::Editor::new(&settings, &env.ai, env.ai_io.filter(|_| store != Store::Never));
+        let ai_saved_offline = settings.offline();
+        env.ai = ai.config.clone();
         let values = Self::read(&settings, &env);
         let looks = Picks::from_settings(|k| settings.get(k));
         let custom = read_custom(&settings);
         let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
-            settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
+            settings, env, store, ai, ai_saved_offline, writer: None, setup: false, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(), alert_warning: None,
-            history,
+            history, explorer_reset_while_busy: false, community_reset_while_loading: false,
+        }
+    }
+
+    pub(crate) fn for_setup(settings: Settings, env: Env, store: Store) -> Self {
+        let mut draft = Self::new(settings, env, store);
+        draft.setup = true;
+        draft.reset_setup_choices();
+        draft
+    }
+
+    pub(crate) fn load_setup_choices(&mut self, ai: AiConfig, community: Option<bool>) {
+        self.env.ai = ai;
+        self.env.community = community;
+        self.reset_setup_choices();
+    }
+
+    pub(crate) fn take_community_fallback(&mut self, choice: Option<bool>) {
+        use crate::community_downloads::{Preferences, SETTING};
+        self.env.community_loading = false;
+        self.env.community = choice;
+        if Preferences::read(&self.settings).choice.is_none() {
+            let shown = on(choice == Some(true));
+            if self.values.get(SETTING) == self.orig.get(SETTING) && !self.community_reset_while_loading {
+                self.values.insert(SETTING, shown.clone());
+            }
+            self.orig.insert(SETTING, shown);
+        }
+        self.community_reset_while_loading = false;
+    }
+
+    fn reset_setup_choices(&mut self) {
+        let provider = saved_provider(&self.settings).unwrap_or(self.env.ai.provider);
+        let index = Provider::ALL.iter().position(|&p| p == provider).unwrap_or(0);
+        for (key, value) in [
+            (WIZARD_PROVIDER, index.to_string()),
+            ("aiWebLookup", on(self.settings.bool("aiWebLookup").unwrap_or(self.env.ai.web_lookup))),
+            (crate::community_downloads::SETTING, on(crate::community_downloads::Preferences::read(&self.settings).choice.or(self.env.community) == Some(true))),
+        ] {
+            self.values.insert(key, value.clone());
+            self.orig.insert(key, value);
         }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
         PREFS.iter().filter_map(|p| Some((p.key, initial(settings, env, p)?))).collect()
+    }
+
+    /// Update the persisted network gate without discarding an offline switch that is
+    /// staged in this window or a write that is awaiting the settings worker.
+    pub(crate) fn take_ai_offline(&mut self, fresh: &Settings) {
+        self.ai_saved_offline = fresh.offline();
+        if fresh.unreadable().is_some() { return; }
+        let key = "offline";
+        let current = on(fresh.bool(key) == Some(true));
+        if self.values.get(key) == self.orig.get(key) && !self.outstanding.contains_key(key) {
+            self.values.insert(key, current.clone());
+        }
+        self.orig.insert(key, current);
+        match fresh.get(key) {
+            Some(value) => self.settings.remember(key, value),
+            None => self.settings.forget(key),
+        }
     }
 
     pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
@@ -645,7 +723,11 @@ impl Draft {
     pub fn set(&mut self, key: &'static str, value: impl Into<String>) {
         let value = value.into();
         if key == "searchHistory" && self.get(key) != value {
-            self.edit_history(value == "1");
+            if self.setup && self.orig.get(key) == Some(&value) {
+                self.history_edit = None;
+            } else {
+                self.edit_history(value == "1");
+            }
         }
         self.values.insert(key, value);
     }
@@ -662,8 +744,9 @@ impl Draft {
     /// The settings that differ from when the draft was made, in the settings' order.
     pub fn changed(&self) -> Vec<&'static Pref> {
         PREFS.iter().filter(|p| match p.key {
-            "aiWebLookup" => false,
+            "aiWebLookup" if !self.setup => false,
             "searchHistory" => self.history_edit.is_some(),
+            "oExplorer" => self.explorer_change().is_some(),
             key => self.values.get(key).is_some_and(|value| {
                 self.outstanding.contains_key(key) || self.orig.get(key) != Some(value)
             }),
@@ -672,7 +755,11 @@ impl Draft {
 
     /// Whether anything differs.
     pub fn dirty(&self) -> bool {
-        !self.changed().is_empty() || self.look_dirty()
+        !self.changed().is_empty() || self.look_dirty() || self.ai_dirty()
+    }
+
+    pub(crate) fn ai_dirty(&self) -> bool {
+        !self.setup && self.ai.io.is_some() && self.ai.dirty(&self.env.ai, self.on("aiWebLookup"))
     }
 
     /// Whether the Theme page's picks (or the user's own set) differ from the settings'.
@@ -682,8 +769,11 @@ impl Draft {
 
     /// Cancel: the draft is what it was.
     pub fn cancel(&mut self) {
+        self.ai.cancel(&self.env.ai);
         self.values = self.orig.clone();
         self.history_edit = None;
+        self.explorer_reset_while_busy = false;
+        self.community_reset_while_loading = false;
         self.looks = self.looks_orig.clone();
         self.custom = self.custom_orig.clone();
     }
@@ -701,6 +791,14 @@ impl Draft {
                 return Some(Invalid { key: p.key, sec, group, message });
             }
         }
+        if self.ai_dirty() {
+            let why = self.ai.unavailable(&self.store).map(str::to_owned)
+                .or_else(|| self.ai.prepare(self.on("aiWebLookup")).err());
+            if let Some(message) = why {
+                let (sec, group) = place("ai").unwrap_or((0, 0));
+                return Some(Invalid { key: "ai", sec, group, message });
+            }
+        }
         None
     }
 
@@ -715,53 +813,141 @@ impl Draft {
     /// its switch then shows what the registry or the store holds. What could not be changed is
     /// in [`unapplied`](Self::unapplied).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
+        self.save_changes(None).map_err(|e| match e {
+            WriteError::Failed(why) | WriteError::Waiting(why) => why,
+        })
+    }
+
+    pub(crate) fn save_setup(&mut self, finish: bool) -> Result<Vec<&'static str>, WriteError> {
+        self.save_changes(Some(finish))
+    }
+
+    pub(crate) fn explorer_change(&self) -> Option<bool> {
+        (self.explorer_reset_while_busy || self.values.get("oExplorer") != self.orig.get("oExplorer")).then(|| self.on("oExplorer"))
+    }
+
+    pub(crate) fn apply_explorer(&mut self, want: bool) {
+        if !(self.env.menu.set)(want) {
+            self.unapplied.push(MENU_NOT_CHANGED.into());
+        }
+        self.take_explorer_snapshot((self.env.menu.installed)(), false);
+    }
+
+    pub(crate) fn take_explorer_snapshot(&mut self, state: MenuRead, preserve_edit: bool) {
+        let keep = preserve_edit && self.explorer_change().is_some();
+        self.env.explorer_busy = state == MenuRead::Busy;
+        self.env.explorer_unavailable = state == MenuRead::Unavailable;
+        if let MenuRead::Ready(installed) = state {
+            self.env.explorer = installed;
+            let shown = on(installed);
+            if !keep {
+                self.values.insert("oExplorer", shown.clone());
+            }
+            self.orig.insert("oExplorer", shown);
+        }
+        if !self.env.explorer_busy {
+            self.explorer_reset_while_busy = false;
+        }
+    }
+
+    fn save_changes(&mut self, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
         self.unapplied.clear();
         self.alert_warning = None;
-        if let Some(bad) = self.invalid() {
-            return Err(bad.message);
+        if self.community_reset_while_loading {
+            return Err(WriteError::Failed("Sprawl is still reading your community cleaner preference. Try Save again in a moment.".into()));
         }
-        let (admin, mut changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter().filter(|p| !not_wired(p.key)).partition(|p| is_admin(p.key));
+        let keep_choices = setup != Some(false);
+        if let Some(bad) = keep_choices.then(|| self.invalid()).flatten() {
+            return Err(WriteError::Failed(bad.message));
+        }
+        let (admin, mut changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter()
+            .filter(|p| keep_choices && (!not_wired(p.key) || (self.setup && setup_only(p.key))))
+            .partition(|p| is_admin(p.key));
         let menu = changed.iter().position(|p| p.key == "oExplorer").map(|i| changed.remove(i)).map(|p| self.on(p.key));
-        let looks = self.look_dirty();
-        if changed.is_empty() && !looks && admin.is_empty() && menu.is_none() {
+        if menu.is_some() && (self.env.explorer_busy || self.env.explorer_unavailable) {
+            let why = if self.env.explorer_busy { MENU_BUSY } else { MENU_UNAVAILABLE };
+            return Err(WriteError::Failed(why.into()));
+        }
+        let looks = keep_choices && self.look_dirty();
+        let web = self.on("aiWebLookup");
+        let ai = self.ai_dirty().then(|| self.ai.prepare(web)).transpose().map_err(WriteError::Failed)?;
+        if setup.is_none() && changed.is_empty() && !looks && admin.is_empty() && menu.is_none() && ai.is_none() {
             return Ok(Vec::new());
         }
         if self.store == Store::Never {
-            return Err(NEVER_SAVES.into());
+            return Err(WriteError::Failed(NEVER_SAVES.into()));
         }
         // what the draft asks of each, before the file's write reads the draft again
         let admin: Vec<(&'static Pref, bool)> = admin.into_iter().map(|p| (p, self.on(p.key))).collect();
-        let mut saved = if changed.is_empty() && !looks && admin.is_empty() { Vec::new() }
-            else { self.save_file(changed, looks, admin)? };
+        let mut saved = if changed.is_empty() && !looks && admin.is_empty() && setup.is_none() { Vec::new() }
+            else { self.save_file(changed, looks, admin, setup)? };
         if let Some(want) = menu {
-            if !(self.env.menu.set)(want) {
-                self.unapplied.push(MENU_NOT_CHANGED.into());
-            }
-            self.env.explorer = (self.env.menu.installed)();
-            let shown = on(self.env.explorer);
-            self.values.insert("oExplorer", shown.clone());
-            self.orig.insert("oExplorer", shown);
+            self.apply_explorer(want);
             saved.push("oExplorer");
+        }
+        if let Some(edit) = ai {
+            // Regular settings are written first, as in WinUI. The checked AI save
+            // runs credential operations only after its file is saved under the lock.
+            let problem = match self.ai.save(&self.store, &edit) {
+                Ok((config, issues)) => {
+                    self.env.ai = config;
+                    self.orig.insert("aiWebLookup", on(self.env.ai.web_lookup));
+                    self.values.insert("aiWebLookup", on(self.env.ai.web_lookup));
+                    saved.push("ai");
+                    if issues.is_empty() {
+                        None
+                    } else {
+                        Some(issues.join("; "))
+                    }
+                }
+                Err(why) => {
+                    self.values.insert("aiWebLookup", on(web));
+                    Some(why)
+                }
+            };
+            if let Some(problem) = problem {
+                if saved.is_empty() {
+                    return Err(WriteError::Failed(problem));
+                }
+                self.unapplied.push(problem);
+            }
         }
         Ok(saved)
     }
 
     /// The file's part of [`save`](Self::save): the settings `changed` (and the Theme page's
     /// picks when `looks`) staged and written through the store.
-    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool, admin: Vec<(&'static Pref, bool)>) -> Result<Vec<&'static str>, String> {
+    fn save_file(&mut self, changed: Vec<&'static Pref>, looks: bool, admin: Vec<(&'static Pref, bool)>, setup: Option<bool>) -> Result<Vec<&'static str>, WriteError> {
         let mut staged = self.settings.clone();
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
         staged.check_writes();
-        if let Some(choice) = self.history_edit {
+        let history = self.history_edit.filter(|_| setup != Some(false));
+        if let Some(choice) = history {
             staged.stage_search_history(choice);
         }
         if looks {
             self.stage_looks(&mut staged);
         }
+        let mut setup_values = Vec::new();
+        if setup.is_some() {
+            staged.set_bool(WIZARD_DONE, true);
+            setup_values.push((WIZARD_DONE, "1".into()));
+            if setup == Some(true) && self.values.get(WIZARD_PROVIDER) != self.orig.get(WIZARD_PROVIDER) {
+                let id = PROVIDER_IDS[self.index(WIZARD_PROVIDER).min(PROVIDER_IDS.len() - 1)];
+                staged.set(WIZARD_PROVIDER, id);
+                setup_values.push((WIZARD_PROVIDER, id.into()));
+            }
+        }
         for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
+            if p.key == crate::community_downloads::SETTING || (self.setup && p.key == "aiWebLookup") {
+                // The WinUI Settings writer puts this in Advisor memory. The port and its
+                // first-run setup use settings.ini, including an explicit off for upgrades.
+                staged.stage(p.key, v);
+                continue;
+            }
             if p.key == "searchDrivesOn" {
                 let fixed = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
                 staged.stage_search_drives(&self.orig[p.key], v, fixed);
@@ -785,40 +971,42 @@ impl Draft {
             }
         }
         self.sequence = next_save_sequence();
+        let setup_keys: Vec<_> = setup_values.iter().map(|(key, _)| *key).collect();
         let admin_keys: Vec<_> = admin.iter().map(|(p, _)| p.key).collect();
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
             alert_warning: None,
             admin_saved: Vec::new(), admin, admin_io: self.env.admin_io,
-            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).collect(),
+            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).chain(setup_values).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
-            history: self.history_edit,
+            history,
         };
         let written = match (&self.store, self.writer.as_mut()) {
-            (Store::Never, _) => return Err(NEVER_SAVES.into()),
+            (Store::Never, _) => return Err(WriteError::Failed(NEVER_SAVES.into())),
             // in its turn with the window's other writes (unstamped there, as every save of this
             // front end: the WinUI one's legacy migration still runs)
             (_, Some(write)) => match write(staged, attempt) {
                 Ok(written) => written,
-                Err(WriteError::Failed(why)) => return Err(why),
+                Err(WriteError::Failed(why)) => return Err(WriteError::Failed(why)),
                 Err(WriteError::Waiting(why)) => {
                     self.outstanding.extend(changed.iter().filter(|p| p.key != "searchHistory").map(|p| (p.key, self.sequence)));
                     self.outstanding.extend(admin_keys.iter().map(|&key| (key, self.sequence)));
-                    return Err(why);
+                    return Err(WriteError::Waiting(why));
                 }
             },
-            (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
+            (Store::Real, None) => return Err(WriteError::Failed("Couldn't save the settings: this window has no settings writer.".into())),
             (Store::File(path), None) => {
                 // a refusal by the save's own checks is a sentence of its own, said as it is
                 if attempt.has_file_edits() {
-                    staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
+                    staged.save_to(path).map_err(|e| WriteError::Failed(sprawl_shell::settings::save_error_words("Couldn't save the settings", &e)))?;
                 }
                 WrittenSettings { settings: staged, alert_warning: None, admin: attempt.apply_admin() }
             }
         };
         self.apply_admin_results(written.admin, self.sequence, true);
         self.settings = written.settings;
+        self.ai_saved_offline = self.settings.offline();
         self.alert_warning = written.alert_warning;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
@@ -835,7 +1023,7 @@ impl Draft {
         }
         for key in &admin_keys { self.outstanding.remove(key); }
         self.history_edit = None;
-        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).chain(admin_keys).collect())
+        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).chain(admin_keys).chain(setup_keys).collect())
     }
 
     fn apply_admin_results(&mut self, results: Vec<AdminSaved>, sequence: u64, same_draft: bool) -> bool {
@@ -873,6 +1061,10 @@ impl Draft {
 
     pub fn saved_at(&self, key: &str) -> u64 {
         self.saved_at.get(key).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn save_sequence(&self) -> u64 {
+        self.sequence
     }
 
     pub fn save_finished(&mut self, attempt: &SaveAttempt) {
@@ -928,6 +1120,7 @@ impl Draft {
                     None => self.settings.forget(stored),
                 }
             }
+            if key == "offline" { self.ai_saved_offline = written.offline(); }
             if key == LOOK_KEY {
                 // the Theme page's picks: the settings now hold what was submitted, which is the
                 // baseline; what was picked since stays an edit
@@ -969,8 +1162,14 @@ impl Draft {
     /// `reset_draft` does. The administrator switches only when elevated; the settings shown
     /// fixed not at all (their rows would show a value Save does not write).
     pub fn reset(&mut self, keys: &[&'static str]) {
-        let keys: Vec<&'static str> = keys.iter().copied().filter(|k| !not_wired(k)).collect();
+        let ai_available = self.ai.unavailable(&self.store).is_none();
+        let keys: Vec<&'static str> = keys.iter().copied().filter(|k| !not_wired(k) && (ai_available || *k != "aiWebLookup")).collect();
+        self.explorer_reset_while_busy |= self.env.explorer_busy && keys.contains(&"oExplorer");
+        self.community_reset_while_loading |= self.env.community_loading && keys.contains(&crate::community_downloads::SETTING);
         let plan = wizard_logic::reset_plan("section", &keys, is_admin);
+        if plan.provider && ai_available {
+            self.ai.reset();
+        }
         let elevated = self.env.elevated;
         let prefs = PREFS.iter().map(|p| (p.key, p));
         let kept_history = self.on("searchHistory");
@@ -983,12 +1182,9 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: community
-    /// cleaners, Search's columns, the AI's web lookup, and the permission for Claude Code and
-    /// Codex) keep their saved values. Save writes the draft; Cancel keeps the preferences. What is not a preference
-    /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
-    /// remembers, and every key of the settings file this page does not know. The AI provider
-    /// stays too: its rows return in 2.1, and Save does not write it.
+    /// Sprawl's own except for its deferred options ([`Draft::restore_theme`]). The active AI
+    /// provider is set to Off. Saved servers, credentials, scan history, saved searches,
+    /// the Keep list and Advisor memory are independent of this reset.
     pub fn restore_all(&mut self) {
         let keys: Vec<&'static str> = PREFS.iter().map(|p| p.key).collect();
         self.reset(&keys);
@@ -1187,12 +1383,14 @@ fn theme_helps() -> &'static [String] {
 /// adding and removing work, and every call made, in order. Never the registry.
 #[cfg(test)]
 pub(crate) mod menu_fake {
-    use super::MenuIo;
+    use super::{MenuIo, MenuRead};
     use std::cell::{Cell, RefCell};
 
     thread_local! {
         static THERE: Cell<bool> = const { Cell::new(false) };
         static WORKS: Cell<bool> = const { Cell::new(true) };
+        static BUSY: Cell<bool> = const { Cell::new(false) };
+        static UNAVAILABLE: Cell<bool> = const { Cell::new(false) };
         static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -1212,9 +1410,11 @@ pub(crate) mod menu_fake {
         call("migrate".into());
     }
 
-    fn installed() -> bool {
+    fn installed() -> MenuRead {
         call("installed".into());
-        THERE.get()
+        if UNAVAILABLE.get() { MenuRead::Unavailable }
+        else if BUSY.get() { MenuRead::Busy }
+        else { MenuRead::Ready(THERE.get()) }
     }
 
     pub const IO: MenuIo = MenuIo { set, migrate, installed };
@@ -1223,11 +1423,21 @@ pub(crate) mod menu_fake {
     pub fn reset(there: bool, works: bool) {
         THERE.set(there);
         WORKS.set(works);
+        BUSY.set(false);
+        UNAVAILABLE.set(false);
         CALLS.with(|c| c.borrow_mut().clear());
     }
 
     pub fn works(works: bool) {
         WORKS.set(works);
+    }
+
+    pub fn busy(busy: bool) {
+        BUSY.set(busy);
+    }
+
+    pub fn unavailable() {
+        UNAVAILABLE.set(true);
     }
 
     /// The calls made since the last look.
@@ -1258,7 +1468,7 @@ pub(crate) mod tests {
         let d = draft(Store::Never);
         for p in PREFS.iter().filter(|p| p.sec != Sec::Theme || p.key == "theme") {
             if let Some(want) = p.default_value() {
-                if matches!(p.key, "aiWebLookup" | "communityFetch") {
+                if p.key == "aiWebLookup" {
                     continue;
                 }
                 assert_eq!(d.get(p.key), want, "{}", p.key);
@@ -1278,6 +1488,46 @@ pub(crate) mod tests {
         d.cancel();
         assert!(!d.dirty());
         assert_eq!(d.get("decimal"), "0");
+    }
+
+    #[test]
+    fn community_download_preferences_use_the_setup_key_and_override_legacy_memory() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-community-settings").unwrap();
+        let folder = dir.path().join("Sprawl");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let mut settings = Settings::default();
+        settings.set_bool("communityFetch", true);
+        settings.save_unstamped_to(&path).unwrap();
+        let env = Env { community: Some(false), ..Env::default() };
+        let mut draft = Draft::new(Settings::load_from(&path), env, Store::File(path.clone()));
+        assert!(draft.on("communityFetch"), "read the first-run setup choice");
+        draft.set("communityFetch", "0");
+        draft.set("tuneCommunityDays", "21");
+        assert!(draft.save().is_ok());
+        let saved = Settings::load_from(&path);
+        assert_eq!(saved.bool("communityFetch"), Some(false));
+        assert_eq!(saved.num("tuneCommunityDays"), Some(21.0));
+        let env = Env { community: Some(true), ..Env::default() };
+        assert!(!Draft::new(saved, env.clone(), Store::Never).on("communityFetch"));
+        assert!(Draft::new(Settings::default(), env, Store::Never).on("communityFetch"));
+    }
+
+    #[test]
+    fn explorer_reset_during_cleanup_survives_the_next_snapshot() {
+        let (_, path, _cleanup) = scratch("reset-explorer-busy");
+        menu_fake::reset(true, true);
+        menu_fake::busy(true);
+        let env = Env { explorer_busy: true, menu: menu_fake::IO, ..Env::default() };
+        let mut draft = Draft::new(Settings::default(), env, Store::File(path));
+        draft.reset(&["oExplorer"]);
+        assert!(draft.dirty());
+        assert_eq!(draft.save().unwrap_err(), MENU_BUSY);
+        menu_fake::busy(false);
+        draft.take_explorer_snapshot((menu_fake::IO.installed)(), true);
+        assert!(draft.env.explorer && !draft.on("oExplorer"));
+        assert_eq!(draft.save().unwrap(), ["oExplorer"]);
+        assert_eq!(menu_fake::calls(), ["installed", "set false", "installed"]);
     }
 
     #[test]
@@ -1334,12 +1584,11 @@ pub(crate) mod tests {
     fn settings_the_page_is_not_wired_to_are_not_written() {
         let (root, file, _cleanup) = scratch("unwired");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
-        d.set("adminClaudeCode", "1");
-        d.set("aiWebLookup", "1");
+        d.set("searchColumns", "1");
         d.set("decimal", "1");
         assert_eq!(d.save().unwrap(), ["decimal"]);
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!text.contains("adminClaudeCode") && !text.contains("aiWebLookup"), "{text}");
+        assert!(!text.contains("searchColumns"), "{text}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1391,8 +1640,11 @@ pub(crate) mod tests {
         d.set("adminMcpDisk", "1");
         let mut saved = d.save().unwrap();
         saved.sort();
-        assert_eq!(saved, ["adminHandOff", "adminMcpDisk", "adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
-        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminHandOff".to_string(), true), ("adminUserTools".to_string(), true), ("adminMcpDisk".to_string(), true)]);
+        assert_eq!(saved, ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
+        assert_eq!(admin_fake::writes(), [
+            ("adminShellMenu".to_string(), true), ("adminHandOff".to_string(), true), ("adminClaudeCode".to_string(), false),
+            ("adminUserTools".to_string(), true), ("adminMcpDisk".to_string(), true),
+        ]);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("oAlwaysAdmin=1") && !text.contains("admin"), "{text}");
         assert!(d.unapplied.is_empty());
@@ -1613,13 +1865,10 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["adminClaudeCode", "searchColumns"] {
-            assert!(not_wired(k), "{k}");
-        }
-        for k in ["oAlwaysAdmin", "adminShellMenu", "adminHandOff", "adminUserTools", "adminMcpDisk", "oExplorer", "oTreemap", "searchDrivesOn", "uninstaller"] {
+        assert!(not_wired("searchColumns"));
+        for k in ADMIN.into_iter().chain(["oAlwaysAdmin", "oExplorer", "oTreemap", "searchDrivesOn", "uninstaller", "ai", "aiWebLookup", "communityFetch", "tuneCommunityDays"]) {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
-        assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");
         // every setting shown fixed says when it returns
         for p in PREFS.iter().filter(|p| not_wired(p.key)) {
             assert!(not_wired_reason(p.key).contains("Sprawl 2.1"), "{}", p.key);
