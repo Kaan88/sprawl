@@ -63,15 +63,16 @@ fn machine(dir: &Path, bytes: &'static [u8], others: usize, yes: bool, seen: &Ar
     m.exe = Some(dir.join("sprawl.exe"));
     m.setup_parent = Some(dir.join("local"));
     let s = seen.clone();
-    m.fetch = Arc::new(move |_, _| {
+    m.fetch = Arc::new(move |_, _, permit| {
+        permit()?;
         s.fetched.fetch_add(1, Ordering::SeqCst);
         Ok(bytes.to_vec())
     });
-    m.count_others = Arc::new(move || Ok(others));
+    m.review_others = Arc::new(move || Ok((0..others).map(|n| sprawl_install::processes::UpdatePeer { pid: n as u32, created: 0 }).collect()));
     let s = seen.clone();
-    m.stop_others = Arc::new(move || {
+    m.stop_others = Arc::new(move |peers| {
         s.stopped.fetch_add(1, Ordering::SeqCst);
-        Ok(others)
+        Ok(peers.len())
     });
     let s = seen.clone();
     m.ask = Arc::new(move |_, title, text, button| {
@@ -132,9 +133,187 @@ fn says(n: &Next) -> String {
 }
 
 #[test]
+fn both_asset_download_workers_recheck_saved_work_offline_at_each_request() {
+    for setup in [false, true] {
+        let (dir, _cleanup) = copy_in_temp("offline-asset-redirect");
+        let path = dir.join("Sprawl/settings.ini");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let seen = Arc::new(Seen::default());
+        let mut m = machine(&dir, NEW, 0, true, &seen);
+        let saved = path.clone();
+        let requests = seen.clone();
+        m.fetch = Arc::new(move |_, _, permit| {
+            permit()?;
+            requests.fetched.fetch_add(1, Ordering::SeqCst);
+            let mut settings = Settings::default();
+            settings.set_bool("offline", true);
+            settings.save_to(&saved).unwrap();
+            permit()?;
+            requests.fetched.fetch_add(1, Ordering::SeqCst);
+            Ok(if setup { b"setup".to_vec() } else { NEW.to_vec() })
+        });
+        let (mut n, inbox) = offering(m);
+        n.updater.network_settings = Some(Arc::new(move || Settings::load_from(&path)));
+        if setup {
+            n.update_start_setup(two_oh());
+        } else {
+            assert_eq!(press_update(&mut n), Effect::None);
+            assert_eq!(next_step(&mut n, &inbox), Effect::None);
+        }
+        assert_eq!(next_step(&mut n, &inbox), Effect::None);
+        assert!(says(&n).contains(sprawl_advisor::OFFLINE_MSG));
+        assert_eq!(seen.fetched.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.stopped.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn late_update_policy_approval_cannot_handoff_with_an_open_editor() {
+    for setup in [false, true] {
+        let (dir, _cleanup) = copy_in_temp("approval-editor");
+        let seen = Arc::new(Seen::default());
+        let mut m = machine(&dir, NEW, 0, true, &seen);
+        m.elevation = Arc::new(|| Some(true));
+        let (mut n, inbox) = offering(m);
+        n.updater.network_settings = Some(Arc::new(Settings::default));
+        assert_eq!(press_update(&mut n), Effect::None);
+        let Msg::Update(answer @ Answer::ApplyAllowed { .. }) = inbox.recv_timeout(Duration::from_secs(5)).unwrap()
+            else { panic!("expected policy approval") };
+        if setup {
+            assert!(n.open_setup());
+        } else {
+            assert!(n.open_settings_section(sprawl_shell::prefs::Sec::General, true, |_| crate::settings_data::Env::demo()));
+            n.settings_open.as_mut().unwrap().draft.set("units", "2");
+        }
+        assert_eq!(n.update_answer(answer), Effect::None);
+        assert!(says(&n).contains("Close Settings or finish setup"));
+        assert!(seen.handed.lock().unwrap().is_empty());
+        if !setup {
+            assert!(n.settings_open.as_ref().unwrap().draft.dirty());
+        }
+    }
+}
+
+#[test]
+fn update_refuses_to_download_when_windows_cannot_review_other_processes() {
+    let (dir, _cleanup) = copy_in_temp("peers-initial-error");
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, NEW, 0, true, &seen);
+    m.review_others = Arc::new(|| Err("Windows couldn't list other Sprawl processes.".into()));
+    let (mut n, _) = offering(m);
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert!(says(&n).contains("couldn't list other Sprawl processes"));
+    assert!(!n.updater.working);
+    assert_eq!(seen.fetched.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn update_requires_consent_for_a_peer_with_a_new_lifetime_and_refuses_a_failed_final_review() {
+    if !not_elevated() {
+        return;
+    }
+    for after in [
+        Ok(vec![sprawl_install::processes::UpdatePeer { pid: 7, created: 2 }]),
+        Err("Windows couldn't list other Sprawl processes.".to_string()),
+    ] {
+        let (dir, _cleanup) = copy_in_temp("peers-final-review");
+        let seen = Arc::new(Seen::default());
+        let mut m = machine(&dir, NEW, 0, true, &seen);
+        let snapshots = Mutex::new([
+            Ok(vec![sprawl_install::processes::UpdatePeer { pid: 7, created: 1 }]),
+            after.clone(),
+        ].into_iter());
+        m.review_others = Arc::new(move || snapshots.lock().unwrap().next().expect("only two reviews"));
+        let asked = seen.clone();
+        m.ask = Arc::new(move |_, _, words, _| {
+            let mut asks = asked.asked.lock().unwrap();
+            asks.push(words.into());
+            asks.len() == 1
+        });
+        let (mut n, inbox) = offering(m);
+        assert_eq!(press_update(&mut n), Effect::None);
+        assert_eq!(next_step(&mut n, &inbox), Effect::None);
+        assert_eq!(seen.asked.lock().unwrap().len(), if after.is_ok() { 2 } else { 1 });
+        assert!(says(&n).contains(if after.is_ok() { "Update was cancelled" } else { "couldn't list other Sprawl processes" }));
+        assert_eq!(seen.stopped.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
+    }
+}
+
+#[test]
 fn the_bar_offers_update_and_restart_with_nothing_said_under_the_notes() {
     let (n, _) = offering(Machine::inert());
     assert_eq!(says(&n), "", "1.0.16's card starts with an empty status line");
+}
+
+#[test]
+fn an_already_offered_update_and_setup_respect_work_offline_before_downloading() {
+    let (dir, _cleanup) = copy_in_temp("offline-offer");
+    let seen = Arc::new(Seen::default());
+    let (mut n, _) = offering(machine(&dir, NEW, 0, true, &seen));
+    n.page.settings.remember("offline", "1");
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert!(!n.updater.applying && !n.updater.working);
+    assert_eq!(says(&n), sprawl_advisor::OFFLINE_MSG);
+    n.update_start_setup(two_oh());
+    assert!(!n.updater.applying && !n.updater.working);
+    assert_eq!(seen.fetched.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn going_offline_in_the_confirmation_requires_fresh_consent_on_retry() {
+    let (dir, _cleanup) = copy_in_temp("offline-confirmation");
+    let file = dir.join("Sprawl/settings.ini");
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, NEW, 2, true, &seen);
+    let asks = Arc::new(AtomicUsize::new(0));
+    let ask_count = asks.clone();
+    let saved = file.clone();
+    m.ask = Arc::new(move |_, _, _, _| {
+        if ask_count.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut settings = Settings::default();
+            settings.set_bool("offline", true);
+            settings.save_to(&saved).unwrap();
+            true
+        } else {
+            false
+        }
+    });
+    let (mut n, messages) = offering(m);
+    let path = file.clone();
+    n.updater.network_settings = Some(Arc::new(move || Settings::load_from(&path)));
+    assert_eq!(press_update(&mut n), Effect::None);
+    while n.updater.working {
+        assert_eq!(next_step(&mut n, &messages), Effect::None);
+    }
+    assert!(!n.updater.applying && !n.updater.working);
+    let mut settings = Settings::load_from(&file);
+    settings.set_bool("offline", false);
+    settings.save_to(&file).unwrap();
+    assert_eq!(press_update(&mut n), Effect::None);
+    while n.updater.working {
+        assert_eq!(next_step(&mut n, &messages), Effect::None);
+    }
+    assert_eq!(asks.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.stopped.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.fetched.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_offline_all_users_refusal_preserves_the_ordinary_offer_slot() {
+    for had_offer in [false, true] {
+        let (mut n, _, _, _) = window(Ok(None));
+        let ordinary = had_offer.then(two_oh);
+        n.updater.avail = ordinary.clone();
+        n.updater.all_users = true;
+        n.page.settings.remember("offline", "1");
+        let mut installer = two_oh();
+        installer.version = "9.99.1".into();
+        assert_eq!(n.update_answer(Answer::ForAllUsers(Ok(Some(installer)))), Effect::None);
+        assert_eq!(n.updater.avail, ordinary);
+        assert!(!n.updater.all_users && !n.updater.working);
+    }
 }
 
 #[test]
@@ -231,7 +410,7 @@ fn a_swap_that_fails_mid_way_leaves_the_old_copy_and_says_so() {
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), format!("old {name}").as_bytes());
     }
     assert!(seen.restarted.lock().unwrap().is_empty());
-    assert!(!n.updater.applying && !n.updater.others_ok);
+    assert!(!n.updater.applying);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -480,7 +659,7 @@ fn a_copy_not_running_as_sprawl_exe_refuses_to_swap_and_touches_nothing() {
     std::fs::create_dir_all(dir.join(".sprawl-update")).unwrap();
     std::fs::write(&staged[0].1, NEW).unwrap();
     n.updater.applying = true;
-    assert_eq!(n.update_answer(Answer::Staged("9.0.0".into(), staged)), Effect::None);
+    assert_eq!(n.update_answer(Answer::Staged("9.0.0".into(), staged, Vec::new())), Effect::None);
     assert!(says(&n).starts_with("This copy of Sprawl runs as sprawl-next.exe"));
     assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
     assert_eq!((seen.fetched.load(Ordering::SeqCst), seen.stopped.load(Ordering::SeqCst)), (0, 0));
@@ -508,7 +687,7 @@ fn staged_files_reaching_an_elevated_copy_are_refused_and_touch_nothing() {
         m.elevation = Arc::new(move || elevation);
         let (mut n, messages) = offering(m);
         n.updater.applying = true;
-        assert_eq!(n.update_answer(Answer::Staged("9.0.0".into(), staged.clone())), Effect::None);
+        assert_eq!(n.update_answer(Answer::Staged("9.0.0".into(), staged.clone(), Vec::new())), Effect::None);
         assert_eq!(says(&n), said, "{elevation:?}");
         assert!(n.page.update_bar.as_ref().unwrap().says_warning());
         assert!(!n.updater.applying && !n.updater.working);
@@ -532,7 +711,8 @@ fn setups_download_waits_for_the_starts_clean_up_of_old_downloads() {
     let cleaned = Arc::new(AtomicBool::new(false));
     let at_fetch = Arc::new(Mutex::new(Vec::new()));
     let (c, f) = (cleaned.clone(), at_fetch.clone());
-    m.fetch = Arc::new(move |_, _| {
+    m.fetch = Arc::new(move |_, _, permit| {
+        permit()?;
         f.lock().unwrap().push(c.load(Ordering::SeqCst));
         Ok(b"setup".to_vec())
     });

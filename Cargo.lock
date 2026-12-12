@@ -2741,6 +2741,7 @@ dependencies = [
  "mdshared-text",
  "mdshared-ui",
  "rfd",
+ "serde_json",
  "sprawl-advisor",
  "sprawl-core",
  "sprawl-install",
