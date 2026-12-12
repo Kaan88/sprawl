@@ -93,7 +93,8 @@ pub fn find(tree: &Tree) -> Vec<Finding> {
 mod tests {
     #[test]
     fn patterns_find_profile_folders() {
-        let dir = std::env::temp_dir().join(format!("sprawl-anomaly-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-anomaly-{}", std::process::id()));
+        let _cleanup = crate::fixtures::Cleanup::isolate(&mut dir);
         let _ = std::fs::remove_dir_all(&dir);
         for p in ["User Data\\Default", "User Data\\Profile 2", "User Data\\Other"] {
             std::fs::create_dir_all(dir.join(p)).unwrap();

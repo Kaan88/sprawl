@@ -1816,7 +1816,8 @@ mod compress_tests {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
         extern "system" { fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32; }
-        let dir = std::env::temp_dir().join(format!("sprawl-size-completeness-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().join(format!("sprawl-size-completeness-{}", std::process::id()));
+        let _cleanup_dir = crate::fixtures::Cleanup::isolate(&mut dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let path = dir.join("sub/data.bin");
         std::fs::write(&path, vec![1u8; 100_000]).unwrap();
@@ -1852,7 +1853,7 @@ mod compress_tests {
     /// disposable tree. No real settings are used to opt this fixture in.
     #[test]
     fn compress_runs_and_keeps_the_files() {
-        let dir = crate::fixtures::dir("sprawl-compress");
+        let (dir, _cleanup) = crate::fixtures::dir("sprawl-compress");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let text: String = (0..60_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
         std::fs::write(dir.join("a.txt"), &text).unwrap();
@@ -1893,7 +1894,7 @@ mod compress_tests {
     /// as it is, and a link that appeared after the scan stops the whole run.
     #[test]
     fn compress_checks_the_folder_now() {
-        let base = crate::fixtures::dir("sprawl-compress-now");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-compress-now");
         let dir = base.join("game");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let text: String = (0..30_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
@@ -1949,7 +1950,7 @@ mod compress_tests {
             std::fs::write(dir.join("sub").join("b.json"), &text).unwrap();
         };
         let compressed = |dir: &Path| sprawl_core::walk::walk(dir, &sprawl_core::Progress::new()).unwrap().nodes.iter().filter(|n| !n.is_dir && n.is_compressed()).count();
-        let base = crate::fixtures::dir("sprawl-compress-cloud");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-compress-cloud");
         let (cloud, shown, refused) = (base.join("cloud"), base.join("shown"), base.join("refused"));
         for d in [&cloud, &shown, &refused] {
             fill(d);
@@ -1995,7 +1996,7 @@ mod compress_tests {
         let Some(_) = crate::clean::win::placeholder_mode() else { return };
         let text: String = (0..60_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
         let compressed = |dir: &Path| sprawl_core::walk::walk(dir, &sprawl_core::Progress::new()).unwrap().nodes.iter().filter(|n| !n.is_dir && n.is_compressed()).count();
-        let base = crate::fixtures::dir("sprawl-compress-workers");
+        let (base, _cleanup) = crate::fixtures::dir("sprawl-compress-workers");
         let (shown, refused) = (base.join("shown"), base.join("refused"));
         for d in [&shown, &refused] {
             std::fs::create_dir_all(d.join("sub")).unwrap();
@@ -2126,7 +2127,7 @@ mod shrink_tests {
     /// although disk images are on the never-list; from anywhere else they stay tips.
     #[test]
     fn a_disk_tip_becomes_a_shrink_only_from_the_built_in_rules() {
-        let dir = crate::fixtures::dir("sprawl-shrink");
+        let (dir, _cleanup) = crate::fixtures::dir("sprawl-shrink");
         let disk = dir.join("ext4.vhdx");
         std::fs::write(&disk, vec![1u8; 3 << 20]).unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();

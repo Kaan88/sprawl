@@ -200,6 +200,11 @@ impl Next {
             // nothing is written while elevated: a copy as the user takes it over
             Some(true) => {
                 self.update_progress(apply::REOPENING);
+                if !self.pause_mcp() {
+                    self.resume_mcp();
+                    self.update_say(crate::mcp_bridge::PIPE_BUSY);
+                    return Effect::None;
+                }
                 let handed = match &m.exe {
                     Some(exe) => (m.hand_off)(exe, &a.version),
                     None => Err("Sprawl's own file is unknown".into()),
@@ -207,6 +212,7 @@ impl Next {
                 return match handed {
                     Ok(()) => Effect::Quit,
                     Err(e) => {
+                        self.resume_mcp();
                         self.update_say(&apply::hand_off_failed_words(&e));
                         Effect::None
                     }
@@ -374,9 +380,15 @@ impl Next {
             Ok(held) => held,
             Err(e) => return fail(self, &e),
         };
+        // Give the restarted window the pipe before it tries to claim the name.
+        if !self.pause_mcp() {
+            self.resume_mcp();
+            return fail(self, crate::mcp_bridge::PIPE_BUSY);
+        }
         if (m.restart)(&exe, &apply::restart_args(self.page.tree.as_deref())) {
             return Effect::Quit;
         }
+        self.resume_mcp();
         // the files are in: Update and restart stays idle in this copy (1.0.16 keeps `applying`)
         self.update_say(apply::REOPEN_BY_HAND);
         Effect::None
@@ -392,8 +404,16 @@ impl Next {
             return Effect::None;
         }
         self.update_progress(apply::STARTING_SETUP);
+        if !self.pause_mcp() {
+            self.resume_mcp();
+            self.updater.applying = false;
+            self.updater.all_users = false;
+            self.update_say(crate::mcp_bridge::PIPE_BUSY);
+            return Effect::None;
+        }
         let m = self.updater.machine.clone();
         let Some(process) = (m.run_setup)(self.updater.owner.unwrap_or(0), held.path(), apply::SETUP_ARGS) else {
+            self.resume_mcp();
             // a Setup that never ran is let go, so it can be cleaned up and downloaded again
             drop(held);
             self.updater.applying = false;

@@ -528,7 +528,8 @@ impl Settings {
 /// Review P3-12: a settings file that can't be read doesn't turn Work offline off.
 #[test]
 fn unreadable_settings_work_offline() {
-    let dir = std::env::temp_dir().join(format!("sprawl-settings-unreadable-{}", std::process::id()));
+    let mut dir = std::env::temp_dir().join(format!("sprawl-settings-unreadable-{}", std::process::id()));
+    let _cleanup_dir = crate::TestCleanup::isolate(&mut dir);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("Sprawl")).unwrap();
     let file = dir.join("Sprawl").join("settings.ini");

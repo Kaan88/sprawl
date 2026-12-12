@@ -518,7 +518,7 @@ impl Next {
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
-            Outcome::CopyTheme(_) | Outcome::PasteTheme | Outcome::PickColour(_) => {
+            Outcome::CopyTheme(_) | Outcome::CopyMcpSetup | Outcome::PasteTheme | Outcome::PickColour(_) => {
                 if matches!(out, Outcome::PickColour(_)) {
                     // the dialog runs its own loop until it closes: no press of this window is held after it
                     self.let_go(cx);
@@ -566,6 +566,13 @@ impl Next {
             Outcome::CopyTheme(line) => {
                 let ok = (io.copy)(&line);
                 sp.say(if ok { sprawl_shell::theme_options::NOTE_COPIED } else { "Couldn't put the theme on the clipboard." }, !ok);
+                Outcome::Redraw
+            }
+            Outcome::CopyMcpSetup => {
+                match crate::mcp_setup::copy(io.copy) {
+                    Ok(()) => sp.say("Copied the Claude Code setup command.", false),
+                    Err(why) => sp.say(why, true),
+                }
                 Outcome::Redraw
             }
             Outcome::PasteTheme => sp.paste_theme((io.paste)().as_deref()),
@@ -622,6 +629,9 @@ impl Next {
             self.scope_applied = scope;
         }
         let theme = keys.contains(&settings_data::MODE_KEY);
+        if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
+            sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(sp) = self.settings_open.as_mut() {
             sp.late_saved(attempt, written, theme);
         }
@@ -803,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_picture_run_of_settings_writes_nothing() {
-        let (root, ini) = scratch("host-picture");
+        let (root, ini, _cleanup) = scratch("host-picture");
         let png = root.join("settings.png");
         let mut gfx = Gfx::new();
         let mut page = Page::new(true, false, &Settings::default(), false);
@@ -825,7 +835,7 @@ mod tests {
 
     #[test]
     fn a_page_over_a_file_saves_to_that_file_and_the_window_takes_the_keys() {
-        let (root, ini) = scratch("host-file");
+        let (root, ini, _cleanup) = scratch("host-file");
         std::fs::write(&ini, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         let page = Page::new(true, false, &Settings::default(), false);
         let mut sp = build(Settings::load_from(&ini), Env::demo(), Store::File(ini.clone()), 0, &page, true);
