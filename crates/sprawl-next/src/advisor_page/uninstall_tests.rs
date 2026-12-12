@@ -1,6 +1,8 @@
 use super::*;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use sprawl_advisor::facts::{App, AppKind, Uninstall};
+use sprawl_core::local;
 
 #[derive(Debug, PartialEq)]
 enum Call {
@@ -18,7 +20,8 @@ enum DuringQuestion {
     Nothing,
     RevokePermission,
     ReplaceSetting(PathBuf),
-    RemoveFile(PathBuf),
+    CheckHold(PathBuf),
+    RedirectReopen(PathBuf),
 }
 
 #[derive(Default)]
@@ -29,6 +32,7 @@ struct Fake {
     permission: bool,
     yes: bool,
     change: DuringQuestion,
+    reopen_as: Option<PathBuf>,
     fail_launch: bool,
 }
 
@@ -44,6 +48,14 @@ fn take_calls() -> Vec<Call> {
     recording(|f| std::mem::take(&mut f.calls))
 }
 
+fn assert_held(path: &Path) {
+    const SHARING_VIOLATION: i32 = 32;
+    let write = std::fs::OpenOptions::new().write(true).open(path).unwrap_err();
+    let delete = std::fs::OpenOptions::new().access_mode(local::DELETE).open(path).unwrap_err();
+    assert_eq!(write.raw_os_error(), Some(SHARING_VIOLATION), "write access");
+    assert_eq!(delete.raw_os_error(), Some(SHARING_VIOLATION), "delete access");
+}
+
 fn question(owner: Option<isize>, title: &str, text: &str, action: &str) -> bool {
     recording(|f| {
         f.calls.push(Call::Ask(owner, title.into(), text.into(), action.into()));
@@ -51,7 +63,8 @@ fn question(owner: Option<isize>, title: &str, text: &str, action: &str) -> bool
             DuringQuestion::Nothing => {}
             DuringQuestion::RevokePermission => f.permission = false,
             DuringQuestion::ReplaceSetting(path) => f.setting = path.display().to_string(),
-            DuringQuestion::RemoveFile(path) => std::fs::remove_file(path).unwrap(),
+            DuringQuestion::CheckHold(path) => assert_held(&path),
+            DuringQuestion::RedirectReopen(path) => f.reopen_as = Some(path),
         }
         f.yes
     })
@@ -75,7 +88,12 @@ const IO: advisor_uninstall::Io = advisor_uninstall::Io {
         f.calls.push(Call::Copy(name.into()));
         true
     }),
+    hold: |path| {
+        let redirect = recording(|f| f.reopen_as.clone());
+        advisor_uninstall::HeldExecutable::open(redirect.as_deref().unwrap_or(path))
+    },
     launch: |path, arguments| recording(|f| {
+        assert_held(path);
         f.calls.push(Call::Launch(path.to_path_buf(), arguments.to_vec()));
         if f.fail_launch { Err(io::Error::other("fixture launch failure")) } else { Ok(()) }
     }),
@@ -150,6 +168,7 @@ fn a_configured_uninstaller_takes_precedence_and_receives_separate_arguments_aft
         f.elevated = Some(true);
         f.permission = true;
         f.yes = true;
+        f.change = DuringQuestion::CheckHold(exe.clone());
     });
     press_action(&mut pg);
     assert_eq!(take_calls(), [
@@ -197,14 +216,13 @@ fn the_permission_must_be_on_if_elevated_or_unknown_and_no_cancels() {
 }
 
 #[test]
-fn permission_setting_and_file_changes_during_confirmation_prevent_launch() {
+fn permission_and_setting_changes_during_confirmation_prevent_launch() {
     let scratch = Scratch::new("uninstaller-recheck");
     let exe = scratch.file("uninstaller.exe", b"fixture only");
     let other = scratch.file("other.exe", b"fixture only");
     for (change, checked_permission) in [
         (DuringQuestion::RevokePermission, true),
         (DuringQuestion::ReplaceSetting(other), false),
-        (DuringQuestion::RemoveFile(exe.clone()), false),
     ] {
         let mut pg = advisor(AppKind::Installed, Some(&exe));
         recording(|f| {
@@ -219,6 +237,45 @@ fn permission_setting_and_file_changes_during_confirmation_prevent_launch() {
         assert_eq!(&calls[4..], after_path);
         assert!(pg.note.is_some());
     }
+}
+
+#[test]
+fn a_different_file_resolved_at_recheck_prevents_launch() {
+    let scratch = Scratch::new("uninstaller-replaced");
+    let exe = scratch.file("uninstaller.exe", b"original");
+    let replacement = scratch.file("replacement.exe", b"replacement");
+    let mut pg = advisor(AppKind::Installed, Some(&exe));
+    // Simulate a name resolving to a different file after the question. The original
+    // file is held, so replacing it directly would fail with a sharing violation.
+    recording(|f| {
+        f.permission = true;
+        f.yes = true;
+        f.change = DuringQuestion::RedirectReopen(replacement);
+    });
+    press_action(&mut pg);
+    assert!(matches!(take_calls().as_slice(), [Call::Setting, Call::Permission(_), Call::Ask(..), Call::Setting]));
+    assert_eq!(pg.note.as_deref(), Some("The uninstaller changed while the question was open."));
+}
+
+#[test]
+fn a_failed_open_before_or_after_confirmation_prevents_launch() {
+    let scratch = Scratch::new("uninstaller-open");
+    let exe = scratch.file("uninstaller.exe", b"fixture only");
+    let mut pg = advisor(AppKind::Installed, Some(&exe));
+    recording(|f| {
+        f.permission = true;
+        f.yes = true;
+    });
+    let writer = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+    press_action(&mut pg);
+    assert_eq!(take_calls(), [Call::Setting, Call::Permission("adminHandOff".into())]);
+    assert!(pg.note.as_deref().unwrap().starts_with("Couldn't verify the uninstaller."));
+    drop(writer);
+
+    recording(|f| f.change = DuringQuestion::RedirectReopen(exe.with_file_name("missing.exe")));
+    press_action(&mut pg);
+    assert!(matches!(take_calls().as_slice(), [Call::Setting, Call::Permission(_), Call::Ask(..), Call::Setting]));
+    assert_eq!(pg.note.as_deref(), Some("The uninstaller changed while the question was open."));
 }
 
 #[test]

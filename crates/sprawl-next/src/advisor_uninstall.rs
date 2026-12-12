@@ -1,11 +1,13 @@
 //! Actions offered on an Advisor uninstall finding, as in 1.0.16.
 
-use std::io;
+use std::{fs::OpenOptions, io};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sprawl_advisor::{facts::Uninstall, Finding, Remedy};
+use sprawl_core::local;
 use sprawl_shell::{advisor_report::Report, settings::Settings};
 
 pub const PERMISSION: &str = "adminHandOff";
@@ -31,6 +33,29 @@ fn configured_path(value: &str) -> Option<PathBuf> {
 
 fn program_name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+pub(super) struct HeldExecutable {
+    _file: local::LocalFile,
+    identity: (u64, u128),
+}
+
+impl HeldExecutable {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        // Command can append an extension or route a batch file to a shell.
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            return Err(io::Error::other("Expected an .exe file"));
+        }
+        // Hold the file without write/delete sharing and pin its plain local parent chain.
+        let file = local::file(path, u64::MAX)?;
+        let identity = local::full_identity(&file.file)?;
+        // Check the exact spelling passed to Command as well as the pinned path.
+        let named = OpenOptions::new().read(true).share_mode(local::SHARE_READ).open(path)?;
+        if local::full_identity(&named)? != identity {
+            return Err(io::Error::other("The launch path resolved to a different file"));
+        }
+        Ok(Self { _file: file, identity })
+    }
 }
 
 impl Handoff {
@@ -68,20 +93,31 @@ impl Handoff {
         if !io.allowed() {
             return Some(REFUSED.into());
         }
+        let Ok(executable) = (io.hold)(path) else {
+            return Some("Couldn't verify the uninstaller. Choose a local .exe file in Settings.".into());
+        };
         let text = format!("Hand {app} to this program?\n\n{}", path.display());
         if !ask(owner, "Uninstall", &text, "Hand it over") {
             return None;
         }
         // The file, the saved path and the HKLM switch can change while the question is open.
         if configured_path(&(io.setting)()).as_ref() != Some(path) {
-            return Some("The uninstaller changed while the question was open.".into());
+            return Some(CHANGED.into());
+        }
+        let Ok(current) = (io.hold)(path) else {
+            return Some(CHANGED.into());
+        };
+        if current.identity != executable.identity {
+            return Some(CHANGED.into());
         }
         if !io.allowed() {
             return Some(REFUSED.into());
         }
         let index = report.apps.iter().position(|name| name == app)?;
         let args = report.handoff.get(index).filter(|args| !args.is_empty())?;
-        Some(match (io.launch)(path, args) {
+        let launched = (io.launch)(path, args);
+        drop((executable, current));
+        Some(match launched {
             Ok(()) => format!("{app} is handed to {}.", program_name(path)),
             Err(e) => format!("Your uninstaller didn't start: {e}"),
         })
@@ -89,6 +125,7 @@ impl Handoff {
 }
 
 const REFUSED: &str = "To hand an app over while Sprawl runs as administrator, allow it in Settings under Scanning. Or open your uninstaller yourself.";
+const CHANGED: &str = "The uninstaller changed while the question was open.";
 
 fn open_destination(how: &Uninstall, app: &str, io: Io) -> String {
     let opened = (io.open)(how);
@@ -116,6 +153,7 @@ pub struct Io {
     pub permission: fn(&str) -> bool,
     pub open: fn(&Uninstall) -> io::Result<()>,
     pub copy: fn(&str) -> bool,
+    pub(super) hold: fn(&Path) -> io::Result<HeldExecutable>,
     pub launch: fn(&Path, &[String]) -> io::Result<()>,
 }
 
@@ -126,6 +164,7 @@ impl Io {
         permission: sprawl_shell::admin_store::get,
         open: open_in_explorer,
         copy: mdshared_ui::platform::set_clipboard_text,
+        hold: HeldExecutable::open,
         launch: |path, args| Command::new(path).args(args).spawn().map(|_| ()),
     };
 
