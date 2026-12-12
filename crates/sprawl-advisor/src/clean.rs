@@ -4835,10 +4835,8 @@ pub(crate) mod tests {
     /// delete mark can be taken back until the handle closes.
     #[test]
     fn a_delete_mark_can_be_taken_back() {
-        let base = std::env::temp_dir().join(format!("sprawl-mark-{}", std::process::id()));
-        let _cleanup_base = crate::fixtures::Cleanup(base.clone());
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-mark").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let (a, b) = (base.join("a.db"), base.join("b.db"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
@@ -4884,7 +4882,8 @@ pub(crate) mod tests {
 
     #[test]
     fn removes_without_following_links() {
-        let (base, _cleanup) = crate::fixtures::dir("sprawl-clean");
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-clean").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let target = base.join("keep");
         let cache = base.join("cache");
         std::fs::create_dir_all(target.join("inner")).unwrap();
@@ -6730,7 +6729,8 @@ pub(crate) mod tests {
 
     #[test]
     fn own_files_go_to_the_bin_whole_or_one_by_one() {
-        let (base, _cleanup) = crate::fixtures::dir("sprawl-bin");
+        let owned = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-bin").unwrap();
+        let base = sprawl_core::canonical_root(owned.path());
         let proj = base.join("Old project");
         std::fs::create_dir_all(proj.join("src")).unwrap();
         std::fs::write(proj.join("src").join("main.rs"), vec![1u8; 300]).unwrap();
