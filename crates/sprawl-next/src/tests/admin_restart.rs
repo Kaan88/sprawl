@@ -89,6 +89,37 @@ fn a_test_window_starts_nothing() {
 }
 
 #[test]
+fn the_welcome_restart_is_keyboard_reachable_before_the_inventory_and_after_it() {
+    let mut n = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default());
+    n.elevate = FAKE;
+    let pane = Rect::new(0.0, 0.0, 900.0, 500.0);
+    let mut bitmap = mdshared_text::Bitmap::new(900, 500);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let key = |name| mdshared_ui::host::KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false };
+    for (elevated, live) in [(false, true), (true, true), (false, false)] {
+        fake(elevated, true, false);
+        n.profile = live;
+        n.apply_startup_settings(&Settings::default(), Instant::now());
+        assert!(n.page.welcome_shown());
+        for refresh in [false, true] {
+            if refresh {
+                n.page.welcome.refresh_inventory(welcome::fixture());
+            }
+            n.page.welcome.paint(&mut painter, pane, &n.page.pal, &n.page.ink, None, None);
+            let action = welcome::Action::RestartAdmin;
+            n.page.welcome.focused = Some(action);
+            let enter = n.welcome_key(pane, &key(KeyName::Enter));
+            assert_eq!(matches!(enter, Some(welcome::KeyAction::Activate(welcome::Action::RestartAdmin))), live && !elevated);
+        }
+        if live && !elevated {
+            assert!(!n.restart_admin(7));
+            assert_eq!(launched(), [(7, String::new())]);
+        }
+    }
+}
+
+#[test]
 fn the_restart_carries_the_scan_s_roots_quoted() {
     fake(false, true, true);
     let roots = [r"C:\", r"D:\My Files\Photos 2026", r"E:\trailing\\"];

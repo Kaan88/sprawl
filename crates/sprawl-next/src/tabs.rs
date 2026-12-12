@@ -259,6 +259,10 @@ pub trait Body {
         None
     }
 
+    fn part_map_lens(&self, _tree: &Arc<Tree>) -> Option<Arc<Vec<u8>>> {
+        None
+    }
+
     /// The Advisor keeps the bridge up to date with the scan and its shared Cleaners state.
     fn publish_mcp(&mut self, _bridge: &mut crate::mcp_bridge::Bridge, _display: &crate::mcp_bridge::Display<'_>) {}
 

@@ -193,8 +193,8 @@ pub const ADMIN_ONLY: &str = "Changed only while Sprawl runs as administrator";
 pub struct MenuIo {
     /// Adds (true) or removes the entry; whether it was done.
     pub set: fn(bool) -> bool,
-    /// The start's move of the old name's entry over to Sprawl's.
-    pub migrate: fn(),
+    /// The start's migration and the resulting menu state, under the same lock.
+    pub migrate: fn() -> MenuRead,
     /// Whether the entry is there.
     pub installed: fn() -> MenuRead,
 }
@@ -202,8 +202,6 @@ pub struct MenuIo {
 fn changes_nothing(_: bool) -> bool {
     false
 }
-
-fn moves_nothing() {}
 
 pub(crate) use sprawl_shell::explorer_menu::MenuRead;
 
@@ -214,10 +212,10 @@ fn not_there() -> MenuRead {
 impl MenuIo {
     pub const SYSTEM: MenuIo = MenuIo {
         set: sprawl_shell::explorer_menu::set,
-        migrate: sprawl_shell::explorer_menu::migrate,
+        migrate: sprawl_shell::explorer_menu::migrate_port,
         installed: sprawl_shell::explorer_menu::try_installed,
     };
-    pub const NONE: MenuIo = MenuIo { set: changes_nothing, migrate: moves_nothing, installed: not_there };
+    pub const NONE: MenuIo = MenuIo { set: changes_nothing, migrate: not_there, installed: not_there };
 }
 
 impl Default for MenuIo {
@@ -1402,8 +1400,9 @@ pub(crate) mod menu_fake {
         WORKS.get()
     }
 
-    fn migrate() {
+    fn migrate() -> MenuRead {
         call("migrate".into());
+        installed()
     }
 
     fn installed() -> MenuRead {
