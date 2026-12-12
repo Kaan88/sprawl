@@ -188,15 +188,16 @@ impl State {
                     self.start_scan(path);
                 }
             }
-            "mSelectFolder" => {
-                if let Some(p) = dialogs::pick_folders(self.hwnd, false).pop() {
-                    self.start_scan(p);
-                }
-            }
-            "mSelectMultiple" => {
-                let v = dialogs::pick_folders(self.hwnd, true);
-                if !v.is_empty() {
-                    self.start(Source::Folders(v));
+            "mSelectFolder" | "mSelectMultiple" => {
+                let multi = name == "mSelectMultiple";
+                match dialogs::pick_folders(self.hwnd, multi) {
+                    Ok(paths) if multi && !paths.is_empty() => self.start(Source::Folders(paths)),
+                    Ok(mut paths) => {
+                        if let Some(path) = paths.pop() {
+                            self.start_scan(path);
+                        }
+                    }
+                    Err(e) => self.tell("Select folders", &format!("Couldn't open the folder picker ({e}).")),
                 }
             }
             "mSelectCsv" => match dialogs::pick_csv(self.hwnd) {

@@ -166,7 +166,14 @@ impl State {
             sq::Pick::Prompt(kw) => sq::put(&q, chip, kw),
             sq::Pick::Modifier(m) => sq::add_modifier(&q, m),
             sq::Pick::Folder => {
-                let Some(dir) = crate::dialogs::pick_folders(self.hwnd, false).pop() else { return };
+                let mut paths = match crate::dialogs::pick_folders(self.hwnd, false) {
+                    Ok(paths) => paths,
+                    Err(e) => {
+                        text(&self.root, "SearchInfo", &format!("Couldn't open the folder picker ({e})."));
+                        return;
+                    }
+                };
+                let Some(dir) = paths.pop() else { return };
                 sq::put(&q, chip, &sq::folder_term(&dir.display().to_string()))
             }
         };

@@ -226,12 +226,15 @@ const ADMIN_TIP: &str = "Tip: Options > Restart as Administrator reads the MFT d
 static DIALOG: AtomicBool = AtomicBool::new(false);
 
 /// The turn to open a dialog: taken while none is open (this window's own, or one of the
-/// toolkit's), given back when dropped, which the dialog's thread does when it closes.
+/// toolkit's), given back when dropped.
 struct DialogTurn;
 
 impl DialogTurn {
     fn take() -> Option<DialogTurn> {
-        (!platform::dialog_open() && !DIALOG.swap(true, Ordering::SeqCst)).then_some(DialogTurn)
+        if platform::dialog_open() || DIALOG.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(DialogTurn)
     }
 }
 
@@ -239,6 +242,25 @@ impl Drop for DialogTurn {
     fn drop(&mut self) {
         DIALOG.store(false, Ordering::SeqCst);
     }
+}
+
+/// The window owns the turn until it consumes the worker's reply.
+struct PendingPicker {
+    _turn: DialogTurn,
+    close: Option<PickerClose>,
+}
+
+/// Preserve the strongest close request if several arrive while a picker is pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PickerClose {
+    Request,
+    Quit,
+    Exit,
+}
+
+pub(crate) enum PickerAnswer {
+    Uninstaller(u64, Result<Option<PathBuf>, String>),
+    Source(u64, Result<Option<Source>, String>),
 }
 
 struct ScanAnswer {
@@ -332,7 +354,6 @@ pub(crate) enum Msg {
     SetupChoices(u64, setup::ProfileChoices),
     AlertStatus(u64, &'static str),
     SettingsCommunityChoice(u64, Option<bool>),
-    SettingsUninstallerPicked(u64, Result<Option<PathBuf>, String>),
     SearchScopeLanded(u64, Result<ScopeWrite, String>),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
@@ -344,9 +365,8 @@ pub(crate) enum Msg {
     ScanVolumeConfirmed(u64, Instant, Option<drives::VolumeStamp>),
     /// The filter box's view of the scan: its pattern, the tree it was made from, the result.
     Filtered(String, Arc<Tree>, Tree),
-    /// A folder (or a CSV file) was picked in Windows' dialog opened for scan request `ask`
-    /// ([`Next::ask_scan`]); None when it was cancelled.
-    Picked(u64, Option<Source>),
+    /// A file or folder picker and its native modal loop have finished.
+    PickerDone(PickerAnswer),
     /// A worker's status line or refusal (such as a CSV export's result).
     Said(Result<String, String>),
     /// The free space of the volume `subject` is on, read on a worker for the header's request
@@ -620,6 +640,7 @@ struct Next {
     settings_alert_read_id: u64,
     /// Identifies the open draft when background work returns to Settings.
     settings_page_id: u64,
+    picker: Option<PendingPicker>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
     ai_io: Option<settings_ai::Io>,
@@ -1365,6 +1386,7 @@ impl Next {
             setup_close_warning: None,
             settings_alert_read_id: 0,
             settings_page_id: 0,
+            picker: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
             ai_io: None,
             mcp: None,
@@ -2070,7 +2092,7 @@ impl Next {
                     let applied = self.settings_applied.entry("searchHistory").or_default();
                     if *applied > sequence {
                         if let Some(Err(why)) = cleared {
-                            self.settings_save_failed(why);
+                            self.show_worker_warning(why);
                         }
                         return;
                     }
@@ -2079,12 +2101,12 @@ impl Next {
                 self.page.settings.remember("searchHistory", if keep { "1" } else { "0" });
                 match cleared {
                     Some(Ok(Some(history))) => self.page.ui.history = Some(history),
-                    Some(Err(why)) => self.settings_save_failed(why),
+                    Some(Err(why)) => self.show_worker_warning(why),
                     None if !keep && self.history_store.disk_path().is_none() => self.clear_recent(),
                     Some(Ok(None)) | None => {}
                 }
             }
-            Err(why) => self.settings_save_failed(why),
+            Err(why) => self.show_worker_warning(why),
         }
         self.page.touch();
     }
@@ -2099,7 +2121,7 @@ impl Next {
         }
     }
 
-    fn settings_save_failed(&mut self, why: String) {
+    fn show_worker_warning(&mut self, why: String) {
         if let Some(sp) = self.settings_open.as_mut() {
             sp.say(&why, true);
         } else {
@@ -2498,7 +2520,7 @@ impl Next {
                 // everything was kept when the window hid: Setup has started the new Sprawl, so
                 // this copy only exits (1.0.16 exits there), writing nothing over the new one's
                 self.update_saves_before(&Effect::Exit, None);
-                cx.exit();
+                self.exit_window(cx);
                 true
             }
         }
@@ -2514,6 +2536,9 @@ impl Next {
     }
 
     fn quit_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.defer_picker_close(PickerClose::Quit) {
+            return;
+        }
         // a clean-up running is asked about first, as the WinUI front end asks: stopped after
         // the item in hand, the window closes when it has (see `background`)
         // the question is modal to this window
@@ -2537,6 +2562,12 @@ impl Next {
             }
             cx.exit();
         });
+    }
+
+    fn exit_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.defer_picker_close(PickerClose::Exit) {
+            cx.exit();
+        }
     }
 
     fn quit(&mut self, place: Option<String>, memory_limit: Duration, finish: impl FnOnce(Option<String>)) {
@@ -3363,7 +3394,7 @@ impl Next {
                     if let Some(sp) = self.settings_open.as_mut() {
                         sp.draft.save_finished(&attempt);
                     }
-                    self.settings_save_failed(why);
+                    self.show_worker_warning(why);
                 }
             }
             Msg::SettingsSavedLate(attempt, written, scope) => {
@@ -3865,12 +3896,15 @@ impl Next {
             Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
             Cmd::SelectFolder | Cmd::SelectMultiple => {
-                if let Some(owner) = winicon::hwnd(cx.window()) {
-                    self.pick_source(move || Source::from_picks(sprawl_shell::dialogs::pick_folders(owner, cmd == Cmd::SelectMultiple)));
-                }
+                let owner = winicon::hwnd(cx.window());
+                self.pick_source("folder", move || {
+                    let owner = owner.ok_or("the scan window is unavailable")?;
+                    sprawl_shell::dialogs::pick_folders(owner, cmd == Cmd::SelectMultiple)
+                        .map(Source::from_picks).map_err(|e| e.to_string())
+                });
             }
             // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
-            Cmd::OpenCsv => self.pick_source(|| rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file().map(Source::Csv)),
+            Cmd::OpenCsv => self.pick_source("CSV", || Ok(rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file().map(Source::Csv))),
             Cmd::StopScan => self.stop_scan(),
             Cmd::NewInstance => {
                 if let Ok(exe) = std::env::current_exe() {
@@ -3950,17 +3984,54 @@ impl Next {
         cx.request_redraw_all();
     }
 
-    /// Opens Windows' dialog `show` on a worker, for a scan request: what is picked is scanned
-    /// when it is still the newest request. Nothing while another such dialog is open.
-    fn pick_source(&mut self, show: impl FnOnce() -> Option<Source> + Send + 'static) {
-        let Some(proxy) = self.proxy.clone() else { return };
-        let Some(turn) = DialogTurn::take() else { return };
-        let ask = self.ask_scan();
-        std::thread::spawn(move || {
-            let picked = show();
-            drop(turn);
-            proxy.send(Msg::Picked(ask, picked));
-        });
+    /// Start the modal loop on a worker. Keep the owner window and the turn until the reply
+    /// reaches the UI thread, even if Settings is left in the meantime.
+    fn start_picker<F>(&mut self, prepare: impl FnOnce(&mut Self) -> F) -> Result<(), String>
+    where
+        F: FnOnce() -> PickerAnswer + Send + 'static,
+    {
+        let post = self.post.clone().ok_or("the window's event loop is unavailable")?;
+        let turn = DialogTurn::take().ok_or("close the open file dialog and try again")?;
+        let show = prepare(self);
+        std::thread::Builder::new().spawn(move || post.send(Msg::PickerDone(show()))).map_err(|e| e.to_string())?;
+        self.picker = Some(PendingPicker { _turn: turn, close: None });
+        Ok(())
+    }
+
+    fn defer_picker_close(&mut self, close: PickerClose) -> bool {
+        let Some(picker) = &mut self.picker else { return false };
+        picker.close = picker.close.max(Some(close));
+        true
+    }
+
+    fn take_picker_answer(&mut self, answer: PickerAnswer) -> (Option<PickerClose>, Option<Source>) {
+        let Some(picker) = self.picker.take() else { return (None, None) };
+        let source = match answer {
+            PickerAnswer::Uninstaller(id, picked) => {
+                self.take_settings_uninstaller(id, picked);
+                None
+            }
+            PickerAnswer::Source(ask, picked) if picker.close.is_none() && self.scan_answer(ask) => match picked {
+                Ok(source) => source,
+                Err(why) => {
+                    self.show_worker_warning(why);
+                    None
+                }
+            },
+            PickerAnswer::Source(..) => None,
+        };
+        (picker.close, source)
+    }
+
+    /// Scan the selection while it is still the newest request.
+    fn pick_source(&mut self, kind: &'static str, show: impl FnOnce() -> Result<Option<Source>, String> + Send + 'static) {
+        let warning = move |why| format!("Couldn't open the {kind} picker ({why}).");
+        if let Err(why) = self.start_picker(|app| {
+            let ask = app.ask_scan();
+            move || PickerAnswer::Source(ask, show().map_err(warning))
+        }) {
+            self.refuse(warning(why));
+        }
     }
 
     /// A key on the Search page (the box, the results). What the window does with it besides
@@ -5877,7 +5948,18 @@ impl App for Next {
                 Msg::SetupChoices(id, choices) => self.take_setup_choices(id, choices),
                 Msg::AlertStatus(id, status) => self.take_settings_alert_status(id, status),
                 Msg::SettingsCommunityChoice(id, choice) => self.take_settings_community_choice(id, choice),
-                Msg::SettingsUninstallerPicked(id, picked) => self.take_settings_uninstaller(id, picked),
+                Msg::PickerDone(answer) => {
+                    let (close, source) = self.take_picker_answer(answer);
+                    match close {
+                        Some(PickerClose::Request) => return self.close_window(cx),
+                        Some(PickerClose::Quit) => return self.quit_window(cx),
+                        Some(PickerClose::Exit) => return self.exit_window(cx),
+                        None => {}
+                    }
+                    if let Some(source) = source {
+                        self.start_scan(cx, source);
+                    }
+                }
                 Msg::Welcome(observed, welcome) if self.inventory_at == Some(observed) => {
                     if matches!(self.page.armed.held(), Some(Hover::Welcome(_))) { self.page.armed.cancel(); }
                     self.page.welcome.refresh_inventory(welcome);
@@ -5896,8 +5978,6 @@ impl App for Next {
                         return;
                     }
                 }
-                Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
-                Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
                     if let Some(folder) = self.scan_here_answer(ask, folder) {
                         self.show_tab(cx, 0);
@@ -6213,7 +6293,7 @@ impl Next {
         println!("  steps: {}", steps.join(", "));
         println!("  background {}, scale {}, size {:?}, window has the keyboard {}, icon font {}", cx.background(), cx.scale(), cx.size(), cx.focused(), self.page.icon_face);
         self.time = false;
-        cx.exit();
+        self.exit_window(cx);
     }
 
     /// A popup is open over the page (the bar's menus, the columns' menu, the row menu, a body's
@@ -12395,12 +12475,74 @@ mod tests {
         assert!(n.scan_answer(ask));
     }
 
+    // These tests share the process-wide dialog turn.
+    static PICKER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn one_dialog_turn_serves_select_folder_and_open_csv() {
-        let turn = DialogTurn::take().expect("no dialog open");
-        assert!(DialogTurn::take().is_none(), "the other picker waits for the first to close");
-        drop(turn);
-        assert!(DialogTurn::take().is_some(), "given back when the dialog closed");
+    fn picker_turn_is_held_while_the_reply_is_queued() {
+        let _serial = PICKER_TESTS.lock().unwrap();
+        let mut n = next();
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Cleaning, true, |_| settings_data::Env::demo()));
+        let id = n.settings_page_id;
+        n.start_picker(|_| move || PickerAnswer::Uninstaller(id, Ok(Some(r"C:\first.exe".into())))).unwrap();
+
+        let Msg::PickerDone(answer) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected the picker reply") };
+        assert!(DialogTurn::take().is_none(), "scan pickers share the turn");
+        assert!(n.start_picker(|_| move || PickerAnswer::Uninstaller(id, Ok(None))).is_err());
+        assert_eq!(n.take_picker_answer(answer), (None, None));
+        assert_eq!(n.settings_open.as_ref().unwrap().value("uninstaller"), r"C:\first.exe");
+
+        n.start_picker(|_| move || PickerAnswer::Uninstaller(id, Ok(Some(r"C:\second.exe".into())))).unwrap();
+        let Msg::PickerDone(answer) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected the second picker reply") };
+        assert_eq!(n.take_picker_answer(answer), (None, None));
+        assert_eq!(n.settings_open.as_ref().unwrap().value("uninstaller"), r"C:\second.exe");
+    }
+
+    #[test]
+    fn picker_defers_window_close_and_discards_a_selection_for_a_closed_settings_page() {
+        use settings_page::Outcome;
+        let _serial = PICKER_TESTS.lock().unwrap();
+        let mut n = next();
+        let (posted, inbox) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Cleaning, true, |_| settings_data::Env::demo()));
+        let id = n.settings_page_id;
+        n.start_picker(|_| move || {
+            gate.recv().unwrap();
+            PickerAnswer::Uninstaller(id, Ok(Some(r"C:\stale.exe".into())))
+        }).unwrap();
+        n.close_after_operation(true, |_, _| panic!("the native picker can still use the owner"));
+        n.route_settings_outcome(&WINDOW, Outcome::Closed, |_, _| {});
+        assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Cleaning, true, |_| settings_data::Env::demo()));
+
+        release.send(()).unwrap();
+        let Msg::PickerDone(answer) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected the picker reply") };
+        assert_eq!(n.take_picker_answer(answer), (Some(PickerClose::Request), None));
+        assert_eq!(n.settings_open.as_ref().unwrap().value("uninstaller"), "");
+        n.close_after_operation(true, |_, out| assert_eq!(out, Outcome::Quit));
+    }
+
+    #[test]
+    fn folder_picker_errors_are_visible_only_for_the_current_scan_request() {
+        let _serial = PICKER_TESTS.lock().unwrap();
+        let mut n = next();
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+
+        n.pick_source("folder", || Err("access denied".into()));
+        let Msg::PickerDone(answer) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected the folder picker reply") };
+        assert_eq!(n.take_picker_answer(answer), (None, None));
+        assert_eq!(n.page.said.as_deref(), Some("Couldn't open the folder picker (access denied)."));
+
+        n.page.said = None;
+        n.pick_source("folder", || Err("old error".into()));
+        n.stop_scan();
+        let Msg::PickerDone(answer) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected the stale picker reply") };
+        assert_eq!(n.take_picker_answer(answer), (None, None));
+        assert_eq!(n.page.said, None);
     }
 
     /// The window's size as the views' commands see it in these tests.

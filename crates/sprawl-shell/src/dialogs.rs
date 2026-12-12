@@ -76,12 +76,9 @@ fn open_dialog(owner: isize, title: &str, folders: bool, multi: bool, csv: bool)
     }
 }
 
-/// Pick one folder, or several with `multi`.
-pub fn pick_folders(owner: isize, multi: bool) -> Vec<PathBuf> {
-    open_dialog(owner, folder_title(multi), true, multi, false).unwrap_or_else(|e| {
-        eprintln!("dialog: {e}");
-        Vec::new()
-    })
+/// Pick one folder, or several with `multi`. An empty selection means the picker was cancelled.
+pub fn pick_folders(owner: isize, multi: bool) -> Result<Vec<PathBuf>> {
+    open_dialog(owner, folder_title(multi), true, multi, false)
 }
 
 /// Pick one folder for a setting, with a title that names what it is for.
@@ -132,6 +129,7 @@ mod tests {
             let mta = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             assert!(mta.is_ok(), "STA references should have been released: {mta:?}");
             assert_eq!(Sta::initialize().err().unwrap().code(), RPC_E_CHANGED_MODE);
+            assert_eq!(pick_folders(0, false).unwrap_err().code(), RPC_E_CHANGED_MODE);
             unsafe { CoUninitialize() };
         }).join().unwrap();
     }

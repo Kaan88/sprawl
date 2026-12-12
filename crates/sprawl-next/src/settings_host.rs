@@ -45,7 +45,7 @@ use crate::page::{caption, Hover, Page, View};
 use crate::settings_data::{self, Env, Store};
 use crate::settings_page::{Outcome, SettingsPage, FIND_TIMER, SCROLL};
 use crate::settings_rows::Act;
-use super::{explorer, DialogTurn, Msg, Next};
+use super::{explorer, Msg, Next, PickerAnswer, PickerClose};
 use mdshared_ui::chrome::WinButton;
 
 pub fn command_section(cmd: Cmd) -> Option<Sec> {
@@ -384,19 +384,13 @@ impl Next {
         }
     }
 
-    fn browse_uninstaller(&self, owner: Option<isize>) -> Result<(), String> {
+    fn browse_uninstaller(&mut self, owner: Option<isize>) -> Result<(), String> {
         let owner = owner.ok_or("the Settings window is unavailable")?;
-        let proxy = self.proxy.clone().ok_or("the window's event loop is unavailable")?;
-        let turn = DialogTurn::take().ok_or("close the open file dialog and try again")?;
         let id = self.settings_page_id;
-        // Like Select Folder, run the native modal loop on a fresh STA while winit
-        // keeps pumping the owner window's messages.
-        std::thread::Builder::new().spawn(move || {
+        self.start_picker(|_| move || {
             let picked = sprawl_shell::dialogs::pick_uninstaller(owner).map_err(|e| e.to_string());
-            drop(turn);
-            proxy.send(Msg::SettingsUninstallerPicked(id, picked));
-        }).map_err(|e| e.to_string())?;
-        Ok(())
+            PickerAnswer::Uninstaller(id, picked)
+        })
     }
 
     pub(crate) fn take_settings_uninstaller(&mut self, id: u64, picked: Result<Option<PathBuf>, String>) {
@@ -532,6 +526,9 @@ impl Next {
 
     pub(crate) fn close_after_operation(&mut self, requested: bool, effect: impl FnOnce(&mut Self, Outcome)) {
         if !requested {
+            return;
+        }
+        if self.defer_picker_close(PickerClose::Request) {
             return;
         }
         if self.page.deleting.defer_close_for_overwrite_report() {
