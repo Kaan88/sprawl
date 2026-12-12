@@ -191,6 +191,9 @@ pub struct Memory {
     /// Community cleaners (winapp2.ini, BleachBit) are not fetched nor shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub community_off: bool,
+    /// Downloaded catalogues excluded from cleaning, with their files kept for later use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub community_packs_off: Vec<crate::community::Pack>,
     /// Community cleaners the user turned on: id to the fingerprint of the definition then (a
     /// changed definition needs turning on again).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -659,7 +662,11 @@ impl Memory {
     pub fn load_app() -> std::io::Result<Memory> {
         if crate::read_only() { return Ok(Self::fresh()); }
         let appdata = std::env::var_os("APPDATA").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Sprawl's settings folder is unknown (APPDATA is not set)"))?;
-        Self::read_from(Path::new(&appdata), &["Sprawl", "advisor"]).map(|m| m.unwrap_or_else(Memory::fresh))
+        Self::load_app_from(Path::new(&appdata))
+    }
+
+    pub fn load_app_from(appdata: &Path) -> std::io::Result<Memory> {
+        Self::read_from(appdata, &["Sprawl", "advisor"]).map(|m| m.unwrap_or_else(Memory::fresh))
     }
 
     /// The memory below `trusted`, None when there is no file yet.
@@ -744,7 +751,13 @@ impl Memory {
         macro_rules! unchanged {
             ($($field:ident),* $(,)?) => { $(if mine.$field == base.$field { out.$field = theirs.$field.clone(); })* };
         }
-        unchanged!(learning, usual, usual_definitions, declined_parts, freed, community_off, community_on);
+        unchanged!(learning, usual, usual_definitions, declined_parts, freed, community_off);
+        out.community_on = merge_map(&base.community_on, &mine.community_on, &theirs.community_on);
+        out.community_packs_off = crate::community::Pack::ALL.into_iter().filter(|pack| {
+            let on_disk = theirs.community_packs_off.contains(pack);
+            let yours = mine.community_packs_off.contains(pack);
+            if yours == base.community_packs_off.contains(pack) { on_disk } else { yours }
+        }).collect();
         out.part_days = merge_map(&base.part_days, &mine.part_days, &theirs.part_days);
         let prior: std::collections::HashSet<_> = base.cleaner_ticks.iter().collect();
         let local: std::collections::HashSet<_> = mine.cleaner_ticks.iter().collect();

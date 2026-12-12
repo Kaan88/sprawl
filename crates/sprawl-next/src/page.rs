@@ -687,7 +687,8 @@ impl Page {
         }
         // the Cleaners page's own: privacy cleaners shown (its folders are read again), the
         // usual ticks put back, the Recycle Bin for the user's own files
-        if has(sprawl_advisor::privacy::SETTING) || has(crate::cleaners_page::USUAL_TICKS_KEY) || has("recycleOwn") {
+        if has(sprawl_advisor::privacy::SETTING) || has(crate::cleaners_page::USUAL_TICKS_KEY) || has("recycleOwn")
+            || has(crate::community_downloads::SETTING) || has("offline") || has(sprawl_advisor::tuning::COMMUNITY_DAYS.key) {
             if let Some(body) = self.slots.get_mut(CLEANERS_TAB).and_then(|s| s.body()) {
                 body.apply_settings(settings);
             }

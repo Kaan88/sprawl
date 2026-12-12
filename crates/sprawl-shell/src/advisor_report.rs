@@ -181,7 +181,7 @@ fn live_packs(memory: &Memory) -> RuleInputs {
     // community cleaners (winapp2.ini, BleachBit), converted when they were fetched
     if !memory.community_off {
         let mut taken: std::collections::HashSet<String> = packs.iter().flat_map(|p| p.all_rules().map(|r| r.id.to_lowercase()).chain(p.cleaners.iter().map(|c| format!("cleaner:{}", c.id.to_lowercase())))).collect();
-        packs.extend(sprawl_advisor::community::load(&mut taken));
+        packs.extend(sprawl_advisor::community::load(&mut taken, &memory.community_packs_off));
     }
     (packs, refused)
 }
