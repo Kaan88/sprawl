@@ -20,8 +20,8 @@ use crate::Page;
 const MEASURE_LIMIT: Duration = Duration::from_secs(60);
 pub(crate) const TIMER: &str = "search-delete";
 pub(crate) const MAX_PICKS: usize = 5000;
-pub(crate) const CHANGED: &str = "The results changed while Sprawl was checking, so nothing was deleted.";
-pub(crate) const WORKER_CHANGED: &str = "the Search results changed before this item could be deleted";
+pub(crate) const CHANGED: &str = "The results changed while Sprawl was checking, so nothing was deleted. Pick the results to delete again.";
+pub(crate) const WORKER_CHANGED: &str = "the Search results changed before this item could be deleted. Pick it again from the current results";
 pub(crate) const MIXED: &str = "Results from the scan on screen and results from other drives or saved scans are picked together. Pick one kind at a time. Nothing was deleted.";
 const OVERLAP: &str = "it is, or holds, the scan on screen. Delete it from the Tree or Files tab";
 const REPLACED: &str = "the file, folder or drive changed since Sprawl checked it";
@@ -341,7 +341,7 @@ impl Prep {
             Ok(Ok(done)) => Some(Ok(done)),
             Ok(Err(MeasureError::Interrupted)) => Some(Err(self.timeout())),
             Ok(Err(MeasureError::Refused(why))) => Some(Err(why)),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("The check stopped unexpectedly, so nothing was deleted.".into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("The check stopped unexpectedly, so nothing was deleted. Pick the results and try again.".into())),
             Err(mpsc::TryRecvError::Empty) if Instant::now() >= self.deadline => {
                 self.progress.cancel();
                 Some(Err(self.timeout()))
@@ -481,7 +481,7 @@ impl Review {
                     Some(WORKER_CHANGED.into())
                 } else {
                     wake();
-                    rx.recv_timeout(MEASURE_LIMIT).unwrap_or_else(|_| Some("Sprawl couldn't verify the Search results again".into()))
+                    rx.recv_timeout(MEASURE_LIMIT).unwrap_or_else(|_| Some("Sprawl couldn't verify the Search results again. Pick the results and try again".into()))
                 };
                 if let Some(why) = refusal {
                     return Some(lost_selection.get_or_init(|| why).clone());

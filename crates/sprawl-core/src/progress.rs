@@ -6,8 +6,9 @@
 //! the lock once and copies at most 24 + 24 short entries.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// In a list of exclusions: the list of folders to skip couldn't be read, so every path counts
 /// as skipped, network paths included (drive letters alone don't cover `\\server\share`).
@@ -89,6 +90,7 @@ pub struct Progress {
     folders: AtomicU64,
     bytes: AtomicU64,
     errors: AtomicU64,
+    read_gaps: OnceLock<Mutex<Vec<PathBuf>>>,
     done_units: AtomicU64,
     /// 0 = unknown (indeterminate progress).
     total_units: AtomicU64,
@@ -270,6 +272,27 @@ impl Progress {
         self.errors.fetch_add(n, Relaxed);
     }
 
+    /// Keep the paths of failed directory listings for a Search drive read.
+    pub fn track_read_gaps(&self) {
+        self.read_gaps.get_or_init(Mutex::default);
+    }
+
+    /// Can account for fewer errors than the count, for example after an MFT error or
+    /// when the path limit was reached. Only matching counts prove all gaps are located.
+    pub fn read_gaps(&self) -> Vec<PathBuf> {
+        self.read_gaps.get().map_or_else(Vec::new, |paths| paths.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    pub(crate) fn add_directory_error(&self, path: impl FnOnce() -> PathBuf) {
+        self.add_errors(1);
+        if let Some(paths) = self.read_gaps.get() {
+            let mut paths = paths.lock().unwrap_or_else(|e| e.into_inner());
+            if paths.len() < 64 {
+                paths.push(path());
+            }
+        }
+    }
+
     pub(crate) fn errors(&self) -> u64 {
         self.errors.load(Relaxed)
     }
@@ -287,6 +310,9 @@ impl Progress {
     pub(crate) fn reset_counts(&self) {
         self.set_counts(0, 0, 0);
         self.errors.store(0, Relaxed);
+        if let Some(paths) = self.read_gaps.get() {
+            paths.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.set_units(0, 0);
         let mut l = self.lock();
         l.by_ext.clear();

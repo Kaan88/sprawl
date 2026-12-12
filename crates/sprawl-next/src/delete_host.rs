@@ -149,13 +149,14 @@ impl Next {
         if self.page.deleting.modal() {
             return;
         }
-        let (none, _) = md::pick_words(false);
+        let (none, stale) = md::pick_words(false);
         if selection.rows.is_empty() && self.page.picks.is_empty() {
             self.page.said = Some(none.into());
             return;
         }
         if let Some(why) = self.page.search_mutation_refusal(selection) {
-            self.page.said = Some(why.into());
+            let why = if why.starts_with("The results changed") { stale } else { why };
+            self.page.deleting.notice("Not deleted", why);
             return;
         }
         let nodes: Option<Vec<usize>> = selection.rows.iter().map(|&r| self.page.search_node(r)).collect();
@@ -184,7 +185,10 @@ impl Next {
             self.page.deleting.prep = Some(prep);
             return;
         };
-        let Some(tree) = self.page.shown_tree().cloned() else { return };
+        let Some(tree) = self.page.shown_tree().cloned() else {
+            self.page.deleting.notice("Not deleted", stale);
+            return;
+        };
         let set: std::collections::BTreeSet<usize> = nodes.iter().copied().collect();
         // top-most, in the order listed (two rows of one file are one item)
         let top: std::collections::HashSet<usize> = crate::listing::topmost(&tree, &set, None).nodes.into_iter().collect();
@@ -247,7 +251,9 @@ impl Next {
             self.apply_rescans(&polled.rescans);
         }
         if let Some(other) = polled.other.filter(|other| !other.areas.is_empty()) {
-            if let Some(cx) = cx {
+            if other.recycle_finished {
+                self.record_completed_search_recycle(Instant::now(), &other.areas);
+            } else if let Some(cx) = cx {
                 self.reread_after_mutation(cx, other.scan, Vec::new(), &other.areas, false);
             } else {
                 self.record_mutation(Instant::now(), Vec::new(), &other.areas, false);
@@ -292,7 +298,9 @@ impl Next {
     fn confirm_other_delete(&mut self, review: search_delete::Review) {
         let scene = self.delete_scene_for_scan(false);
         let why = self.page.deleting.busy(&scene)
-            .or_else(|| self.page.search_mutation_refusal(&review.selection).map(str::to_owned))
+            .or_else(|| self.page.search_mutation_refusal(&review.selection).map(|why| {
+                if why.starts_with("The results changed") { md::pick_words(false).1.into() } else { why.into() }
+            }))
             .or_else(|| search_delete::overlap_refusal(&self.page, &review));
         if let Some(why) = why {
             self.page.deleting.notice("Not deleted", &why);
@@ -754,8 +762,8 @@ mod tests {
         n.page.picks.insert(n.page.hits.rows[0]);
         n.page.picks.insert((99, 99));
         n.delete_command(false);
-        assert_eq!(n.page.said.as_deref(), Some(md::pick_words(false).1));
-        assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
+        assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { text, .. }) if text == md::pick_words(false).1));
+        assert!(!n.page.deleting.checking());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -776,9 +784,8 @@ mod tests {
         let current = n.page.search_selection(old.rows.clone());
         assert_eq!(n.page.search_mutation_refusal(&current), None, "the current answer is actionable");
         for selection in [old, SearchRows { place_gen: current.place_gen.wrapping_sub(1), ..current.clone() }, SearchRows { scan_id: current.scan_id.wrapping_sub(1), ..current }] {
-            n.page.said = None;
             n.delete_search_rows(&selection, true);
-            assert!(n.page.said.as_deref().is_some_and(|s| s.contains("results changed")), "{selection:?}");
+            assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text == md::pick_words(false).1), "{selection:?}");
             assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
         }
     }

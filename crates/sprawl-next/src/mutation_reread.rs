@@ -135,17 +135,27 @@ impl Rereads {
     }
 
     fn overlaps_change(&self, root: &str, read_since: Option<Instant>) -> bool {
+        self.overlaps_change_with_gaps(root, read_since, &[])
+    }
+
+    fn overlaps_change_with_gaps(&self, root: &str, read_since: Option<Instant>, gaps: &[String]) -> bool {
         let older = |when: Instant| read_since.is_none_or(|started| started <= when);
-        self.changed_anywhere.is_some_and(older)
+        self.changed_anywhere.is_some_and(|when| older(when) || !gaps.is_empty())
             || self.pending().any(|work| work.area.overlaps(root))
             || self.fences.iter().any(|(_, area)| area.overlaps(root))
-            || self.changed_areas.iter().any(|(area, when)| older(*when) && overlaps(area, root))
+            || self.changed_areas.iter().any(|(area, when)| {
+                overlaps(area, root) && (older(*when) || gaps.iter().any(|gap| overlaps(area, gap)))
+            })
     }
 
     fn stale_place(&self, place: &Place) -> bool {
-        let read_since = place.read_since.filter(|_| place.saved.is_none() && place.errors == 0);
+        if place.scan { return false; }
         let root = search_places::norm(&place.root);
-        !place.scan && (self.overlaps_change(&root, read_since) || self.index_was_renamed(place))
+        // An error with no known path can still hide a change anywhere in this read.
+        let read_since = place.read_since.filter(|_| place.saved.is_none()
+            && place.errors == place.read_gaps.len() as u64
+            && place.read_gaps.iter().all(|gap| search_places::within(gap, &root)));
+        self.overlaps_change_with_gaps(&root, read_since, &place.read_gaps) || self.index_was_renamed(place)
     }
 
     fn index_was_renamed(&self, place: &Place) -> bool {
@@ -369,6 +379,14 @@ impl Next {
         self.record_mutation_area(now, targets, area, uncertain);
     }
 
+    /// A checked recycle moves the file by handle before the worker returns. A drive
+    /// read started after that result can observe the change immediately.
+    pub(super) fn record_completed_search_recycle(&mut self, now: Instant, areas: &[PathBuf]) {
+        let area = Area::Paths(areas.iter().map(|area| search_places::norm(area)).collect());
+        self.mark_mutation_area(now, &area, true, false);
+        self.page.touch();
+    }
+
     /// A rename is already complete when it returns. Its rereads are observations
     /// and need no delayed fence for a drive read started after the rename.
     pub(super) fn reread_after_rename(&mut self, cx: &mut Cx<'_, Msg>, scan: u64, targets: Vec<RowPath>, areas: &[PathBuf], uncertain: bool) {
@@ -407,13 +425,17 @@ impl Next {
     }
 
     fn record_mutation_area(&mut self, now: Instant, targets: Vec<RowPath>, area: Area, uncertain: bool) {
-        let uncovered = targets.is_empty() && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| {
+        self.mark_mutation_area(now, &area, targets.is_empty(), uncertain);
+        self.page.rereads.enqueue(now, self.page.scan_id, targets, area);
+        self.page.touch();
+    }
+
+    fn mark_mutation_area(&mut self, now: Instant, area: &Area, unpatched: bool, uncertain: bool) {
+        let uncovered = unpatched && search_places::current_roots(self.page.tree.as_deref()).iter().any(|root| {
             area.overlaps(root)
         });
         self.page.rereads.stale_scan |= uncertain || uncovered;
-        self.page.rereads.mark_changed(&area, now);
-        self.page.rereads.enqueue(now, self.page.scan_id, targets, area);
-        self.page.touch();
+        self.page.rereads.mark_changed(area, now);
     }
 
     fn watch_mutation_rereads(&self, cx: &mut Cx<'_, Msg>) {
@@ -780,9 +802,9 @@ mod tests {
         assert!(crate::tests::answer(&mut n, &jobs));
         n.page.cursor = Some(0);
         n.delete_command(false);
-        assert_eq!(n.page.said.as_deref(), Some(STALE_SCAN));
+        assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text == STALE_SCAN));
         n.delete_row_menu(true, n.page.search_target(n.page.target_rows()));
-        assert_eq!(n.page.said.as_deref(), Some(STALE_SCAN));
+        assert!(matches!(n.page.deleting.modals.pop_front(), Some(Modal::Notice { text, .. }) if text == STALE_SCAN));
         assert!(!n.page.deleting.checking());
 
         let mut other = tree_of(&[("other.bin", 0, 2, false)]);

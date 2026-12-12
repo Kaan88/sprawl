@@ -376,7 +376,7 @@ fn list_dir(
     let pinned = if sh.detect_wof {
         match crate::local::directory(Path::new(&display_path(&job.path))) {
             Ok(p) => Some(p),
-            Err(_) => { sh.progress.add_errors(1); return entries; }
+            Err(_) => { sh.progress.add_directory_error(|| display_path(&job.path).into()); return entries; }
         }
     } else {
         None
@@ -444,7 +444,7 @@ fn list_dir(
         (None, None) => list_by_name(job, find, pattern, &mut visit),
     };
     if !listed {
-        sh.progress.add_errors(1);
+        sh.progress.add_directory_error(|| display_path(&job.path).into());
     }
     if is_root {
         sh.progress.top_reset(top_names);

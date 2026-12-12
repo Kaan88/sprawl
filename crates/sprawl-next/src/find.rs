@@ -72,6 +72,8 @@ pub struct Place {
     pub read_at: Option<SystemTime>,
     /// Folders the read could not open.
     pub errors: u64,
+    /// Normalized paths of failed listings from a live drive read, when available.
+    pub read_gaps: Arc<[String]>,
     /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
     pub scan: bool,
     /// The scan's own extensions, biggest first (at most 60), for what `ext:` suggests.
@@ -140,6 +142,7 @@ impl Place {
             read_since: None,
             read_at: Some(p.read_at),
             errors: p.errors,
+            read_gaps: Arc::default(),
             scan: false,
             exts: Vec::new(),
             slot: Some(k),
@@ -165,7 +168,7 @@ pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = super::scan_folder(folder, &progress).map_err(|e| e.to_string())?;
     let ix = CompactIndex::build_live_until(&tree, || true).expect("an uncancelled index build completes");
-    Ok(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new() })
+    Ok(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: Some(started), read_at: Some(SystemTime::now()), errors: tree.errors, read_gaps: Arc::default(), scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new() })
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.
@@ -184,7 +187,7 @@ pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place
 pub fn of_scan_with_roots(tree: Arc<Tree>, scan_roots: Vec<String>, wanted: impl Fn() -> bool) -> Option<Place> {
     let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
-    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, read_at: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }), gone: Vec::new() })
+    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, read_since: None, read_at: None, errors: tree.errors, read_gaps: Arc::default(), scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }), gone: Vec::new() })
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
@@ -590,7 +593,7 @@ mod tests {
             saved: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
             read_since: None,
             read_at: None,
-            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new(),
+            errors: 0, read_gaps: Arc::default(), scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new(),
         });
         for (a, b, expected) in [(1, 2, "new.bin"), (2, 1, "old.bin")] {
             let (outer, inner) = (saved(&outer, a), saved(&inner, b));
@@ -614,7 +617,7 @@ mod tests {
             saved: time.map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)),
             read_since: None,
             read_at: None,
-            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new(),
+            errors: 0, read_gaps: Arc::default(), scan: false, exts: Vec::new(), slot: None, nodes: None, gone: Vec::new(),
         })
     }
 

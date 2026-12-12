@@ -1550,6 +1550,7 @@ impl Next {
             p.as_ref().map(|p| {
                 let mut place = Place::of_slot(k, p);
                 place.read_since = self.page.more.read_started(k);
+                place.read_gaps = self.page.more.read_gaps(k);
                 place.gone = self.page.more.gone_ranges().iter().filter_map(|(slot, range)| (*slot == k).then_some(range.clone())).collect();
                 Arc::new(place)
             })
