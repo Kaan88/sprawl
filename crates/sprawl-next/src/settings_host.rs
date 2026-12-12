@@ -390,11 +390,16 @@ impl Next {
     /// (the caption's Close, Alt+F4 and the taskbar's Close, a timed close), and a page with
     /// changes not saved asks to save them, close without them, or stay.
     pub(crate) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.close_after_operation(true, |next, out| next.settings_outcome(cx, out));
+    }
+
+    pub(crate) fn close_after_operation(&mut self, requested: bool, effect: impl FnOnce(&mut Self, Outcome)) {
+        if !requested { return; }
         let out = match self.settings_open.as_mut() {
             Some(sp) => sp.ask_close(),
             None => Outcome::Quit,
         };
-        self.settings_outcome(cx, out);
+        effect(self, out);
     }
 
     /// What the page asked of the window.

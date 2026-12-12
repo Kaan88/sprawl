@@ -220,6 +220,7 @@ impl SheetUi {
 pub enum Modal {
     /// A message with OK (1.0.16's `tell`).
     Notice { title: String, text: String, ui: SheetUi },
+    Recovery { title: &'static str, text: String, ack: wiping::RecoveryAck, ui: SheetUi },
     /// A Delete's question. `found`: what its check found (None: the Advisor's, asked at once);
     /// `checked`: when that check began.
     Confirm { ask: Box<Ask>, found: Option<Box<Surprises>>, checked: Instant, text: String, danger: bool, ui: SheetUi },
@@ -230,7 +231,7 @@ pub enum Modal {
 impl Modal {
     pub fn ui(&mut self) -> &mut SheetUi {
         match self {
-            Modal::Notice { ui, .. } | Modal::Confirm { ui, .. } | Modal::ConfirmWipe { ui, .. } | Modal::WipeResult { ui, .. } => ui,
+            Modal::Notice { ui, .. } | Modal::Recovery { ui, .. } | Modal::Confirm { ui, .. } | Modal::ConfirmWipe { ui, .. } | Modal::WipeResult { ui, .. } => ui,
         }
     }
 
@@ -328,7 +329,11 @@ impl Deleting {
     }
 
     pub fn wipe_busy(&self, scene: &Scene) -> Option<String> {
-        self.busy(scene).map(|why| if why == md::BUSY { wiping::BUSY.into() } else { why })
+        self.busy(scene).map(|why| match why.as_str() {
+            md::BUSY => wiping::BUSY.into(),
+            md::READING_TIMES => wiping::READING_TIMES.into(),
+            _ => why,
+        })
     }
 
     /// Why node `n` (at `path`) of the scan on screen may not be deleted now (1.0.16's
@@ -463,7 +468,7 @@ impl Deleting {
             },
             Modal::ConfirmWipe { approval, .. } => self.start_wipe(scene, approval),
             Modal::WipeResult { close, .. } => return close,
-            Modal::Notice { .. } => {}
+            Modal::Notice { .. } | Modal::Recovery { .. } => {}
         }
         false
     }
@@ -483,24 +488,30 @@ impl Deleting {
     }
 
     fn poll_wipe(&mut self) -> Polled {
-        let Some(run) = &self.wipe else { return Polled::default() };
-        let result = run.result.try_recv();
-        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
-            return Polled::default();
+        let Some(run) = &mut self.wipe else { return Polled::default() };
+        if run.pending.is_none() {
+            let result = run.result.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty)) { return Polled::default(); }
+            run.pending = Some(result);
         }
+        if run.cleanup.strong_count() != 0 {
+            self.foot = Some(run.title());
+            return Polled { redraw: true, ..Polled::default() };
+        }
+        let result = run.pending.take().unwrap();
         let close = run.close_after;
         self.wipe = None;
         self.foot = Some(String::new());
         let (title, mut text) = match result {
-            Ok(wiped) if !close || wiping_logic::says_before_closing(&wiped) => wiping_logic::wipe_words(&wiped),
-            Err(_) if !close => (
+            Ok(wiped) if !close || wiping_logic::says_before_closing(&wiped) => wiping_logic::wipe_words_after_cleanup(&wiped),
+            Err(_) => (
                 "Free space wipe ended unexpectedly",
-                "The wipe stopped without an answer. Scan the drive to see what is there now. The wipe didn't delete any files that were on the drive.".into(),
+                "The wipe worker stopped without reporting the result. Check the drive after Windows has stopped cipher and inspect any EFSTMPWP folder it left behind.".into(),
             ),
             _ => return Polled { redraw: true, close: true, ..Polled::default() },
         };
         if close {
-            text.push_str("\n\nSprawl was asked to close and closes on your answer.");
+            text.push_str("\n\nChoose Close Sprawl to continue closing the window.");
         }
         self.modals.push_back(Modal::WipeResult { title, text, close, ui: SheetUi::new() });
         Polled { redraw: true, ..Polled::default() }
@@ -644,6 +655,9 @@ impl Deleting {
             return true;
         }
         if let Some(wipe) = &mut self.wipe {
+            if wipe.pending.is_some() {
+                return !ask("Close Sprawl?", "Windows hasn't confirmed that cipher stopped. Sprawl is holding the private mount and other protections while it checks. If you close now, restart Sprawl as administrator to check the mount, and inspect EFSTMPWP after cipher has stopped.", "Close anyway");
+            }
             let (title, text, button) = wiping::CLOSE_QUESTION;
             if !wipe.close_after && ask(title, text, button) {
                 wipe.stop.store(true, Ordering::Relaxed);

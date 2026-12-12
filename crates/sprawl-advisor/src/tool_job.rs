@@ -368,7 +368,7 @@ impl Running {
             self.lease.take(); // No processes left that could use these pins.
         } else {
             end.unconfirmed = true;
-            end.problems.push("Windows did not confirm that the tool stopped; its protections are still held while Sprawl checks again".into());
+            end.problems.push("Windows did not confirm that the tool stopped during the first wait. Sprawl held its protections for further checks".into());
             // Drop transfers the job and its pins to cleanup ownership without waiting.
         }
         end
@@ -499,15 +499,19 @@ mod tests {
         let marker = tmp.path().join("wipe-E.txt");
         let root = Path::new(r"E:\");
         let hold = crate::overwrite::claim_marker(&marker, root).unwrap();
-        let mut child = Running::start(&cmd(), MARK, tmp.path(), &environment(false, &[]).unwrap(), Pins::hold(hold)).unwrap();
+        let signal = Arc::new(());
+        let pending_signal = Arc::downgrade(&signal);
+        let mut child = Running::start(&cmd(), MARK, tmp.path(), &environment(false, &[]).unwrap(), Pins::hold((hold, signal))).unwrap();
         let mut pending = vec![child.lease.take().unwrap()];
         assert!(!reap(&mut pending, |_| false), "same retention rule as deferred teardown");
+        assert_eq!(pending_signal.strong_count(), 1);
         assert!(std::fs::read_to_string(&marker).unwrap().contains("root=E:"));
         assert!(crate::overwrite::claim_marker(&marker, root).is_err(), "the unconfirmed job still owns the marker");
         let mut problems = Vec::new();
         assert!(reap(&mut pending, |lease| teardown(50, || lease.quiet(), || lease.job.terminate(),
             || std::thread::sleep(Duration::from_millis(20)), &mut problems)), "{problems:?}");
         assert!(!marker.exists(), "the marker retires when the deferred lease is released");
+        assert_eq!(pending_signal.strong_count(), 0);
         assert!(!tmp.path().join("started.txt").exists());
         assert!(crate::overwrite::claim_marker(&marker, root).is_ok(), "the marker can be claimed again");
     }

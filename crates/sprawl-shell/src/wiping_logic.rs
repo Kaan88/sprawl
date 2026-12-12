@@ -176,16 +176,64 @@ static SHRINK_LEFT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::
 
 /// Both startup checks, ready to be handed to the window together.
 pub struct WipeLeftovers {
-    pub scratch: Vec<PathBuf>,
+    pub scratch: Vec<WipeScratch>,
     pub shrink: Vec<PathBuf>,
+    pub shrink_record: Option<sprawl_advisor::remedies::ShrinkRecovery>,
+    pub mounts: Vec<String>,
+}
+
+pub struct WipeScratch {
+    pub path: PathBuf,
+    pub identity: Option<(u64, u128)>,
+}
+
+impl WipeScratch {
+    fn token(&self) -> Option<String> {
+        let (volume, file) = self.identity?;
+        Some(format!("{volume:016x}:{file:032x}"))
+    }
+}
+
+/// Inspect the scratch entry itself through a handle, without following a reparse point.
+/// An entry Windows cannot identify is still reported and cannot be marked as already seen.
+pub fn wipe_scratch(roots: &[PathBuf]) -> Vec<WipeScratch> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    overwrite::leftover_scratch(roots).into_iter().map(|path| {
+        let identity = options.open(&path).ok().and_then(|file| sprawl_core::local::full_identity(&file).ok());
+        WipeScratch { path, identity }
+    }).collect()
+}
+
+/// New paths, identities still acknowledged, and identities to persist after the user reads
+/// the notice. A legacy path-only acknowledgement cannot identify a current scratch entry.
+pub fn scratch_news(found: &[WipeScratch], told: &str) -> (Vec<PathBuf>, String, String) {
+    let mut news = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut present = std::collections::BTreeSet::new();
+    for item in found {
+        let token = item.token();
+        let known = token.as_ref().is_some_and(|id| told.split('|').any(|previous| previous == id));
+        if !known { news.push(item.path.clone()); }
+        if let Some(token) = token {
+            if known { seen.insert(token.clone()); }
+            present.insert(token);
+        }
+    }
+    let join = |ids: std::collections::BTreeSet<String>| ids.into_iter().collect::<Vec<_>>().join("|");
+    (news, join(seen), join(present))
 }
 
 /// Inspect fixed-drive scratch names and the earlier shrink record. Cipher's scratch is
 /// reported for manual inspection because its name alone does not establish ownership.
 pub fn inspect_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf>) -> WipeLeftovers {
-    let scratch = overwrite::leftover_scratch(&fixed_drives());
-    let shrink = sprawl_advisor::remedies::shrink_left_attached();
-    WipeLeftovers { scratch, shrink }
+    let scratch = wipe_scratch(&fixed_drives());
+    let shrink_record = sprawl_advisor::remedies::review_shrink_recovery();
+    let shrink = shrink_record.as_ref().map_or_else(Vec::new, |review| review.disks.clone());
+    WipeLeftovers { scratch, shrink, shrink_record, mounts: Vec::new() }
 }
 
 /// At start, off the window's thread: is cipher's `EFSTMPWP` at the top of a fixed drive? A
@@ -194,12 +242,13 @@ pub fn inspect_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf>) -> Wi
 /// name is asked for, on drives Windows calls fixed (`fixed_drives`, asked on that thread).
 pub fn look_for_wipe_leftovers(fixed_drives: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
     std::thread::spawn(|| {
-        let found = inspect_wipe_leftovers(fixed_drives);
+        let scratch = overwrite::leftover_scratch(&fixed_drives());
+        let shrink = sprawl_advisor::remedies::shrink_left_attached();
         if let Ok(mut slot) = SHRINK_LEFT.lock() {
-            *slot = found.shrink;
+            *slot = shrink;
         }
         if let Ok(mut slot) = WIPE_LEFT.lock() {
-            *slot = Some(found.scratch);
+            *slot = Some(scratch);
         }
     });
 }
@@ -237,9 +286,20 @@ pub fn says_before_closing(w: &sprawl_advisor::overwrite::Wiped) -> bool {
 
 /// The card after a wipe: its title says what really happened, and the body is what cipher said.
 pub fn wipe_words(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
+    wipe_result_words(w, false)
+}
+
+pub fn wipe_words_after_cleanup(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
+    wipe_result_words(w, true)
+}
+
+fn wipe_result_words(w: &sprawl_advisor::overwrite::Wiped, confirmed: bool) -> (&'static str, String) {
     let o = &w.outcome;
     let mut title = "Free space wiped";
-    let mut words = if o.tool_unconfirmed {
+    let mut words = if o.tool_unconfirmed && confirmed {
+        title = "Free space wipe ended after a delay";
+        "Windows has confirmed that cipher stopped. Check the drive for any temporary files listed below. The free space may be partly overwritten.".to_string()
+    } else if o.tool_unconfirmed {
         title = "Free space wipe: end not confirmed";
         if o.stopped {
             "Stop was requested, but Windows hasn't confirmed that cipher ended. It may still be running."
@@ -293,6 +353,17 @@ pub fn in_cloud_folder(path: &Path) -> bool {
 mod tests {
     use super::*;
     use sprawl_advisor::{clean::Outcome, overwrite::Wiped};
+
+    #[test]
+    fn a_scratch_acknowledgement_requires_both_volume_and_entry_identity() {
+        let scratch = |identity| WipeScratch { path: PathBuf::from(r"E:\EFSTMPWP"), identity };
+        let (_, _, told) = scratch_news(&[scratch(Some((1, 1)))], "");
+        assert!(scratch_news(&[scratch(Some((1, 1)))], &told).0.is_empty());
+        for identity in [Some((2, 1)), Some((1, 2)), None] {
+            assert_eq!(scratch_news(&[scratch(identity)], &told).0, [PathBuf::from(r"E:\EFSTMPWP")]);
+        }
+        assert_eq!(scratch_news(&[scratch(Some((1, 1)))], r"E:\EFSTMPWP").0.len(), 1);
+    }
 
     #[test]
     fn free_space_wipe_warns_about_ssd_unknown_media_and_refs() {

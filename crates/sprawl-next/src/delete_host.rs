@@ -186,13 +186,8 @@ impl Next {
             }
             let answer = self.delete_sheet_event(event, now, mdshared_ui::platform::double_click_time());
             if let Some(btn) = answer {
-                let scene = self.delete_scene();
-                let close = self.page.deleting.answer(&scene, btn);
                 self.page.delete_bar.cancel();
-                self.delete_settle();
-                if close {
-                    self.quit_window(cx);
-                }
+                self.answer_delete_sheet(btn, !is_escape(event), |next, out| next.settings_outcome(cx, out));
             }
             cx.request_redraw_all();
             return true;
@@ -227,6 +222,23 @@ impl Next {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn answer_delete_sheet(&mut self, btn: Btn, acknowledged: bool, effect: impl FnOnce(&mut Self, crate::settings_page::Outcome)) {
+        if matches!(self.page.deleting.modals.front(), Some(crate::deleting::Modal::Recovery { .. })) {
+            if let Some(crate::deleting::Modal::Recovery { ack, .. }) = self.page.deleting.modals.pop_front() {
+                if acknowledged && btn == Btn::No { self.acknowledge_wipe_recovery(ack); }
+            }
+            return;
+        }
+        let scene = if matches!(self.page.deleting.modals.front(), Some(crate::deleting::Modal::ConfirmWipe { .. })) {
+            self.wipe_scene()
+        } else {
+            self.delete_scene()
+        };
+        let close = self.page.deleting.answer(&scene, btn);
+        self.delete_settle();
+        self.close_after_operation(close, effect);
     }
 
     /// An event on the sheet: the button it answers, if any. `double_click`: the system's

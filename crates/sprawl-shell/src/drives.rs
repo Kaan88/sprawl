@@ -90,12 +90,30 @@ fn local_identity(root: &str, name: &[u16]) -> Option<VolumeIdentity> {
 
 /// A live stamp only if the path resolves to the volume mounted at its drive letter.
 pub fn resolved_volume_stamp(path: &Path) -> Option<VolumeStamp> {
+    resolved_volume_stamp_on(path, None)
+}
+
+/// When a GUID has already been captured for a wipe, verify that the row and drive still
+/// resolve to that exact volume as well as checking the letter's current stamp.
+pub fn resolved_volume_stamp_on(path: &Path, expected: Option<&Path>) -> Option<VolumeStamp> {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_READ_ATTRIBUTES};
 
     let mut options = OpenOptions::new();
     options.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0);
-    resolved_volume_stamp_with(path, |path| sprawl_core::local::volume_path(&options.open(path).ok()?).ok(), volume_stamp)
+    let before = if expected.is_some() { Some(volume_stamp(path)?) } else { None };
+    let now = resolved_volume_stamp_with(path, |path| {
+        let handle = options.open(path).ok()?;
+        let resolved = sprawl_core::local::volume_path(&handle).ok()?;
+        if let Some(expected) = expected {
+            let actual = resolved.components().next()?.as_os_str().to_str()?;
+            let wanted = expected.components().next()?.as_os_str().to_str()?;
+            let serial = sprawl_core::local::identity(&handle).ok()?.0;
+            if !actual.eq_ignore_ascii_case(wanted) || before.as_ref()?.identity.as_ref()?.0 != serial { return None; }
+        }
+        Some(resolved)
+    }, volume_stamp)?;
+    (expected.is_none() || before.as_ref() == Some(&now)).then_some(now)
 }
 
 fn resolved_volume_stamp_with(
