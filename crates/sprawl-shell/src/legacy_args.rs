@@ -35,17 +35,18 @@ pub enum Route {
     Open(Vec<OsString>),
 }
 
-/// Sorts `args` (the command line without the program name) as 1.0.16 did. A picture run
-/// (`--screenshot`) is never routed: 1.0.16 skipped these too when it was given one.
+/// The MCP server owns everything after its leading flag. Otherwise, a picture run
+/// (`--screenshot`) bypasses the installed copy's headless routes.
 pub fn route(args: &[OsString]) -> Route {
+    if args.first().is_some_and(|arg| arg == "--mcp") {
+        return Route::Mcp;
+    }
     let text: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     if text.contains(&"--screenshot") {
         return Route::Open(args.to_vec());
     }
-    match text.first().copied() {
-        Some("--mcp") => return Route::Mcp,
-        Some("--check") => return Route::Check,
-        _ => {}
+    if text.first().copied() == Some("--check") {
+        return Route::Check;
     }
     // the installed copy's routes, as the shared code sorts them for both front ends
     let owned: Vec<String> = text.iter().map(|t| t.to_string()).collect();
@@ -104,6 +105,13 @@ mod tests {
         ] {
             assert_eq!(routed(line), Route::Open(words(line)), "{line:?}");
         }
+    }
+
+    #[test]
+    fn the_mcp_mode_owns_screenshot_tokens_in_its_arguments() {
+        assert_eq!(routed(&["--mcp", "--tree", "--screenshot"]), Route::Mcp);
+        assert_eq!(routed(&["--mcp", "--screenshot", "a.png"]), Route::Mcp);
+        assert_eq!(routed(&["--screenshot", "a.png", "--mcp"]), Route::Open(words(&["--screenshot", "a.png", "--mcp"])));
     }
 
 }

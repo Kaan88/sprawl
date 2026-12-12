@@ -624,6 +624,9 @@ impl Next {
             self.scope_applied = scope;
         }
         let theme = keys.contains(&settings_data::MODE_KEY);
+        if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
+            sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(sp) = self.settings_open.as_mut() {
             sp.late_saved(attempt, written, theme);
         }

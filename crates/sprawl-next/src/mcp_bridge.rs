@@ -1,18 +1,21 @@
 //! The GUI side of the authenticated per-user MCP pipe. Only this module hands the shared
 //! MCP dispatcher the current scan, published advice and memory, or permission to read disk.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use sprawl_advisor::facts::Facts;
 use sprawl_advisor::mcp::{answer_bridge_cancellable, bridge_request_options, bridge_work, BridgeKind, Workers};
 use sprawl_advisor::mcp_cancel::Cancel;
 use sprawl_advisor::mcp_scan::{Index, GATHERING_FACTS, PREPARATION_FAILED};
 use sprawl_advisor::memory::Memory;
+use sprawl_advisor::pipe::Server;
 use sprawl_core::Tree;
 use sprawl_shell::advisor_report::Report;
 
 pub(crate) const DISK_PERMISSION: &str = "adminMcpDisk";
+pub(crate) const PIPE_BUSY: &str = "Sprawl couldn't release its connection to Claude Code. Try again.";
 
 /// The whole scan underlying the map and the window state that chooses what to publish.
 pub(crate) struct Display<'a> {
@@ -45,8 +48,15 @@ struct Shared {
     scan_before: Option<SystemTime>,
     report: Option<Arc<Published>>,
     memory: Arc<Memory>,
-    filters: Vec<(u64, Weak<Tree>, String)>,
+    filters: Vec<(u64, Weak<Tree>, PendingFilter)>,
+    filter_blocked: bool,
     scanning: bool,
+}
+
+struct PendingFilter {
+    text: String,
+    cancel: Arc<Cancel>,
+    until: Instant,
 }
 
 fn same_tree(weak: &Weak<Tree>, tree: Option<&Arc<Tree>>) -> bool {
@@ -72,7 +82,7 @@ impl Shared {
         changed
     }
 
-    fn queue_filter(&mut self, revision: u64, tree: Option<&Arc<Tree>>, filter: String) -> bool {
+    fn queue_filter(&mut self, revision: u64, tree: Option<&Arc<Tree>>, filter: PendingFilter) -> bool {
         if self.revision != revision || !same_tree(&self.tree, tree) || !same_tree(&self.map_tree, tree) {
             return false;
         }
@@ -81,8 +91,11 @@ impl Shared {
     }
 
     fn take_filters(&mut self, map: Option<&Arc<Tree>>) -> Vec<String> {
-        std::mem::take(&mut self.filters).into_iter().filter_map(|(revision, tree, filter)|
-            (revision == self.revision && same_tree(&tree, map)).then_some(filter)).collect()
+        let filters = std::mem::take(&mut self.filters);
+        if self.filter_blocked { return Vec::new(); }
+        filters.into_iter().filter_map(|(revision, tree, filter)|
+            (revision == self.revision && same_tree(&tree, map) &&
+                !filter.cancel.stopped() && Instant::now() < filter.until).then_some(filter.text)).collect()
     }
 }
 
@@ -91,29 +104,56 @@ pub(crate) struct Bridge {
     state: Arc<Mutex<Shared>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     memory_stamp: Option<(u64, u64)>,
+    runtime: Arc<Runtime>,
+    listener: Option<Server>,
+    cleaner_figures: (u64, u64),
+    cleaner_ticks: std::collections::HashSet<String>,
+    cleaner_revision: u64,
 }
 
 impl Bridge {
     pub(crate) fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self { state: Arc::new(Mutex::new(Shared::default())), wake: Arc::new(wake), memory_stamp: None }
+        Self {
+            state: Arc::new(Mutex::new(Shared::default())), wake: Arc::new(wake), memory_stamp: None,
+            runtime: Arc::new(Runtime::new()), listener: None,
+            cleaner_figures: (0, 0), cleaner_ticks: Default::default(), cleaner_revision: 0,
+        }
     }
 
-    pub(crate) fn stop(&self) {
-        sprawl_advisor::pipe::stop_serving();
+    pub(crate) fn stop(&mut self) -> bool {
+        let stopped = self.listener.as_mut().is_none_or(|listener| listener.stop(Duration::from_secs(2)));
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).filters.clear();
+        stopped
     }
 
     /// Only the first window can own the protected per-user pipe.
-    pub(crate) fn start(&self) {
-        let state = self.state.clone();
-        let wake = self.wake.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = serve(&state, &wake) {
-                if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Sprawl")) {
-                    let msg = format!("The MCP bridge couldn't start in this window ({e}). Another Sprawl window or another program may hold the pipe.\n");
-                    let _ = sprawl_advisor::write_local(&dir.join("bridge.log"), msg.as_bytes(), true);
-                }
+    pub(crate) fn start(&mut self) {
+        if self.listener.as_ref().is_some_and(|listener| !listener.stopping()) {
+            return;
+        }
+        let request = self.request_handler();
+        self.listener = Some(Server::start(self.listener.take(), request, |e| {
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Sprawl")) {
+                let msg = format!("The MCP bridge couldn't start in this window ({e}). Another Sprawl window or another program may hold the pipe.\n");
+                let _ = sprawl_advisor::write_local(&dir.join("bridge.log"), msg.as_bytes(), true);
             }
-        });
+        }));
+    }
+
+    fn request_handler(&self) -> impl FnMut(&str, bool, &Arc<AtomicBool>) -> String + Send + 'static {
+        let (runtime, state, wake) = (self.runtime.clone(), self.state.clone(), self.wake.clone());
+        move |line, elevated, stop| runtime.request(&state, &wake, line, elevated, stop)
+    }
+
+    pub(crate) fn cleaners_revision(&mut self, cleanup: &sprawl_shell::cleanup_logic::Cleanup, recycle: bool, memory: u64) -> u64 {
+        let figures = (cleanup.figures_key(recycle), memory);
+        let ticks = cleanup.ticked();
+        if self.cleaner_figures != figures || self.cleaner_ticks != *ticks {
+            self.cleaner_figures = figures;
+            self.cleaner_ticks.clone_from(ticks);
+            self.cleaner_revision = self.cleaner_revision.wrapping_add(1);
+        }
+        self.cleaner_revision
     }
 
     pub(crate) fn publish(
@@ -158,6 +198,12 @@ impl Bridge {
     pub(crate) fn take_filters(&self, map: Option<&Arc<Tree>>) -> Vec<String> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).take_filters(map)
     }
+
+    pub(crate) fn block_filters(&self, blocked: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.filter_blocked = blocked;
+        if blocked { state.filters.clear(); }
+    }
 }
 
 fn disk_allowed(client_elevated: bool, elevation: impl FnOnce() -> std::io::Result<bool>, allowed: impl FnOnce() -> bool) -> bool {
@@ -169,7 +215,7 @@ fn error(text: &str) -> String {
 }
 
 /// Cleaners as published by the app. Read the report and cached counts only.
-pub(crate) fn cleaners_text(r: &Report, cl: &crate::cleaners_page::CleanersPage) -> String {
+pub(crate) fn cleaners_text(tree: &Arc<Tree>, r: &Report, cl: &crate::cleaners_page::CleanersPage) -> String {
     use std::fmt::Write;
     use sprawl_advisor::cleaners::{Class, Presence};
     use sprawl_shell::cleanup_logic::key;
@@ -177,11 +223,17 @@ pub(crate) fn cleaners_text(r: &Report, cl: &crate::cleaners_page::CleanersPage)
     use sprawl_shell::format::plural;
     use crate::listing::size;
 
+    let empty = sprawl_shell::cleanup_logic::Cleanup::default();
+    let cleanup = if cl.cleanup.bound_to(Some(tree.clone()), Some((&r.findings, &r.privacy, &r.catalogue))) {
+        &cl.cleanup
+    } else {
+        &empty
+    };
     let mut text = String::new();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     for cleaner in cleaner_layout(r).into_iter().filter(|c| c.presence == Presence::InScan) {
         let parts: Vec<_> = cleaner.parts.iter().filter(|p| p.bytes(r) > 0).map(|p| {
-            let (bytes, counted) = part_true(r, p, |f| cl.cleanup.review_size(f, cl.recycle_on));
+            let (bytes, counted) = part_true(r, p, |f| cleanup.review_size(f, cl.recycle_on));
             (p, bytes, counted)
         }).collect();
         if parts.is_empty() {
@@ -190,7 +242,7 @@ pub(crate) fn cleaners_text(r: &Report, cl: &crate::cleaners_page::CleanersPage)
         let total = parts.iter().map(|(_, bytes, _)| bytes).sum();
         let _ = writeln!(text, "## {} ({})", cleaner.name, size(total));
         for (p, bytes, counted) in parts {
-            let ticked = p.findings.iter().any(|&i| cl.cleanup.ticked().contains(&key(&r.findings[i].path)));
+            let ticked = p.findings.iter().any(|&i| cleanup.ticked().contains(&key(&r.findings[i].path)));
             let amount = if counted { format!("{} would go now (counted)", size(bytes)) }
                 else { format!("up to {} (the actual size may be much less)", size(bytes)) };
             let kind = if p.info { "tip: Sprawl doesn't clean it".to_string() }
@@ -216,24 +268,35 @@ pub(crate) fn cleaners_text(r: &Report, cl: &crate::cleaners_page::CleanersPage)
     text + "\nRead-only: the user ticks parts in Sprawl's Cleaners tab and presses Clean up. Suggest from the counted sizes.\n"
 }
 
-fn serve(state: &Arc<Mutex<Shared>>, wake: &Arc<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
-    let facts = Arc::new(Mutex::new(FactsCache::default()));
-    // Four queries (also History lists), two reserved scan controls, and two facts preparers
-    // shared by on- and off-screen trees. Scan traversal has its own bounded lifecycle.
-    let workers = Workers::new(4);
-    let controls = Workers::new(2);
-    let preparers = Workers::new(2);
-    let index = Arc::new(Index::for_app(false).with_facts_workers(preparers.clone()));
-    sprawl_advisor::pipe::serve(|line, client_elevated| {
+/// These limits and scan IDs belong to the window, across listener handoffs.
+struct Runtime {
+    facts: Arc<Mutex<FactsCache>>,
+    workers: Workers,
+    controls: Workers,
+    preparers: Workers,
+    index: Arc<Index>,
+}
+
+impl Runtime {
+    fn new() -> Self {
+        let preparers = Workers::new(2);
+        Self {
+            facts: Arc::default(), workers: Workers::new(4), controls: Workers::new(2),
+            index: Arc::new(Index::for_app(false).with_facts_workers(preparers.clone())), preparers,
+        }
+    }
+
+    fn request(&self, state: &Arc<Mutex<Shared>>, wake: &Arc<dyn Fn() + Send + Sync>, line: &str, client_elevated: bool, stop: &Arc<AtomicBool>) -> String {
         let received = Instant::now();
         let (cancel, kind, wait) = match bridge_request_options(line) {
             Ok(req) => req,
             Err(e) => return error(&e),
         };
+        cancel.stop_with(stop.clone());
         let until = received + wait;
-        let (line, index, facts, preparers) = (line.to_string(), index.clone(), facts.clone(), preparers.clone());
+        let (line, index, facts, preparers) = (line.to_string(), self.index.clone(), self.facts.clone(), self.preparers.clone());
         let (state, wake) = (state.clone(), wake.clone());
-        let pool = if kind == BridgeKind::ScanControl { &controls } else { &workers };
+        let pool = if kind == BridgeKind::ScanControl { &self.controls } else { &self.workers };
         bridge_work(pool, cancel, until,
             move || disk_allowed(client_elevated, sprawl_core::elevation, || sprawl_shell::admin_store::get(DISK_PERMISSION)),
             move |disk, work| {
@@ -252,7 +315,7 @@ fn serve(state: &Arc<Mutex<Shared>>, wake: &Arc<dyn Fn() + Send + Sync>) -> std:
                 };
                 answer(&state, &line, disk, view, &index, cached, work, until, &*wake)
             }).unwrap_or_else(|e| error(&e))
-    })
+    }
 }
 
 #[derive(Default)]
@@ -350,7 +413,8 @@ fn answer(state: &Mutex<Shared>, line: &str, disk: bool, view: Option<View>, ind
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         if cancel.stopped() { return error("Sprawl cancelled the request."); }
         if Instant::now() >= until { return error("Sprawl's window ran out of time answering. Try again."); }
-        if !s.queue_filter(revision, tree.as_ref(), filter) {
+        if s.filter_blocked { return error("Close the review in Sprawl before applying a filter."); }
+        if !s.queue_filter(revision, tree.as_ref(), PendingFilter { text: filter, cancel, until }) {
             return error("The requested scan differs from the scan displayed on the map.");
         }
         drop(s);
@@ -366,6 +430,118 @@ mod context_tests {
     use std::time::Duration;
 
     fn tree() -> Arc<Tree> { Arc::new(Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![sprawl_core::Node { is_dir: true, ..Default::default() }], errors: 0, method: sprawl_core::ScanMethod::Walk }) }
+
+    impl From<&str> for PendingFilter {
+        fn from(text: &str) -> Self {
+            Self { text: text.into(), cancel: Arc::default(), until: Instant::now() + Duration::from_secs(10) }
+        }
+    }
+
+    #[test]
+    fn a_hidden_report_cannot_use_the_other_trees_ticks() {
+        use crate::clean_flow::tests::{finding, report};
+        use sprawl_advisor::{clean::Action, finding::{Risk, Source}};
+        use sprawl_shell::cleanup_logic::{key, SelectionContext};
+        let source = tree();
+        let other = tree();
+        let mut f = finding("cache", Risk::Green, Action::Clear { days: 0 });
+        f.source = Source::Rule(sprawl_advisor::chromium::ID.into());
+        let report = report(vec![f], vec![]);
+        let mut cl = crate::cleaners_page::CleanersPage::with_policy(crate::cleaners_page::Policy::SEALED);
+        let context = |source| SelectionContext::new(source, report.findings.clone(), report.privacy.clone(), report.catalogue.clone());
+        cl.cleanup.accept_context(Some(context(&other)));
+        cl.cleanup.toggle(key(&report.findings[0].path));
+        let text = cleaners_text(&source, &report, &cl);
+        assert!(text.contains("cache") && !text.contains("(ticked)"), "{text}");
+        cl.cleanup.accept_context(Some(context(&source)));
+        assert!(cleaners_text(&source, &report, &cl).contains("(ticked)"));
+    }
+
+    #[test]
+    fn replacement_listener_shares_the_query_budget() {
+        let bridge = Bridge::new(|| {});
+        let mut first = bridge.request_handler();
+        let mut restarted = bridge.request_handler();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        for _ in 0..4 {
+            let gate = gate.clone();
+            bridge.runtime.workers.spawn(move || { let _ = gate.lock().unwrap().recv(); }).unwrap();
+        }
+        let request = json!({"tool": "findings", "input": {}}).to_string();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let refused = first(&request, true, &stopping);
+        assert!(refused.contains("busy"), "{refused}");
+        assert_eq!(restarted(&request, true, &stopping), refused);
+        drop(release);
+        assert!(Arc::strong_count(&bridge.runtime) >= 3, "both listeners hold the same index and slots");
+    }
+
+    #[test]
+    fn cancellation_and_expiry_after_queueing_are_checked_by_the_ui() {
+        let t = tree();
+        let mut state = Shared::default();
+        state.tree(Some(&t), None, Some(&t));
+        let cancelled = PendingFilter::from("cancelled");
+        let cancel = cancelled.cancel.clone();
+        assert!(state.queue_filter(state.revision, Some(&t), cancelled));
+        cancel.stop();
+        let expired = PendingFilter { until: Instant::now(), ..PendingFilter::from("expired") };
+        assert!(state.queue_filter(state.revision, Some(&t), expired));
+        assert!(state.queue_filter(state.revision, Some(&t), "valid".into()));
+        assert_eq!(state.take_filters(Some(&t)), ["valid"]);
+    }
+
+    #[test]
+    fn a_review_opened_after_the_request_protects_the_window_from_mcp_filters() {
+        use crate::{page::Page, tabs::{Body, Frame, Slot}, Marks, Next, Settings};
+        struct Review;
+        impl Body for Review {
+            fn paint(&mut self, _: &mut mdshared_ui::gfx::Painter, _: mdshared_ui::gfx::Rect, _: &Frame<'_>) {}
+            fn sheet_open(&self) -> bool { true }
+        }
+        let page = Page::new(true, false, &Settings::default(), false);
+        let mut next = Next::new(page, None, Vec::new(), false, None, Marks::default());
+        next.mcp = Some(Bridge::new(|| {}));
+        let mut t = (*tree()).clone();
+        t.method = sprawl_core::ScanMethod::Csv;
+        next.page.tree = Some(Arc::new(t));
+        next.publish_mcp();
+        let filter = json!({"filter": "*.rs"});
+        assert_eq!(ask(next.mcp.as_ref().unwrap(), false, "set_filter", filter.clone())["ok"], true);
+        next.page.slots[crate::page::TREE_TAB] = Slot::built(Review);
+        assert!(!next.take_mcp_filter());
+        assert!(next.page.filter.text().is_empty());
+        let answer = ask(next.mcp.as_ref().unwrap(), false, "set_filter", filter);
+        assert_eq!(answer["ok"], false);
+        assert!(answer["text"].as_str().unwrap().contains("Close the review"));
+    }
+
+    #[test]
+    fn cosmetic_advisor_changes_reuse_the_report_and_memory_publication() {
+        use crate::advisor_page::{AdvisorPage, Entry, Hit};
+        use crate::cleaners_page::{CleanersPage, Policy};
+        use crate::tabs::Body;
+        use std::{cell::RefCell, rc::Rc};
+        let cl = Rc::new(RefCell::new(CleanersPage::with_policy(Policy::SEALED)));
+        let mut pg = AdvisorPage::new(cl.clone());
+        pg.picture = true;
+        let t = tree();
+        let display = Display { tree: Some(&t), began: Some(SystemTime::now()), scanning: false, filtered: false, cleaners: false };
+        let mut bridge = Bridge::new(|| {});
+        pg.publish_mcp(&mut bridge, &display);
+        assert!(pg.poll_analysis());
+        pg.publish_mcp(&mut bridge, &display);
+        let before = View::current(&bridge.state);
+        pg.act(&Hit::Rail(Entry::Remembered));
+        pg.publish_mcp(&mut bridge, &display);
+        let after = View::current(&bridge.state);
+        assert!(Arc::ptr_eq(before.report.as_ref().unwrap(), after.report.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&before.memory, &after.memory));
+        cl.borrow_mut().cleanup.toggle("new path".into());
+        pg.publish_mcp(&mut bridge, &display);
+        assert!(!Arc::ptr_eq(after.report.as_ref().unwrap(), View::current(&bridge.state).report.as_ref().unwrap()));
+    }
 
     fn ask(bridge: &Bridge, disk: bool, tool: &str, input: Value) -> Value {
         let line = json!({"tool": tool, "input": input}).to_string();

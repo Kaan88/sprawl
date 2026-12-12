@@ -482,6 +482,7 @@ pub struct CleanersPage {
     /// How the memory is read when it is needed before a read read it (a test's in a test).
     pub load_memory: Load,
     memory_loaded: bool,
+    mcp_memory_revision: u64,
     /// The memory couldn't be read: why. Nothing is saved then.
     pub memory_error: Option<String>,
     /// Bumped by each change the read itself acts on (keep more days).
@@ -602,6 +603,7 @@ impl CleanersPage {
             load_memory: || Memory::load_app().map_err(|e| e.to_string()),
             // a sealed run has nothing to read: its memory is a new one, from the start
             memory_loaded: !policy.profile,
+            mcp_memory_revision: 0,
             memory_error: None,
             memory_rev: 0,
             saves: Saves { sink, ..Saves::default() },
@@ -783,19 +785,7 @@ impl CleanersPage {
             _ => r.rules_gen,
         };
         self.reading = None;
-        if !self.memory_loaded {
-            match a.memory {
-                Some(Ok(m)) => {
-                    self.memory_base = Some(m.clone());
-                    self.memory = m;
-                    self.memory_loaded = true;
-                    self.memory_error = None;
-                }
-                // 1.0.16's `memory_unreadable`: said, and nothing is written over it
-                Some(Err(e)) => self.memory_error = Some(e),
-                None => {}
-            }
-        }
+        self.take_memory(a.memory);
         if let Some(look) = a.procs {
             self.install_procs(look);
         }
@@ -1003,6 +993,7 @@ impl CleanersPage {
         if !self.memory_loaded {
             return;
         }
+        self.mcp_memory_revision = self.mcp_memory_revision.wrapping_add(1);
         let Some(sink) = self.saves.sink.clone() else { return };
         let Some(base) = self.memory_base.clone() else { return };
         if self.saves.going.is_some() {
@@ -1128,8 +1119,13 @@ impl CleanersPage {
         self.memory_loaded
     }
 
-    pub(crate) fn mcp_revision(&self) -> u64 {
-        self.rev
+    pub(crate) fn mcp_memory_revision(&self) -> u64 {
+        self.mcp_memory_revision
+    }
+
+    pub(crate) fn mcp_report_revision(&self) -> u64 {
+        // Settings such as Keep more days can revise the findings within this read.
+        self.memory_rev
     }
 
     /// The memory as a worker read it for the Advisor, when it had not been read yet.
@@ -1139,6 +1135,7 @@ impl CleanersPage {
                 self.memory_base = Some(m.clone());
                 self.memory = m;
                 self.memory_loaded = true;
+                self.mcp_memory_revision = self.mcp_memory_revision.wrapping_add(1);
                 self.memory_error = None;
             }
             Some(Err(e)) if !self.memory_loaded => self.memory_error = Some(e),
@@ -1194,6 +1191,7 @@ impl CleanersPage {
             Ok(out) => {
                 self.memory_base = Some(out.clone());
                 self.memory = out;
+                self.mcp_memory_revision = self.mcp_memory_revision.wrapping_add(1);
                 self.saves.error = None;
                 self.saves.again = false;
                 self.memory_rev += 1;

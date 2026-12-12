@@ -1930,7 +1930,14 @@ impl SettingsPage {
         if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;
             if latest && self.note().is_some_and(|(why, bad)| bad && why.starts_with(crate::SAVE_WAIT_TIMEOUT)) {
-                if let Some(warning) = alert_warning {
+                if !self.draft.unapplied.is_empty() {
+                    let mut message = format!("Not all settings could be applied. {}.", self.draft.unapplied.join(". "));
+                    if let Some(warning) = alert_warning {
+                        message.push(' ');
+                        message.push_str(warning);
+                    }
+                    self.say(&message, true);
+                } else if let Some(warning) = alert_warning {
                     self.say(&format!("Settings saved. {warning}"), true);
                 } else {
                     self.say("Settings saved.", false);

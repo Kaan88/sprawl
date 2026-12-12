@@ -68,6 +68,7 @@ impl AdvisorPage {
             cl.flow.rows_moved = true;
         }
         drop(cl);
+        self.report_revision = self.report_revision.wrapping_add(1);
         *self.plans.borrow_mut() = None;
         self.sel = None;
         self.rebuild_list();

@@ -547,6 +547,9 @@ pub struct AdvisorPage {
     rev: u64,
     /// A real window also takes in reports for the MCP bridge while this tab is hidden.
     mcp_live: bool,
+    report_revision: u64,
+    analysis_done: Option<Receiver<()>>,
+    analysis_pending: bool,
     /// The window asked to close while a clean-up ran: it closes when the clean-up has stopped.
     close_after: bool,
     /// The window was asked to close while an uncompress ran: it closes once that has ended,
@@ -661,6 +664,9 @@ impl AdvisorPage {
             pointer: (0.0, 0.0),
             rev: 0,
             mcp_live: false,
+            report_revision: 0,
+            analysis_done: None,
+            analysis_pending: false,
             close_after: false,
             close_after_uncompress: false,
             window_said: None,
@@ -738,6 +744,9 @@ impl AdvisorPage {
         };
         let unblocked = self.blocked.is_some() && blocked.is_none();
         if blocked != self.blocked {
+            if blocked.is_some() && self.sheet_open() {
+                self.flow_act(FlowHit::Back);
+            }
             self.blocked = blocked;
             // an analysis begun before a filter came on is dropped: it would install advice
             // under the filter
@@ -745,9 +754,9 @@ impl AdvisorPage {
                 if let Some(a) = self.analysing.take() {
                     a.progress.cancel();
                 }
+                self.analysis_pending = false;
                 self.dupes = None;
                 self.dupes_ready = None;
-                self.extras = None;
             }
             self.forget_rows();
             self.touch();
@@ -776,7 +785,10 @@ impl AdvisorPage {
         self.dupes = None;
         self.dupes_ready = None;
         self.dupes_note = None;
-        self.extras = None;
+        if let Some(extras) = self.extras.take() {
+            extras.progress.cancel();
+        }
+        self.analysis_pending = false;
         self.growth_lens = None;
         self.goal_options = false;
         self.growth_done = false;
@@ -800,7 +812,14 @@ impl AdvisorPage {
         // a search or a read for the report that is replaced ends with it
         self.dupes = None;
         self.dupes_ready = None;
-        self.extras = None;
+        if let Some(extras) = self.extras.take() {
+            extras.progress.cancel();
+        }
+        if !self.analysis_idle() {
+            self.analysis_pending = true;
+            return;
+        }
+        self.analysis_pending = false;
         self.gen += 1;
         let gen = self.gen;
         let (memory, profile) = {
@@ -860,7 +879,13 @@ impl AdvisorPage {
         if self.picture {
             job();
         } else {
-            std::thread::spawn(job);
+            let (done, finished) = channel();
+            self.analysis_done = Some(finished);
+            std::thread::spawn(move || {
+                sprawl_shell::advisor_logic::caught(job);
+                let _ = done.send(());
+                crate::views_body::wake();
+            });
         }
         self.analysing = Some(Analysing { progress: p3, rx, extras: erx, tree });
         self.touch();
@@ -869,6 +894,9 @@ impl AdvisorPage {
     /// Take in a report for the visible Advisor or the live bridge. Bind ticks and count the
     /// "up to" items when the Advisor is shown, so an off-screen report leaves other tabs' ticks alone.
     pub fn poll_analysis(&mut self) -> bool {
+        if self.analysis_idle() && self.analysis_pending && !self.scanning && self.blocked.is_none() {
+            self.start_analysis();
+        }
         if !self.visible && !self.mcp_live {
             return false;
         }
@@ -910,6 +938,14 @@ impl AdvisorPage {
             }
         }
         self.touch();
+        true
+    }
+
+    fn analysis_idle(&mut self) -> bool {
+        if self.analysis_done.as_ref().is_some_and(|done| matches!(done.try_recv(), Err(TryRecvError::Empty))) {
+            return false;
+        }
+        self.analysis_done = None;
         true
     }
 
@@ -1018,7 +1054,7 @@ impl AdvisorPage {
 
     /// The report is being made.
     pub fn analysing(&self) -> bool {
-        self.analysing.is_some()
+        self.analysing.is_some() || self.analysis_pending
     }
 
     // ---- the groups ------------------------------------------------------------------------
@@ -2661,11 +2697,26 @@ impl Body for AdvisorPage {
         Some((self.analysed.as_ref()?, self.report.as_ref()?))
     }
 
+    fn program_folders_changed(&mut self) -> bool {
+        if self.sheet_open() {
+            self.flow_act(FlowHit::Back);
+        }
+        self.report = None;
+        self.analysed = None;
+        self.cached = Cached::default();
+        self.forget_rows();
+        if let Some(a) = self.analysing.take() { a.progress.cancel(); }
+        if let Some(extras) = self.extras.take() { extras.progress.cancel(); }
+        if !self.scanning { self.start_analysis(); }
+        self.touch();
+        true
+    }
+
     fn publish_mcp(&mut self, bridge: &mut crate::mcp_bridge::Bridge, display: &crate::mcp_bridge::Display<'_>) {
         self.mcp_live = true;
         self.scan(display.tree, display.began, display.scanning, display.filtered);
-        let cl = self.cl.borrow();
-        let own = display.cleaners && (!display.scanning || cl.own.is_some());
+        let mut cl = self.cl.borrow_mut();
+        let own = use_cleaners_read(display, cl.own.is_some(), || cl.roots_all().0);
         let (tree, began, report) = if own {
             match &cl.own {
                 Some(own) => (Some(&own.tree), Some(own.began), Some(&own.report)),
@@ -2678,10 +2729,14 @@ impl Body for AdvisorPage {
             }).map(|(_, report)| report);
             (display.tree, display.began, report)
         };
-        let cleaners = cl.mcp_revision();
-        let report = report.map(|r| (r, crate::mcp_bridge::ReportStamp { generation: r.tree, advisor: self.rev, cleaners }));
-        let memory = cl.memory_loaded().then_some((&cl.memory, (self.rev, cleaners)));
-        bridge.publish(display, tree, began, report, |r| crate::mcp_bridge::cleaners_text(r, &cl), memory);
+        let memory_revision = cl.mcp_memory_revision();
+        let revision = if own { cl.mcp_report_revision() } else { self.report_revision };
+        let report = report.map(|r| {
+            let cleaners = bridge.cleaners_revision(&cl.cleanup, cl.recycle_on, memory_revision);
+            (r, crate::mcp_bridge::ReportStamp { generation: r.tree, advisor: revision, cleaners })
+        });
+        let memory = cl.memory_loaded().then_some((&cl.memory, (memory_revision, 0)));
+        bridge.publish(display, tree, began, report, |r| crate::mcp_bridge::cleaners_text(tree.expect("a report has a source"), r, &cl), memory);
     }
 
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
@@ -2881,6 +2936,24 @@ impl Body for AdvisorPage {
     }
 }
 
+fn scan_covers_cleaners(tree: Option<&Arc<Tree>>, roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    use sprawl_shell::search_places::{current_roots, norm, within};
+    let Some(tree) = tree.filter(|tree| tree.method != sprawl_core::ScanMethod::Csv) else { return false };
+    let tops = current_roots(Some(tree));
+    roots().iter().all(|path| {
+        let path = norm(path);
+        tops.iter().any(|top| within(&path, top))
+    })
+}
+
+fn use_cleaners_read(display: &crate::mcp_bridge::Display<'_>, has_own: bool, roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    display.cleaners && if display.scanning {
+        has_own
+    } else {
+        display.filtered || !scan_covers_cleaners(display.tree, roots)
+    }
+}
+
 /// The flow polled now: a run that ended taken in (tallied, its record written, the memory
 /// saved). True when no run is left.
 fn poll_run_now(cl: &Shared) -> bool {
@@ -3000,13 +3073,6 @@ impl Body for CleanersTab {
 
     fn registry_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
         Some(self.0.borrow_mut().settings_put_back(offer, busy))
-    }
-
-    /// The Advisor's report (and an analysis in flight) was made with the old program folders:
-    /// the Advisor makes it again when it next shows, cancelling the one in flight.
-    fn program_folders_changed(&mut self) -> bool {
-        self.0.borrow_mut().flow.remake_advisor = true;
-        true
     }
 
     fn kept_paths(&self) -> Option<Vec<PathBuf>> {
