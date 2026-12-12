@@ -10,6 +10,7 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - `--from-setup` de-elevation: done in code (`main.rs` `installed_copy_steps` calls `lifecycle::drop_admin_after_setup`); still needs the hand check after a real Setup-driven update (the copy Setup starts must reopen as the user). `oUpdates` is wired (batch 22).
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
 - Batch 12 native Explorer hand check. Use disposable files in Tree View, File View and Search. Open the row menu with Menu and Shift+F10, then try direct Shift+right-click. Cancel once, then try Rename, Delete and a Properties change. Check the totals and Search after each read, including with a filter on. Exercise the administrator permission switch and a Cut followed by a late paste.
+- Batch 15 Search rename hand check. Use disposable files and folders. Try F2, Enter, Escape and the mouse buttons in the dialog. Check the stem selection and retry after a name collision. Confirm the on-scan reread and other-drive Refresh, including a case-only rename.
 - PR 66 native Recycle Bin hand check before release. Use disposable files and a second fixed NTFS drive on real Windows.
   - Select a file from the other drive's index in Search. Cancel the Recycle Bin confirmation and verify the file stays in place. Confirm on the next attempt and verify Explorer lists the right original location, name, and size. Check that Search drops the recycled file. Restore it in Explorer, verify its contents at the original path, and refresh Search to find it again.
   - On the test volume, try a disabled Recycle Bin, a bin with insufficient capacity, and a file held open without delete sharing. For each, verify Sprawl reports what it left alone and the source stays in place. Restore the volume's original Recycle Bin settings after the check.
@@ -25,6 +26,12 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - PR 61 H2. Protect shrink-record publication against a different process replacing the validated file after its handle is released and before the replace-enabled rename. Cover both publication and retirement of an individual entry.
 - PR 61 M1. Verify the durability of shrink-record publication across power loss. The staged file is flushed before rename. Establish what guarantees the published name survives, then test recovery on a disposable VM volume.
 - PR 61 WinUI parity. Deliver private mount detach errors to the legacy wipe result when cleanup finishes after the worker has already returned.
+
+## PR 67 Search rename follow-ups for 2.1
+
+- Close the narrow race between the final folder-contents check and the rename. Windows can require releasing descendant handles before moving the folder, which leaves time for another process to change what moves with it.
+- Review theoretical file-ID reuse. The recorded volume and file ID protect against ordinary replacement. A reused ID on the same volume could make a later item look like the one scanned.
+- Reconcile overlapping Search indexes whose root paths differ in case. Keep exact item spellings on case-sensitive volumes while recognizing root aliases that name the same folder.
 
 ## Setup wizard follow-ups
 
@@ -111,7 +118,7 @@ Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
 - Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
 - PR 52 (2.0 blockers), for 2.1:
-  - Search: F2 (rename) does nothing and says nothing.
+  - The Tree View and File View inline rename editor can have its own PR if the owner still wants it.
   - Extend Restore preference defaults to Search's column switches when they are wired. The configured uninstaller and eligible elevated handoff permission now reset through Settings.
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.

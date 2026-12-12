@@ -4,7 +4,7 @@
 //! name a second time. [`CompactIndex`] keeps only what a search and its results list need:
 //! the names once (lower-case, with one bit a letter to give back the capitals), the parent,
 //! size, modified time, a folder flag and the depth, about 26 bytes an item plus the name.
-//! A single live Search-only index can also keep eight bytes per item for Delete identity checks.
+//! A live Search-only index can also keep eight bytes per item for mutation identity checks.
 //!
 //! How the app should use it, for a drive that is only searched (not shown in the tree):
 //!
@@ -79,9 +79,12 @@ pub struct CompactIndex {
     flags: Vec<u8>,
     /// Levels below the root, at most 255.
     depth: Vec<u8>,
-    /// For a single live scan with a known full volume serial. The walk records only
-    /// full IDs that fit in 64 bits, and the NTFS MFT records the file reference.
-    identities: Option<(u64, Vec<u64>)>,
+    /// File IDs from the original read, used only with the matching volume evidence below.
+    file_ids: Vec<u64>,
+    /// Branch volume evidence captured for rename-capable live indexes.
+    volumes: Vec<(PathBuf, u64)>,
+    /// Delete requires a single live scan with a known full volume serial.
+    delete_volume: Option<u64>,
     /// Every folder's place in path order, made on the first folder sort.
     ranks: OnceLock<Vec<u32>>,
 }
@@ -99,7 +102,19 @@ impl CompactIndex {
 
     /// Build an index while it is still wanted, including within wide directories.
     pub fn build_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
-        Self::build_into(tree, None, wanted)
+        Self::build_into(tree, None, false, wanted)
+    }
+
+    /// Build an index that can prove which file a live Search result described.
+    pub fn build_live_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+        Self::build_into(tree, None, !tree.volumes.is_empty(), wanted)
+    }
+
+    /// (Branch volume serial, file index) recorded by the same scan as this item.
+    pub fn recorded_identity(&self, item: u32) -> Option<(u64, u64)> {
+        let id = *self.file_ids.get(item as usize)?;
+        if id == 0 { return None; }
+        Some((crate::scanned_volume(&self.volumes, &self.path_of(item))?, id))
     }
 
     /// Build the index and record the tree's node for each item ID.
@@ -110,11 +125,11 @@ impl CompactIndex {
     /// Build an index and its node map while the scan is still wanted.
     pub fn build_with_nodes_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<(CompactIndex, Vec<u32>)> {
         let mut nodes = Vec::new();
-        let ix = Self::build_into(tree, Some(&mut nodes), wanted)?;
+        let ix = Self::build_into(tree, Some(&mut nodes), false, wanted)?;
         Some((ix, nodes))
     }
 
-    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>, record_ids: bool, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
         if !wanted() {
             return None;
         }
@@ -123,12 +138,15 @@ impl CompactIndex {
         }
         let n0 = tree.nodes.len();
         let mut ix = CompactIndex { root: tree.root_path.clone(), ..Default::default() };
+        if record_ids {
+            ix.volumes.clone_from(&tree.volumes);
+        }
         if nodes.is_none() && matches!(tree.method, crate::ScanMethod::Walk | crate::ScanMethod::Mft)
             && tree.volumes.len() == 1 && tree.root_path != Path::new(crate::MULTIPLE) {
-            if let Some(volume) = tree.volume_of(&tree.root_path) {
-                ix.identities = Some((volume, Vec::with_capacity(n0)));
-            }
+            ix.delete_volume = tree.volume_of(&tree.root_path);
         }
+        let store_ids = record_ids || ix.delete_volume.is_some();
+        if store_ids { ix.file_ids.reserve(n0); }
         if n0 == 0 {
             ix.starts.push(0);
             return Some(ix);
@@ -193,11 +211,11 @@ impl CompactIndex {
                 ix.abs.push((id, node.name.as_str().into()));
             }
             ix.parent.push(parent);
-            if let Some((_, ids)) = &mut ix.identities {
-                ids.push(node.id);
-            }
             if let Some(nodes) = nodes.as_deref_mut() {
                 nodes.push(old as u32);
+            }
+            if store_ids {
+                ix.file_ids.push(node.id);
             }
             ix.size.push(node.size);
             ix.modified.push(node.modified.map_or(NO_TIME, unix_secs));
@@ -223,6 +241,7 @@ impl CompactIndex {
         ix.modified.shrink_to_fit();
         ix.flags.shrink_to_fit();
         ix.depth.shrink_to_fit();
+        ix.file_ids.shrink_to_fit();
         ix.odd.shrink_to_fit();
         ix.abs.shrink_to_fit();
         Some(ix)
@@ -230,9 +249,9 @@ impl CompactIndex {
 
     /// Identity from the original read. The root itself is never a Search target.
     pub fn object_identity(&self, id: u32) -> Option<(u64, u128)> {
-        let (volume, ids) = self.identities.as_ref()?;
-        let file = *ids.get(id as usize)?;
-        (id != 0 && file != 0).then_some((*volume, u128::from(file)))
+        let volume = self.delete_volume?;
+        let file = *self.file_ids.get(id as usize)?;
+        (id != 0 && file != 0).then_some((volume, u128::from(file)))
     }
 
     /// The exact end of a subtree in preorder, including below the display depth cap.
@@ -272,6 +291,7 @@ impl CompactIndex {
             + self.modified.capacity() * 8
             + self.flags.capacity()
             + self.depth.capacity()
+            + self.file_ids.capacity() * 8
             + self.ranks.get().map_or(0, |r| r.capacity() * 4)
     }
 
@@ -751,6 +771,36 @@ mod tests {
         let mut t = Tree { volumes: Vec::new(), root_path: PathBuf::from(crate::MULTIPLE), nodes, errors: 0, method: Default::default() };
         t.compute_totals();
         t
+    }
+
+    #[test]
+    fn compact_file_ids_keep_rename_and_delete_volume_requirements() {
+        let mut tree = sample();
+        tree.method = crate::ScanMethod::Walk;
+        tree.volumes = vec![(tree.root_path.clone(), 11)];
+        let first = tree.nodes[ROOT].children[0];
+        tree.nodes[first].id = 42;
+        let ordinary = CompactIndex::build(&tree);
+        assert_eq!(ordinary.object_identity(1), Some((11, 42)));
+        assert_eq!(ordinary.recorded_identity(1), None);
+
+        let live = CompactIndex::build_live_until(&tree, || true).unwrap();
+        assert_eq!(live.object_identity(1), Some((11, 42)));
+        assert_eq!(live.recorded_identity(1), Some((11, 42)));
+        let (with_nodes, _) = CompactIndex::build_with_nodes(&tree);
+        assert_eq!(with_nodes.object_identity(1), None);
+        assert_eq!(with_nodes.recorded_identity(1), None);
+
+        let mut tree = multiple();
+        tree.method = crate::ScanMethod::Walk;
+        tree.volumes = vec![(tree.path_of(1), 21), (tree.path_of(3), 22)];
+        tree.nodes[2].id = 43;
+        tree.nodes[4].id = 44;
+        let live = CompactIndex::build_live_until(&tree, || true).unwrap();
+        assert_eq!(live.recorded_identity(2), Some((21, 43)));
+        assert_eq!(live.recorded_identity(4), Some((22, 44)));
+        assert_eq!(live.object_identity(2), None);
+        assert_eq!(live.object_identity(4), None);
     }
 
     const QUERIES: &[&str] = &[

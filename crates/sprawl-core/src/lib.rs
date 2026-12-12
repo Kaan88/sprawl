@@ -140,17 +140,21 @@ fn root_parts(p: &Path) -> Vec<String> {
     p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).filter(|c| c != "\\").collect()
 }
 
+fn scanned_volume(roots: &[(PathBuf, u64)], path: &Path) -> Option<u64> {
+    let want = root_parts(path);
+    roots.iter()
+        .map(|(r, v)| (root_parts(r), *v))
+        .filter(|(r, _)| want.starts_with(r))
+        .max_by_key(|(r, _)| r.len())
+        .map(|(_, v)| v)
+        .filter(|&v| v != UNKNOWN_VOLUME)
+}
+
 impl Tree {
     /// The volume serial `p` was scanned on: that of the deepest scan root holding it (names
     /// compared whole, ignoring case), or None when not known.
     pub fn volume_of(&self, p: &Path) -> Option<u64> {
-        let want = root_parts(p);
-        self.volumes.iter()
-            .map(|(r, v)| (root_parts(r), *v))
-            .filter(|(r, _)| want.starts_with(r))
-            .max_by_key(|(r, _)| r.len())
-            .map(|(_, v)| v)
-            .filter(|&v| v != UNKNOWN_VOLUME)
+        scanned_volume(&self.volumes, p)
     }
 
     /// The branch at `at` was replaced by a fresh scan of it whose roots were on `incoming`:

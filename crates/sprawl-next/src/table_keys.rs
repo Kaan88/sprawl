@@ -19,6 +19,7 @@ pub enum Action {
     Find,
     /// Ctrl+C on Search's results: the picked results on the clipboard as files.
     CopyFiles,
+    Rename,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,7 @@ enum Modifier {
     Any,
     Ctrl,
     Shift,
+    Plain,
 }
 
 enum Input {
@@ -79,6 +81,7 @@ const BINDINGS: &[Binding] = &[
     Binding { hint: "*", description: "Expand the picked branch (Tree View)", input: Keys(&[(K::Char('*'), ExpandBranch)], Any) },
     Binding { hint: "Ctrl+A", description: "Pick all rows (Tree and File View)", input: Keys(&[(K::Char('a'), SelectAll)], Ctrl) },
     Binding { hint: "Ctrl+C", description: COPY_FILES, input: Keys(&[(K::Char('c'), CopyFiles)], Ctrl) },
+    Binding { hint: "F2", description: "Rename one result (Search)", input: Keys(&[(K::F(2), Rename)], Plain) },
     Binding { hint: "Esc", description: ESC, input: Keys(&[(K::Escape, Escape)], Any) },
     Binding { hint: "Tab", description: "Move between the Search box and results", input: Keys(&[(K::Tab, Tab)], Any) },
     Binding { hint: "Space", description: "Toggle a pick (Search)", input: Keys(&[(K::Space, TogglePick)], Any) },
@@ -94,7 +97,7 @@ pub fn descriptions() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 pub fn key(name: &KeyName, mods: Mods) -> Option<Action> {
     BINDINGS.iter().find_map(|binding| match binding.input {
-        Keys(keys, ref modifier) if match modifier { Any => true, Ctrl => mods.ctrl, Shift => mods.shift } => {
+        Keys(keys, ref modifier) if match modifier { Any => true, Ctrl => mods.ctrl, Shift => mods.shift, Plain => mods.none() } => {
             keys.iter().find(|(key, _)| key == name).map(|(_, action)| *action)
         }
         Name if !mods.ctrl && !mods.alt && matches!(name, K::Char(c) if c.is_ascii_alphanumeric()) => Some(Find),
@@ -115,7 +118,7 @@ pub fn pick(ctrl: bool, shift: bool) -> Pick {
 pub fn each_key_bound_once() -> bool {
     let keys: Vec<(&KeyName, u8)> = BINDINGS.iter().flat_map(|b| match &b.input {
         Keys(keys, m) => {
-            let m = match m { Any => 0, Ctrl => 1, Shift => 2 };
+            let m = match m { Any => 0, Ctrl => 1, Shift => 2, Plain => 3 };
             keys.iter().map(move |(k, _)| (k, m)).collect::<Vec<_>>()
         }
         _ => Vec::new(),

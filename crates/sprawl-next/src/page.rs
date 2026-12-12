@@ -466,6 +466,7 @@ pub struct Page {
     /// The row menu, while it is open.
     pub row_menu: Option<RowMenu>,
     pub help_card: Option<crate::help::Card>,
+    pub(crate) rename: Option<crate::search_rename::Dialog>,
     /// The manual Delete of the scan's rows: its check, question, messages and run
     /// (`deleting.rs`), its card's buttons and its sheet's scroll bar as drawn.
     pub deleting: crate::deleting::Deleting,
@@ -505,6 +506,16 @@ pub struct Page {
     /// read itself (which results are ticked, a box's caret, selection and input method, a
     /// switch or unit changed), bumped by [`touch`](Self::touch).
     rev: u64,
+}
+
+fn listed_for_mutation(hits: &Hits, mut rows: impl Iterator<Item = (u32, u32)> + Clone) -> bool {
+    let mut selected = rows.clone();
+    let Some(first) = selected.next() else { return true };
+    if selected.all(|row| row == first) {
+        return hits.rows.contains(&first);
+    }
+    let listed = hits.listed();
+    rows.all(|row| listed.contains(&row))
 }
 
 impl Page {
@@ -566,6 +577,7 @@ impl Page {
             col_menu: None,
             help_card: None,
             deleting: crate::deleting::Deleting::default(),
+            rename: None,
             delete_card: crate::delete_draw::CardUi::default(),
             delete_bar: mdshared_ui::scroll::BarPointer::new(),
             update_bar: None,
@@ -1060,7 +1072,8 @@ impl Page {
         if let Some(why) = self.search_generation_refusal(selection) {
             return Some(why);
         }
-        if selection.rows.iter().chain(&self.picks).any(|r| !self.mutation_row_listed(r)) {
+        let mut rows = selection.rows.iter().chain(&self.picks);
+        if !listed_for_mutation(&self.hits, rows.clone().copied()) || rows.any(|row| !self.mutation_row_has_item(row)) {
             return Some(sprawl_shell::manual_delete::pick_words(false).1);
         }
         self.rereads.search_refusal(selection.rows.iter().filter_map(|&row| self.hits.item(row).map(|(place, _)| place)))
@@ -1072,7 +1085,11 @@ impl Page {
     }
 
     fn mutation_row_listed(&self, row: &(u32, u32)) -> bool {
-        self.hits.listed().contains(row) && self.hits.item(*row).is_some_and(|(place, id)| id != 0 && (id as usize) < place.ix.len())
+        self.hits.listed().contains(row) && self.mutation_row_has_item(row)
+    }
+
+    fn mutation_row_has_item(&self, row: &(u32, u32)) -> bool {
+        self.hits.item(*row).is_some_and(|(place, id)| id != 0 && (id as usize) < place.ix.len())
     }
 
     /// Confirmation already checked membership. Same generations preserve those rows and origins.
@@ -1852,6 +1869,9 @@ impl Page {
         self.activity.paint_list(p, &mpal, self.high_contrast, window, row);
         // the manual Delete's card, and its question or message over everything
         crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &pal, &ink, self.high_contrast, std::time::Instant::now());
+        if let Some(rename) = &mut self.rename {
+            rename.paint(p, window, &pal, self.high_contrast, v);
+        }
     }
 
     /// Keep file-operation sheets and the wipe's Stop available over the Settings draft.
@@ -2085,6 +2105,15 @@ impl Page {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_single_selected_row_does_not_build_a_membership_table() {
+        let hits = Hits { rows: vec![(0, 1), (0, 2), (0, 3)], ..Hits::default() };
+        assert!(super::listed_for_mutation(&hits, [(0, 3), (0, 3)].into_iter()));
+        assert!(!super::listed_for_mutation(&hits, [(0, 4)].into_iter()));
+        assert!(hits.listed.get().is_none());
+        assert!(!super::listed_for_mutation(&hits, [(0, 2), (0, 4)].into_iter()));
+        assert!(hits.listed.get().is_some());
+    }
     use super::*;
 
     fn page() -> Page {
