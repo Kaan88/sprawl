@@ -125,8 +125,7 @@ pub enum Btn {
 pub struct SheetUi {
     /// When it was first drawn (None: not yet; no press acts on a sheet never drawn).
     pub opened: Option<Instant>,
-    /// The Yes action can arm only after the complete question was visible.
-    pub confirm_ready: bool,
+    pub confirm: crate::theme_style::ConfirmArm,
     /// The click sequence going on when it opened is swallowed, until a single click.
     pub swallow: bool,
     /// The keyboard is on Yes (it starts on No).
@@ -152,14 +151,19 @@ impl SheetUi {
     /// No is available from the first paint. Yes also requires the full question to be
     /// visible and a press outside the opening click sequence and double-click interval.
     pub fn press(&mut self, x: f32, y: f32, clicks: u32, now: Instant, double_click: Duration) -> Option<Btn> {
+        self.opened?;
+        let at = self.button_at(x, y);
+        let ready = self.confirm.allows(false) && self.settled(now, double_click);
+        if !ready && at != Some(Btn::No) {
+            return None;
+        }
         self.armed = None;
         let swallowing = self.swallow;
-        if clicks < 2 {
+        if ready && clicks < 2 {
             self.swallow = false;
         }
-        self.opened?;
-        let at = self.button_at(x, y)?;
-        if at == Btn::Yes && (!self.confirm_ready || (clicks >= 2 && swallowing) || !self.settled(now, double_click)) {
+        let at = at?;
+        if at == Btn::Yes && clicks >= 2 && swallowing {
             return None;
         }
         self.armed = Some(at);
@@ -175,7 +179,7 @@ impl SheetUi {
     /// A left release: the button it answers, when the press that began on it is let go on it.
     pub fn release(&mut self, x: f32, y: f32) -> Option<Btn> {
         let armed = self.armed.take()?;
-        (self.button_at(x, y) == Some(armed) && (armed == Btn::No || self.confirm_ready)).then_some(armed)
+        (self.button_at(x, y) == Some(armed)).then_some(armed)
     }
 
     pub fn button_at(&self, x: f32, y: f32) -> Option<Btn> {

@@ -129,7 +129,6 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     let id = mdshared_ui::anim::Id::new("Delete sheet");
     if ui.opened.is_none() { crate::theme_style::Style::current().entrance(id, false); }
     let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
-    ui.confirm_ready = entrance.opaque();
     p.shadow(card, 10.0, pal.dark);
     let edge = if high_contrast { pal.line } else if danger { ink.fail } else { ink.link };
     p.theme_frame(card, 10.0, pal.popup, edge);
@@ -179,7 +178,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
         }
     }
     ui.card = card;
-    entrance.finish(p);
+    entrance.finish_confirm(p, card, &ui.confirm);
 }
 
 /// The sheet's scroll bar, for its pointer: the bars and a viewport over the body as drawn.
@@ -290,9 +289,14 @@ mod tests {
         assert_eq!((yes, no), (ui.yes, ui.no));
         assert!(ui.settled(during, delay));
         assert_eq!(ui.key(&KeyName::Enter, false, true, during, delay), Some(Btn::No));
-        assert_eq!(ui.press(yes.cx(), yes.cy(), 1, during, delay), None);
+        let before = draw(&mut ui, 320, "delete-confirm-before-arming.png");
+        assert_eq!(ui.press(yes.cx(), yes.cy(), 1, before, delay), None);
+        assert!(ui.swallow);
         let opaque = draw(&mut ui, 341, "delete-confirm-settled.png");
         assert_eq!(ui.release(yes.cx(), yes.cy()), None, "release on the now-visible button cannot arm it");
+        assert_eq!(ui.press(yes.cx(), yes.cy(), 2, opaque, delay), None);
+        assert_eq!(ui.release(yes.cx(), yes.cy()), None);
+        assert!(ui.swallow);
         assert_eq!(ui.press(yes.cx(), yes.cy(), 1, opaque, delay), Some(Btn::Yes));
         assert_eq!(ui.release(yes.cx(), yes.cy()), Some(Btn::Yes));
     }

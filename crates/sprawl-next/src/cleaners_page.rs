@@ -884,6 +884,12 @@ impl CleanersPage {
         if !self.sheet_open() {
             return None;
         }
+        if let Event::Press { x, y, button: Button::Left, .. } = event {
+            let back = self.hit_at(*x, *y) == Some(Hit::Flow(FlowHit::Back));
+            if !self.flow.sheet_accepts_press(self.geo.sheet_gen, back) {
+                return Some(false);
+            }
+        }
         self.goal_focused = false;
         match event {
             Event::Wheel { dy, .. } => {

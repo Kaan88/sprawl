@@ -29,25 +29,36 @@ struct Buttons {
     hover: Option<Action>,
     focus: Option<Action>,
     armed: Armed<Action>,
-    confirm_ready: bool,
+    confirm: crate::theme_style::ConfirmArm,
 }
 
 impl Buttons {
+    fn hit(&self, x: f32, y: f32) -> Option<Action> {
+        self.hits.iter().find(|(rect, _)| rect.contains(x, y)).map(|(_, action)| *action)
+    }
+
+    fn blocks_press(&self, event: &Event) -> bool {
+        matches!(*event, Event::Press { x, y, button: Button::Left, .. }
+            if self.hit(x, y) == Some(Action::Next) && !self.confirm.allows(false))
+    }
+
     fn pointer(&mut self, event: &Event) -> (bool, Option<Action>) {
-        let hit = |x, y| self.hits.iter().find(|(rect, _)| rect.contains(x, y)).map(|(_, action)| *action);
+        if self.blocks_press(event) {
+            return (true, None);
+        }
         match *event {
-            Event::PointerMove { x, y } => self.hover = hit(x, y),
+            Event::PointerMove { x, y } => self.hover = self.hit(x, y),
             Event::PointerLeave => self.hover = None,
             Event::Press { x, y, button: Button::Left, .. } => {
                 self.focus = None;
                 self.armed.cancel();
-                if let Some(hit) = hit(x, y).filter(|hit| *hit != Action::Next || self.confirm_ready) {
+                if let Some(hit) = self.hit(x, y) {
                     self.armed.press(hit);
                     return (true, None);
                 }
             }
             Event::Release { x, y, button: Button::Left } if self.armed.held().is_some() => {
-                let over = hit(x, y).filter(|hit| *hit != Action::Next || self.confirm_ready);
+                let over = self.hit(x, y);
                 return (true, self.armed.release(over.as_ref()));
             }
             _ => {}
@@ -268,7 +279,6 @@ impl Wizard {
         let card = Rect::new(window.cx() - w / 2.0, window.cy() - h / 2.0, w, h);
         p.fill_a_over_chrome(window, rgb(if page.dark { 0x000000 } else { 0x18263C }), 0.48);
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Setup wizard"));
-        self.buttons.confirm_ready = entrance.opaque();
         p.shadow(card, 10.0, page.dark);
         p.theme_frame(card, 10.0, page.pal.popup, page.pal.line);
         let inner = card.inset(20.0);
@@ -293,7 +303,7 @@ impl Wizard {
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
         self.rows.draw_animated(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none(), mdshared_ui::anim::Id::new("Setup form"));
-        entrance.finish(p);
+        entrance.finish_confirm(p, card, &self.buttons.confirm);
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -320,7 +330,6 @@ impl Offer {
         let card = Rect::new(view.w - 393.0, view.h - height - 43.0, 372.0, height);
         self.card = card;
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Setup offer"));
-        self.buttons.confirm_ready = entrance.opaque();
         p.shadow(card, 8.0, page.dark);
         p.theme_frame(card, 8.0, page.pal.popup, page.pal.line);
         let inner = card.inset(14.0);
@@ -333,7 +342,7 @@ impl Offer {
             labels.insert(0, (Action::Dismiss, "Continue without saving"));
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
-        entrance.finish(p);
+        entrance.finish_confirm(p, card, &self.buttons.confirm);
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -352,6 +361,9 @@ impl Offer {
                 _ => {}
             },
             Event::Press { x, y, button, .. } if self.card.contains(*x, *y) => {
+                if self.buttons.blocks_press(event) {
+                    return (true, None);
+                }
                 self.pressed = Some(*button);
                 let _ = self.buttons.pointer(event);
                 return (true, None);

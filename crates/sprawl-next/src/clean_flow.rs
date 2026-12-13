@@ -1194,6 +1194,7 @@ pub struct FlowState {
     /// The review just opened: the rest of the click sequence that opened it (a double-click's
     /// second press) is swallowed, until a single click.
     pub swallow: bool,
+    pub confirm: crate::theme_style::ConfirmArm,
     /// The scan on screen by the window's scan generation (from the window, on each draw and
     /// event), and the scan the running or last clean-up ran on: its rescans go only into that
     /// scan (never a time: two scans can share one).
@@ -1256,6 +1257,7 @@ impl FlowState {
         self.privacy_shown = shown;
         self.sheet_gen = self.sheet_gen.wrapping_add(1);
         self.swallow = true;
+        self.confirm = Default::default();
         self.origin = Some(origin);
         self.said = None;
         self.sheet_scroll = 0.0;
@@ -1280,15 +1282,22 @@ impl FlowState {
     /// the click sequence that opened the review, a press before the sheet was drawn).
     /// Back can arm as soon as this sheet has been drawn.
     pub fn sheet_press(&mut self, clicks: u32, drawn: Option<u64>, back: bool) -> Option<u64> {
+        if !self.sheet_accepts_press(drawn, back) {
+            return None;
+        }
         let swallowing = self.swallow;
         // a single click ends the sequence that opened it
-        if clicks < 2 {
+        if clicks < 2 && self.confirm.allows(false) {
             self.swallow = false;
         }
-        if (clicks >= 2 && swallowing && !back) || drawn != Some(self.sheet_gen) {
+        if clicks >= 2 && swallowing && !back {
             return None;
         }
         Some(self.sheet_gen)
+    }
+
+    pub fn sheet_accepts_press(&self, drawn: Option<u64>, back: bool) -> bool {
+        drawn == Some(self.sheet_gen) && self.confirm.allows(back)
     }
 
     /// A left press on a page (outside the sheet), `clicks` its click count: true when it is

@@ -562,12 +562,12 @@ pub fn sheet_card(area: Rect) -> Rect {
 /// outside the view is never one of its boxes. `shown`: a text with paths as the page shows it
 /// (a picture's fixture as C:).
 #[allow(clippy::too_many_arguments)] // drawing call: the review and where it is drawn
-pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String, scan_again: bool, generation: u64) -> SheetGeo {
+pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String, scan_again: bool, flow: &crate::clean_flow::FlowState) -> SheetGeo {
     let t = k.t;
     let pal = k.pal;
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
     let card = sheet_card(area);
-    let id = mdshared_ui::anim::Id::new(("Cleanup review", std::any::type_name::<H>(), generation));
+    let id = mdshared_ui::anim::Id::new(("Cleanup review", std::any::type_name::<H>(), flow.sheet_gen));
     let entrance = crate::theme_style::PanelEntrance::begin(k.p, card.inset(-28.0), id);
     k.p.shadow_with(card, 10.0, pal.dark, 0.35);
     k.p.theme_frame(card, 10.0, if pal.dark { mix(pal.pane, mdshared_ui::gfx::rgb(0xFFFFFF), 0.04) } else { pal.pane }, t.edge);
@@ -673,18 +673,14 @@ pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit
     }
     let mut right = x + w;
     let kind = if r.danger { Kind::Destructive } else { Kind::Primary };
-    let before_run = k.hits.len();
     geo.run = k.button_left_of(&mut right, fy, 36.0, &r.button, None, kind, H::from(FlowHit::Run), !r.can_run);
-    if !entrance.opaque() {
-        k.hits.truncate(before_run);
-    }
     let promise = "Nothing has been removed yet.";
     let pw = k.p.theme_measure(Face::Ui, 12.0, promise);
     if right - 8.0 - pw > left {
         k.p.theme_text(Face::Ui, 12.0, right - 4.0 - pw, fy, promise, t.t3, pw + 1.0);
     }
     k.p.restore(old);
-    entrance.finish(k.p);
+    entrance.finish_confirm(k.p, card, &flow.confirm);
     // what this sheet shows of each database edit is what a yes runs, now that it is drawn:
     // shown with rows, those rows are its ceiling; shown as held back, it stays (WinUI notes
     // them as its confirmation is built and publishes them once it is on screen)

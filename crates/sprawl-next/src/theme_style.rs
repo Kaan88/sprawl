@@ -1,7 +1,7 @@
 //! Resolve saved Theme picks into the toolkit's drawing styles.
 
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::anim::{Animator, Easing, Id, Motion, Snapshot};
@@ -825,6 +825,29 @@ pub(crate) struct PanelEntrance {
     opacity: f32,
 }
 
+/// One latch per confirmation. It is set only by a complete, opaque paint of the card.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConfirmArm(Cell<Option<Instant>>);
+
+impl ConfirmArm {
+    pub fn allows(&self, cancel: bool) -> bool {
+        cancel || self.0.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn already_painted() -> Self {
+        Self(Cell::new(Some(Instant::now())))
+    }
+}
+
+pub(crate) fn paint_covers(p: &mut Painter, rect: Rect) -> bool {
+    let expected = p.dev_rect(rect);
+    let old = p.clip(rect);
+    let covered = p.clip(rect);
+    p.restore(old);
+    covered == expected
+}
+
 impl PanelEntrance {
     pub fn begin(p: &mut Painter, bounds: Rect, id: Id) -> Self {
         // Popups keep their drawn positions aligned with pointer and accessibility bounds.
@@ -832,8 +855,21 @@ impl PanelEntrance {
         Self { under: (opacity < 1.0).then(|| p.snapshot(bounds)), opacity }
     }
 
-    pub fn opaque(&self) -> bool {
-        self.opacity >= 1.0
+    pub fn finish_confirm(self, p: &mut Painter, card: Rect, confirm: &ConfirmArm) {
+        if self.opacity >= 1.0 && !confirm.allows(false) {
+            if paint_covers(p, card) {
+                confirm.0.set(Some(Instant::now()));
+            } else {
+                let (x0, y0, x1, y1) = p.dev_rect(card);
+                if x0 >= 0 && y0 >= 0 && x1 <= p.bmp.width as i32 && y1 <= p.bmp.height as i32 {
+                    // The animation reached its end on a partial frame. Ask for a full paint.
+                    with_anim(|anim| {
+                        if let Some(anim) = anim { anim.wake_at(Instant::now()); }
+                    });
+                }
+            }
+        }
+        self.finish(p);
     }
 
     pub fn finish(self, p: &mut Painter) {

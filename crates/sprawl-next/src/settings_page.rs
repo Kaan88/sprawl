@@ -169,6 +169,7 @@ struct Asking {
     /// The rest of the click sequence that opened it (a double-click's second press) is
     /// swallowed, until a single click.
     swallow: bool,
+    confirm: crate::theme_style::ConfirmArm,
 }
 
 /// Who has the keyboard.
@@ -213,7 +214,6 @@ struct Geometry {
     foot_lines: (usize, usize),
     /// The Put back question as drawn: its generation, its card and its buttons.
     ask_gen: Option<u64>,
-    ask_confirm_ready: bool,
     ask_card: Rect,
     ask_yes: Rect,
     ask_no: Rect,
@@ -821,10 +821,11 @@ impl SettingsPage {
         }
 
         // the main side: the header, the groups, the bar
-        self.navigation.paint_background(p, body, (sec, self.one_group()), theme, background);
+        let section = Rect::new(head.x, head.y, head.w, body.bottom() - head.y);
+        self.navigation.paint_background(p, section, (sec, self.one_group()), theme, background);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
+        let navigation = self.navigation.begin_content(p, section);
         self.draw_head(p, &pal, &ink, head);
-        let navigation = self.navigation.begin_content(p, body);
         match self.shown {
             Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec))),
             Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec, g))),
@@ -858,7 +859,7 @@ impl SettingsPage {
     /// buttons, Put back and No, the keyboard's ring on the one it is on.
     fn draw_ask(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
         use mdshared_ui::overlay::{dialog_button_w, draw_dialog_card, DIALOG_FOOTER, DIALOG_PAD};
-        let Some(a) = self.asking.clone() else { return };
+        let Some(a) = self.asking.as_ref() else { return };
         p.fill_a(area, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         // 1.0.16's card: at least 380 wide, at most 560
         let cw = 520.0f32.min(area.w - 48.0).max(380.0f32.min(area.w));
@@ -869,7 +870,6 @@ impl SettingsPage {
         let card = Rect::new((area.x + (area.w - cw) / 2.0).round(), (area.y + (area.h - ch) / 2.0).max(area.y).round(), cw.round(), ch.round());
         let id = mdshared_ui::anim::Id::new(("Put back question", a.gen));
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
-        self.geo.ask_confirm_ready = entrance.opaque();
         let footer = draw_dialog_card(p, pal, card);
         let x = card.x + DIALOG_PAD;
         let mut y = card.y + DIALOG_PAD;
@@ -888,7 +888,7 @@ impl SettingsPage {
         self.geo.ask_card = card;
         self.geo.ask_yes = yes;
         self.geo.ask_no = no;
-        entrance.finish(p);
+        entrance.finish_confirm(p, card, &a.confirm);
     }
 
     /// Where the input method's window goes now.
@@ -1277,7 +1277,7 @@ impl SettingsPage {
             if g.ask_no.contains(x, y) {
                 return Some(Hit::AskNo);
             }
-            return (g.ask_confirm_ready && g.ask_yes.contains(x, y)).then_some(Hit::AskYes);
+            return g.ask_yes.contains(x, y).then_some(Hit::AskYes);
         }
         if self.focus == Focus::Find {
             if let Some(i) = g.results.iter().position(|r| r.contains(x, y)) {
@@ -1368,14 +1368,19 @@ impl SettingsPage {
     }
 
     fn press_in(&mut self, x: f32, y: f32, mods: Mods, clicks: u32, mut shaped: Option<Shaped<'_>>) -> Outcome {
-        if let Some(a) = self.asking.as_mut() {
+        if let Some(a) = self.asking.as_ref() {
             // the rest of the click sequence that opened the question is swallowed; a single
             // click ends it. A press on the card's buttons arms them, and nothing else is pressed
+            let hit = self.hit_at(x, y);
+            let ready = a.confirm.allows(false);
+            if self.geo.ask_gen != Some(a.gen) || !a.confirm.allows(hit == Some(Hit::AskNo)) {
+                return Outcome::None;
+            }
+            let a = self.asking.as_mut().unwrap();
             let swallowing = a.swallow;
-            if clicks < 2 {
+            if ready && clicks < 2 {
                 a.swallow = false;
             }
-            let hit = self.hit_at(x, y);
             self.armed.cancel();
             if clicks >= 2 && swallowing && hit != Some(Hit::AskNo) {
                 return Outcome::None;
@@ -1565,7 +1570,7 @@ impl SettingsPage {
         match reg_backups::offer(self.draft.env.backups.as_deref(), i, busy) {
             Ok(offer) => {
                 self.asked += 1;
-                self.asking = Some(Asking { offer, on_yes: false, gen: self.asked, swallow: true });
+                self.asking = Some(Asking { offer, on_yes: false, gen: self.asked, swallow: true, confirm: Default::default() });
                 self.hover = None;
                 self.armed.cancel();
                 self.focus = Focus::Page;
@@ -1773,6 +1778,9 @@ impl SettingsPage {
     /// Pass the window's pointer, key, text, wheel and focus events; call [`timer`](Self::timer)
     /// for the timers this asks for, and set the cursor with [`cursor`](Self::cursor).
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Outcome {
+        if let Event::PointerMove { x, y } | Event::Press { x, y, .. } = event {
+            self.pointer = (*x, *y);
+        }
         // the Find box has its own events while it has the keyboard, and a press on it (of any
         // button: the first right-click opens its edit menu) when it has not
         let asking = self.asking.is_some();
@@ -1796,22 +1804,22 @@ impl SettingsPage {
         }
         if !asking && self.navigation.pending((self.sec, self.one_group()))
             && self.theme_style().motion != mdshared_ui::controls::surface::MotionStyle::None
+            && matches!(event, Event::Press { .. })
             && crate::theme_style::pointer_position(event, self.pointer).is_some_and(|(x, y)| {
-                self.geo.body.contains(x, y) && !self.geo.results.iter().any(|r| r.contains(x, y))
+                (self.geo.body.contains(x, y) || self.geo.reset.contains(x, y))
+                    && !self.geo.results.iter().any(|r| r.contains(x, y))
             })
         {
-            return if matches!(event, Event::Release { .. }) { self.cancel_press() } else { Outcome::None };
+            return Outcome::None;
         }
         let (now, scale, mods) = (cx.now(), cx.scale(), cx.mods());
         let out = match event {
             Event::PointerMove { x, y } => {
-                self.pointer = (*x, *y);
                 let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
                 self.pointer_move_in(*x, *y, mods, shaped)
             }
             Event::PointerLeave => self.pointer_leave(),
             Event::Press { x, y, clicks, button: Button::Left } => {
-                self.pointer = (*x, *y);
                 let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
                 self.press_in(*x, *y, mods, *clicks, shaped)
             }
@@ -2438,6 +2446,47 @@ mod tests {
     fn open(r: &mut Rig, sec: Sec) {
         r.page.open(Sec::ALL.iter().position(|s| *s == sec).unwrap());
         r.draw();
+    }
+
+    #[test]
+    fn settings_heading_fades_with_its_section() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+        use std::time::Duration;
+
+        let mut r = Rig::new((1100.0, 710.0), 1.0, false);
+        assert!(r.page.draft.pick_look("motion", 1));
+        let style = r.page.theme_style();
+        if style.motion == mdshared_ui::controls::surface::MotionStyle::None { return; }
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        style.apply_motion_policy(&mut anim);
+        anim.set_max_step(Duration::from_secs(1));
+        let mut bmp = mdshared_text::Bitmap::new(1100, 710);
+        let area = r.area();
+        let (_, head, _, _, _) = SettingsPage::lay(area);
+        let mut draw = |r: &mut Rig, ms, name| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
+            r.page.draw_animated(&mut p, area, false, Some(&mut anim), |_| {});
+            let heading = p.snapshot(head);
+            anim.end_frame();
+            if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
+                bmp.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
+            }
+            heading
+        };
+        r.page.open(crate::settings_host::section_index(Sec::Theme));
+        let theme = draw(&mut r, 0, "settings-theme-before.png");
+        r.page.open(crate::settings_host::section_index(Sec::Scanning));
+        let first = draw(&mut r, 1, "settings-scanning-first.png");
+        let outgoing = draw(&mut r, 45, "settings-theme-outgoing-44ms.png");
+        let incoming = draw(&mut r, 170, "settings-scanning-incoming-169ms.png");
+        let scanning = draw(&mut r, 341, "settings-scanning-settled.png");
+        assert_eq!(first, theme);
+        assert_ne!(scanning, theme);
+        assert!(outgoing != theme && outgoing != scanning);
+        assert!(incoming != theme && incoming != scanning && incoming != outgoing);
     }
 
     /// History on disk's row as the form has it: the button's words (empty while a worker runs:
@@ -4458,6 +4507,53 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(r.page.asking().is_none());
+    }
+
+    #[test]
+    fn put_back_rejects_a_double_click_straddling_the_fade() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+        use std::time::Duration;
+
+        let mut r = backups_rig(6, 1.0, true);
+        r.page.ask_put_back(0, None);
+        let mut picks = sprawl_shell::theme_options::Picks::default();
+        assert!(picks.set("motion", "lively"));
+        let style = crate::theme_style::Style::from_picks(&picks, false, false);
+        let _style = style.scope();
+        let mut anim = Animator::new();
+        style.apply_motion_policy(&mut anim);
+        anim.set_max_step(Duration::from_secs(1));
+        let clock = ManualClock::new();
+        let mut bmp = mdshared_text::Bitmap::new(r.size.0 as u32, r.size.1 as u32);
+        let mut draw = |r: &mut Rig, ms, name| {
+            let area = r.area();
+            let (pal, _) = r.page.colors();
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            {
+                let _motion = crate::theme_style::motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bmp, &mut r.gfx, r.scale);
+                p.fill(area, pal.page);
+                r.page.draw_ask(&mut p, &pal, area);
+            }
+            anim.end_frame();
+            if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
+                bmp.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
+            }
+        };
+        draw(&mut r, 0, "put-back-first.png");
+        draw(&mut r, 320, "put-back-before-arming.png");
+        let yes = r.page.geo.ask_yes;
+        r.page.armed.press(Hit::AskNo);
+        assert_eq!(r.page.press(yes.cx(), yes.cy(), Mods::default(), 1), Outcome::None);
+        assert_eq!(r.page.armed.held(), Some(&Hit::AskNo));
+        assert!(r.page.asking.as_ref().unwrap().swallow);
+        assert!(!r.page.asking.as_ref().unwrap().on_yes);
+        assert_eq!(r.page.release(yes.cx(), yes.cy()), Outcome::None);
+        draw(&mut r, 340, "put-back-settled.png");
+        assert_eq!(press_at(&mut r, yes, 2), Outcome::None);
+        assert!(r.page.asking.as_ref().unwrap().swallow);
+        assert!(matches!(press_at(&mut r, yes, 1), Outcome::PutBack(_)));
     }
 
     /// The keys, as 1.0.16's question takes them: No has the keyboard, Enter on it and Esc say

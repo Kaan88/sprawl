@@ -585,7 +585,7 @@ pub(crate) struct Dialog {
     entry: Rect,
     rename: Rect,
     cancel: Rect,
-    confirm_ready: bool,
+    confirm: crate::theme_style::ConfirmArm,
 }
 
 impl Dialog {
@@ -607,7 +607,7 @@ impl Dialog {
             entry: Rect::default(),
             rename: Rect::default(),
             cancel: Rect::default(),
-            confirm_ready: false,
+            confirm: Default::default(),
         };
         dialog.field.set_escape_clears(false);
         dialog.edit(name, String::new());
@@ -676,7 +676,6 @@ impl Dialog {
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - height / 2.0, width, height);
         p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Rename dialog"));
-        self.confirm_ready = entrance.opaque();
         p.shadow(card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, if hc { pal.line } else { pal.accent });
         let x = card.x + 22.0;
@@ -716,7 +715,7 @@ impl Dialog {
                 high_contrast: hc, ..button::Look::default()
             }, mdshared_ui::anim::Id::new(("Rename dialog button", control as u8)));
         }
-        entrance.finish(p);
+        entrance.finish_confirm(p, card, &self.confirm);
         crate::theme_style::field_menus(p, pal, &mut self.input, window, mdshared_ui::anim::Id::new("Rename edit menu"));
     }
 
@@ -739,8 +738,13 @@ impl Dialog {
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Control> {
-        [(Control::Rename, if self.confirm_ready { self.rename } else { Rect::default() }), (Control::Cancel, self.cancel)].into_iter()
+        [(Control::Rename, self.rename), (Control::Cancel, self.cancel)].into_iter()
             .find_map(|(button, rect)| rect.contains(x, y).then_some(button))
+    }
+
+    fn blocks_press(&self, event: &Event) -> bool {
+        matches!(*event, Event::Press { x, y, button: Button::Left, .. }
+            if self.button_at(x, y) == Some(Control::Rename) && !self.confirm.allows(false))
     }
 
     fn controls(&mut self, event: &Event) -> Option<Control> {
@@ -748,6 +752,7 @@ impl Dialog {
             Event::PointerMove { x, y } => self.hover = self.button_at(*x, *y),
             Event::PointerLeave => self.hover = None,
             Event::Press { x, y, button: Button::Left, clicks } => {
+                if self.blocks_press(event) { return None; }
                 self.armed.cancel();
                 if let Some(button) = self.button_at(*x, *y).filter(|_| *clicks == 1).and_then(|button| self.answer(button)) {
                     self.focus = button;
@@ -791,6 +796,9 @@ impl Next {
             }
             Event::Theme { .. } | Event::Contrast(_) | Event::Resize { .. } | Event::Wake(_) => return false,
             _ => {}
+        }
+        if dialog.blocks_press(event) {
+            return true;
         }
         let out = dialog.field.on_event(cx, &mut dialog.input, dialog.entry, dialog.focus == Control::Name, event);
         if out == FieldOutcome::Focus {

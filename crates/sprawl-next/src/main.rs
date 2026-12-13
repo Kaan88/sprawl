@@ -700,7 +700,7 @@ struct Next {
     settings_applied: std::collections::HashMap<&'static str, u64>,
     /// When the map last moved on (its animation's clock).
     map_dt: Instant,
-    static_scan_progress: Option<sprawl_core::ProgressSnapshot>,
+    static_scan_progress: StaticScanProgress,
     /// The map's composition layer was asked for (once).
     map_layer_tried: bool,
     /// `--map-times`: the map's measuring run.
@@ -1425,7 +1425,7 @@ impl Next {
             writer: None,
             settings_applied: Default::default(),
             map_dt: Instant::now(),
-            static_scan_progress: None,
+            static_scan_progress: StaticScanProgress::default(),
             map_layer_tried: false,
             bench: None,
             watching: None,
@@ -6033,12 +6033,14 @@ impl App for Next {
             return;
         }
         if name == "static-scan-progress" {
-            if self.static_scan_progress.is_some() && self.settings_open.is_none() && !self.theme_anim.animates() {
+            self.static_scan_progress.polling = false;
+            let (w, h) = cx.size();
+            if let Some((header, map)) = self.static_scan_regions(&self.page.lay(w, h)) {
                 if let Some(job) = &self.page.header.job {
-                    if self.static_scan_progress.as_ref() != Some(&job.progress.snapshot()) {
+                    if self.static_scan_progress.changed(&job.progress.snapshot(), header.is_some(), map.is_some()) {
                         cx.request_redraw_all();
                     }
-                    cx.timer_at(name, cx.now() + Duration::from_millis(100));
+                    self.static_scan_progress.start_poll(cx);
                 }
             }
             return;
@@ -6129,13 +6131,12 @@ impl App for Next {
         self.activity_poll(cx.now());
         self.watch_sync();
         let l = self.page.lay(w, h);
-        if self.settings_open.is_none() && !self.theme_anim.animates() && (self.page.show_header || l.map.h > 0.0) {
-            self.static_scan_progress = self.page.header.job.as_ref().map(|job| job.progress.snapshot());
-            if self.static_scan_progress.is_some() {
-                cx.timer_at("static-scan-progress", cx.now() + Duration::from_millis(100));
-            }
+        if let Some(((header, map), job)) = self.static_scan_regions(&l).zip(self.page.header.job.as_ref()) {
+            self.static_scan_progress.painting(p, &job.progress, header, map);
+            self.static_scan_progress.start_poll(cx);
         } else {
-            self.static_scan_progress = None;
+            self.static_scan_progress.header = None;
+            self.static_scan_progress.map = None;
         }
         let popup = self.popup_open();
         let focused = self.typing_box() && active;
@@ -6457,6 +6458,54 @@ impl Next {
             }
             None => self.open_columns(cx, l.header.x + 40.0, l.header.bottom()),
         }
+    }
+}
+
+/// The progress drawn into each independently damaged region of a stationary scan.
+#[derive(Default)]
+struct StaticScanProgress {
+    header: Option<sprawl_core::ProgressSnapshot>,
+    map: Option<sprawl_core::ProgressSnapshot>,
+    polling: bool,
+}
+
+impl StaticScanProgress {
+    fn painting(&mut self, p: &mut Painter, progress: &sprawl_core::Progress, header: Option<Rect>, map: Option<Rect>) {
+        let header = header.is_some_and(|r| theme_style::paint_covers(p, r));
+        let map = map.is_some_and(|r| theme_style::paint_covers(p, r));
+        if !header && !map {
+            return;
+        }
+        // Read before the painters sample progress so a concurrent update remains eligible for a poll.
+        let snapshot = progress.snapshot();
+        if header {
+            self.header = Some(snapshot.clone());
+        }
+        if map {
+            self.map = Some(snapshot);
+        }
+    }
+
+    fn changed(&self, snapshot: &sprawl_core::ProgressSnapshot, header: bool, map: bool) -> bool {
+        (header && self.header.as_ref() != Some(snapshot)) || (map && self.map.as_ref() != Some(snapshot))
+    }
+
+    fn start_poll(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.polling {
+            self.polling = true;
+            cx.timer_at("static-scan-progress", cx.now() + Duration::from_millis(100));
+        }
+    }
+}
+
+impl Next {
+    fn static_scan_regions(&self, lay: &page::Lay) -> Option<(Option<Rect>, Option<Rect>)> {
+        if self.settings_open.is_some() || self.theme_anim.animates() {
+            return None;
+        }
+        let header = self.page.show_header.then(|| header::cards(lay.cards).select);
+        let map = (lay.map.h > 2.0 && lay.map.w > 2.0).then_some(lay.map);
+        (header.is_some() || map.is_some()).then_some((header, map))
     }
 }
 
@@ -7416,6 +7465,30 @@ mod tests {
     /// The window's state as `main` makes it, with no window: no proxy, so no worker starts.
     fn next() -> Next {
         Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), true, None, Marks::default())
+    }
+
+    #[test]
+    fn map_only_paints_leave_new_scan_progress_pending_for_the_header() {
+        let progress = sprawl_core::Progress::new();
+        let mut shown = StaticScanProgress::default();
+        let mut bmp = mdshared_text::Bitmap::new(400, 300);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let header = Rect::new(0.0, 0.0, 230.0, 90.0);
+        let map = Rect::new(0.0, 100.0, 400.0, 200.0);
+        shown.painting(&mut p, &progress, Some(header), Some(map));
+        assert!(!shown.changed(&progress.snapshot(), true, true));
+        let original = p.clip(map);
+        for phase in ["Reading MFT", "Building tree"] {
+            progress.set_phase(phase);
+            shown.painting(&mut p, &progress, Some(header), Some(map));
+            let latest = progress.snapshot();
+            assert!(shown.changed(&latest, true, false));
+            assert!(!shown.changed(&latest, false, true));
+        }
+        p.restore(original);
+        shown.painting(&mut p, &progress, Some(header), Some(map));
+        assert!(!shown.changed(&progress.snapshot(), true, true));
     }
 
     /// A folder of its own in the temp folder, removed when dropped.

@@ -542,7 +542,7 @@ mod tests {
             ui.yes = mdshared_ui::gfx::Rect::new(300.0, 400.0, 120.0, 32.0);
             ui.no = mdshared_ui::gfx::Rect::new(430.0, 400.0, 74.0, 32.0);
             ui.opened = Some(now - std::time::Duration::from_secs(2));
-            ui.confirm_ready = true;
+            ui.confirm = crate::theme_style::ConfirmArm::already_painted();
             (ui.yes.cx(), ui.yes.cy())
         };
         assert_eq!(n.delete_sheet_event(&Event::Press { x, y, button: Button::Left, clicks: 1 }, now, dc), None);
