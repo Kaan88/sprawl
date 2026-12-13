@@ -3,6 +3,20 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## 2.1.1 — 2026-12-13
+
+Sprawl stays quick while it works, and the Theme's Press feedback, Motion and Finish options now do what they say.
+
+### Faster
+
+- Sprawl no longer lags while a scan, an analysis or a delete is running. During a scan with the map open, the window now answers a click in about a millisecond, down from about 19.
+- Scrolling Advisor with many findings ticked is smooth again.
+
+### Fixed
+
+- Press feedback, Motion and Finish in Settings > Theme did almost nothing. Buttons, tabs, rows, menus and page changes now respond to them. Motion None, or Windows' own setting to show fewer animations, keeps everything still.
+- Soft depth now draws visible shadows and highlights.
+
 ## 2.1.0 — 2026-12-13
 
 Everything 2.0 left out comes back: the AI, MCP, alerts, the setup wizard, all 21 Theme options, Overwrite and delete, Wipe free space, and Search's Rename and Delete everywhere.
