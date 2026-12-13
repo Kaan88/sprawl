@@ -3025,15 +3025,33 @@ impl Next {
         self.page.activity.poll(&running, now)
     }
 
-    fn poll_activity_damage(&mut self, now: Instant, damage: Rect, window: Rect) -> Option<Rect> {
-        let was_open = self.page.activity.open;
+    fn poll_activity_damage(&mut self, now: Instant, l: &page::Lay) -> impl Iterator<Item = Rect> + use<> {
+        let old_pill = self.page.activity.pill;
+        let old_list = self.page.activity.list_damage();
         if !self.activity_poll(now) {
-            return None;
+            return [None; 3].into_iter().flatten();
         }
-        // The old card (including its shadow) needs erasing even if poll closed it. A
-        // remaining card may have a new size, so draw the window when its jobs change.
-        let needed = if was_open || self.page.activity.pill.w <= 0.0 { window } else { self.page.activity.pill };
-        (!holds(damage, needed)).then_some(needed)
+        let new_pill = self.page.activity_pill_rect(l).filter(|_| self.page.activity.shown());
+        [Some(old_pill).filter(|r| r.w > 0.0), new_pill.filter(|r| *r != old_pill), old_list].into_iter().flatten()
+    }
+
+    fn set_hover(&mut self, cx: &mut Cx<'_, Msg>, hover: Option<Hover>) {
+        let before = std::mem::replace(&mut self.page.hover, hover);
+        self.redraw_hover(cx, before);
+    }
+
+    fn redraw_hover(&self, cx: &mut Cx<'_, Msg>, before: Option<Hover>) {
+        let after = self.page.hover;
+        if before == after {
+            return;
+        }
+        if let Some(buttons) = caption_hover_damage(cx.size().0, [before, after]) {
+            for button in buttons.into_iter().flatten() {
+                cx.request_redraw(button);
+            }
+        } else {
+            cx.request_redraw_all();
+        }
     }
 
     /// Starts, restarts or ends the folder watcher so it matches the window: Live Change Pulses
@@ -5449,6 +5467,12 @@ impl Next {
             }
             return;
         }
+        // A body or popup can take the pointer before the window's own hover handling.
+        if matches!(self.page.hover, Some(Hover::Caption(_)))
+            && (matches!(event, Event::PointerLeave) || matches!(event, Event::PointerMove { y, .. } if y >= chrome::TITLE_H))
+        {
+            self.set_hover(cx, None);
+        }
         if self.search_window_event(&event, &l) {
             cx.request_redraw_all();
         }
@@ -5647,16 +5671,9 @@ impl Next {
                     None | Some(Hover::Row(_)) if in_text => Cursor::Text,
                     _ => Cursor::Default,
                 });
-                if t != self.page.hover {
-                    self.page.hover = t;
-                    cx.request_redraw_all();
-                }
+                self.set_hover(cx, t);
             }
-            Event::PointerLeave => {
-                if self.page.hover.take().is_some() {
-                    cx.request_redraw_all();
-                }
-            }
+            Event::PointerLeave => self.set_hover(cx, None),
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let t = self.target(w, h, x, y);
                 // a press anywhere but on the suggestions puts them away
@@ -6044,7 +6061,16 @@ impl App for Next {
         }
         if name == "activity" {
             // a job reached the age at which the pill lists it
-            cx.request_redraw_all();
+            let (w, h) = cx.size();
+            let l = self.page.lay(w, h);
+            for rect in self.poll_activity_damage(cx.now(), &l) {
+                if self.settings_open.is_none() {
+                    cx.request_redraw(rect);
+                }
+            }
+            if let Some(due) = self.page.activity.next_due() {
+                cx.timer_at("activity", due);
+            }
             return;
         }
         if let Some(redraw) = self.map_timer(&view_of(cx), cx.now(), name) {
@@ -6158,12 +6184,10 @@ impl App for Next {
             p.fill(window, self.page.pal.page);
             cx.frost(p, window);
         }
-        if let Some(needed) = self.poll_activity_damage(cx.now(), damage, window) {
-            cx.request_redraw(needed);
-        }
         self.watch_delete_progress(cx);
         self.watch_sync();
         let l = self.page.lay(w, h);
+        let activity_damage = self.poll_activity_damage(cx.now(), &l);
         let popup = self.popup_open();
         let focused = self.typing_box() && active;
         let (body_box, caret_on) = self.frame_caret(cx.anim(), active);
@@ -6206,7 +6230,21 @@ impl App for Next {
             }
             None => (self.under, self.under_asked) = (None, false),
         }
+        let activity = &self.page.activity;
+        let old_bounds = [Some(activity.pill), activity.list_damage()];
         self.map_paint(cx, p, &view, map);
+        let activity = &self.page.activity;
+        let new_bounds = [Some(activity.pill), activity.list_damage()];
+        // Painting measures the tabs and the flyout. A partial frame can discover a different
+        // size or position, so also repaint any old or new pixels outside this frame's clip.
+        for rect in activity_damage.chain(old_bounds.into_iter().zip(new_bounds)
+            .filter(|(old, new)| old != new).flat_map(|(old, new)| [old, new].into_iter().flatten()))
+        {
+            let rect = within(rect, window);
+            if rect.w > 0.0 && rect.h > 0.0 && within(rect, damage) != rect {
+                cx.request_redraw(rect);
+            }
+        }
         if cx.anim().animating() && style.tab_style() != mdshared_ui::segments::TabStyle::default() {
             cx.animating(mdshared_ui::segments::styled_tabs_damage(l.tabs, style.tab_style()));
             cx.animating(header::cards(l.cards).select.inset(-12.0));
@@ -6481,6 +6519,16 @@ impl Next {
             None => self.open_columns(cx, l.header.x + 40.0, l.header.bottom()),
         }
     }
+}
+
+/// The old and new caption backgrounds, or none if a different control also changed hover.
+fn caption_hover_damage(w: f32, hovers: [Option<Hover>; 2]) -> Option<[Option<Rect>; 2]> {
+    let [before, after] = hovers.map(|hover| match hover {
+        Some(Hover::Caption(button)) => Some(Some(caption(w, button))),
+        None => Some(None),
+        Some(_) => None,
+    });
+    Some([before?, after?])
 }
 
 /// The part of `r` inside `area`.

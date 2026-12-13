@@ -129,19 +129,86 @@ fn a_pill_only_frame_repairs_an_open_flyout_after_jobs_finish() {
     draw(&mut n);
     assert!(n.page.activity.bounds().is_some());
     let pill = n.page.activity.pill;
-    let window = Rect::new(0.0, 0.0, W, H);
-    assert_eq!(n.poll_activity_damage(now, pill, window), None);
+    let list = n.page.activity.list_damage().unwrap();
+    let l = n.page.lay(W, H);
+    assert_eq!(n.poll_activity_damage(now, &l).next(), None);
 
     n.page.filtering = None;
-    assert_eq!(n.poll_activity_damage(now, pill, window), Some(window));
+    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [pill, list]);
     assert!(n.page.activity.open, "other jobs are still listed");
+    draw(&mut n);
+    let shorter_list = n.page.activity.list_damage().unwrap();
+    assert!(shorter_list.h < list.h);
 
     n.page.header.job = None;
     n.page.reading.clear();
-    assert_eq!(n.poll_activity_damage(now, pill, window), Some(window));
+    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [pill, shorter_list]);
     assert!(!n.page.activity.open);
     assert_eq!(n.page.activity.bounds(), None);
-    assert_eq!(n.poll_activity_damage(now, pill, window), None);
+    assert_eq!(n.poll_activity_damage(now, &l).next(), None);
+}
+
+#[test]
+fn pill_damage_covers_its_first_and_last_pixels_at_fractional_dpi() {
+    let mut n = next();
+    // A filter leaves the underlying layout the same as it comes and goes.
+    n.page.filtering = Some("*.mp4".into());
+    let t0 = Instant::now();
+    let l = n.page.lay(W, H);
+    let scale = 1.5;
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new((W * scale) as u32, (H * scale) as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    n.page.paint(&mut p, &VIEW, None);
+    let hidden = bmp.pixels.clone();
+
+    assert_eq!(n.poll_activity_damage(t0, &l).next(), None);
+    let now = t0 + Duration::from_millis(400);
+    let damage = n.poll_activity_damage(now, &l).collect::<Vec<_>>();
+    assert_eq!(damage.len(), 1);
+    let pill = damage[0];
+    assert_eq!(Some(pill), n.page.activity_pill_rect(&l));
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    p.clip(pill);
+    n.page.paint(&mut p, &VIEW, None);
+    assert_ne!(bmp.pixels, hidden);
+
+    n.page.filtering = None;
+    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [pill]);
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    p.clip(pill);
+    n.page.paint(&mut p, &VIEW, None);
+    assert!(bmp.pixels == hidden, "repainting the old pill rectangle erased all its pixels");
+}
+
+#[test]
+fn pill_shrinking_damages_the_old_rectangle_as_well() {
+    let (mut n, now) = busy();
+    draw(&mut n);
+    let old = n.page.activity.pill;
+    let l = n.page.lay(W, H);
+    n.page.tab_rects.push(Rect::new(old.x, l.tabs.y, 90.0, l.tabs.h));
+    let smaller = n.page.activity_pill_rect(&l).unwrap();
+    assert!(smaller.w < old.w);
+    n.page.filtering = None;
+    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [old, smaller]);
+}
+
+#[test]
+fn caption_hover_damages_buttons_on_enter_switch_and_leave() {
+    for w in [920.0, W, 1920.0] {
+        let min = Some(Hover::Caption(WinButton::Min));
+        let max = Some(Hover::Caption(WinButton::Max));
+        let close = Some(Hover::Caption(WinButton::Close));
+        for (before, after) in [(None, min), (min, max), (max, close), (close, None)] {
+            let expected = [before, after].map(|hover| match hover {
+                Some(Hover::Caption(button)) => Some(caption(w, button)),
+                _ => None,
+            });
+            assert_eq!(caption_hover_damage(w, [before, after]), Some(expected));
+        }
+        assert_eq!(caption_hover_damage(w, [Some(Hover::Scan), max]), None);
+    }
 }
 
 #[test]
