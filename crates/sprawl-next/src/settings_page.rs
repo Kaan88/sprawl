@@ -768,7 +768,7 @@ impl SettingsPage {
     /// Draws the page in `area` (the window under its title row).
     #[cfg(test)]
     pub fn draw(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
-        self.draw_animated(p, area, caret_on, None);
+        self.draw_animated(p, area, caret_on, None, |_| {});
     }
 
     pub(crate) fn theme_style(&self) -> crate::theme_style::Style {
@@ -823,7 +823,9 @@ impl SettingsPage {
         crate::within(Rect::new(head.x, head.y, head.w, body.bottom() - head.y), area)
     }
 
-    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>) {
+    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool,
+        anim: Option<&mut mdshared_ui::anim::Animator>, background: impl FnOnce(&mut Painter),
+    ) {
         let (pal, ink) = self.colors();
         let theme = self.theme_style();
         let _theme = theme.scope();
@@ -835,7 +837,10 @@ impl SettingsPage {
         // the main side: the header, the groups, the bar
         let sec = self.sec;
         let section = Self::navigation_rect(area, head, body);
+        // A root dropdown is drawn with its form, so its entrance needs the displayed
+        // pixels before either the opaque fill or the host's Acrylic clear.
         self.each_shown(|b| b.prepare_dropdown(p));
+        background(p);
         let navigation_theme = self.navigation_style(theme);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
         let shown = (sec, self.one_group());
@@ -2446,6 +2451,57 @@ mod tests {
     }
 
     #[test]
+    fn acrylic_motion_dropdown_preserves_the_displayed_form_on_its_first_frame() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock, Snapshot};
+        use mdshared_ui::frost::{Key, MARK, mark};
+        use std::time::Duration;
+
+        let mut r = Rig::new((1100.0, 710.0), 1.0, false);
+        assert!(r.page.draft.pick_look("backdrop", 2));
+        assert!(r.page.draft.pick_look("motion", 1));
+        let style = r.page.theme_style();
+        if !style.moves() { return; }
+        r.page.open(crate::settings_host::section_index(Sec::Theme));
+        r.page.pick_group(3);
+
+        let page = crate::page::Page::new(false, false, &Settings::default(), false);
+        let view = crate::page::View { w: r.size.0, h: r.size.1, active: true, maximized: false, caret_on: false, bar_active: false };
+        let window = Rect::new(0.0, 0.0, view.w, view.h);
+        let ground = page.pal.page;
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        style.apply_motion_policy(&mut anim);
+        anim.set_max_step(Duration::from_secs(1));
+        let mut bmp = mdshared_text::Bitmap::new(view.w as u32, view.h as u32);
+        let mut draw = |r: &mut Rig, ms| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
+            p.set_frost_key(Some(Key::new(ground, 64)));
+            crate::settings_host::paint_with_background(&page, &mut r.page, &mut p, &view, Some(&mut anim), |p| {
+                p.fill(window, ground);
+                let rect = p.dev_rect(window);
+                mark(p.bmp, rect);
+            });
+            anim.end_frame();
+            bmp.clone()
+        };
+        let closed = draw(&mut r, 0);
+        assert!(r.page.open_dropdown("motion"));
+        let first = draw(&mut r, 1);
+        let bounds = r.page.find_shown(|b| b.root_dropdown_bounds()).expect("Motion's dropdown was placed");
+        let bounds = crate::within(bounds, window);
+        let (x0, y0, x1, y1) = (bounds.x.round() as i32, bounds.y.round() as i32, bounds.right().round() as i32, bounds.bottom().round() as i32);
+        let take = |bmp| Snapshot::take(bmp, x0, y0, x1, y1);
+        assert!((y0..y1).any(|y| (x0..x1).any(|x| closed.pixels[(y as usize * closed.width as usize + x as usize) * 4 + 3] != MARK)),
+            "the menu's footprint covers painted form pixels");
+        assert!(take(&first) == take(&closed), "the first frame preserves the form under the dropdown");
+        let middle = draw(&mut r, 85);
+        let settled = draw(&mut r, 341);
+        assert!(take(&middle) != take(&first) && take(&middle) != take(&settled), "the menu fades over the retained form");
+    }
+
+    #[test]
     fn settings_heading_shows_the_new_section_on_its_first_frame() {
         use mdshared_ui::anim::{Animator, Clock, ManualClock};
         use std::time::Duration;
@@ -2465,7 +2521,7 @@ mod tests {
             clock.set(Duration::from_millis(ms));
             anim.begin_frame(clock.now());
             let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
-            r.page.draw_animated(&mut p, area, false, Some(&mut anim));
+            r.page.draw_animated(&mut p, area, false, Some(&mut anim), |_| {});
             anim.end_frame();
             if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
                 bmp.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
@@ -2517,7 +2573,7 @@ mod tests {
                 clock.set(Duration::from_millis(ms));
                 anim.begin_frame(clock.now());
                 let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
-                r.page.draw_animated(&mut p, area, false, Some(&mut anim));
+                r.page.draw_animated(&mut p, area, false, Some(&mut anim), |_| {});
                 anim.end_frame();
                 if ms == 0 && keyboard {
                     let focused = r.page.find_shown(|b| {

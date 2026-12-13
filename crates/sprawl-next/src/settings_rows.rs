@@ -866,6 +866,11 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
 }
 
 impl Built {
+    #[cfg(test)]
+    pub(super) fn root_dropdown_bounds(&self) -> Option<Rect> {
+        self.root_dropdown.as_ref().map(|root| root.bounds)
+    }
+
     /// The toolkit paints a flat form's root menu in its form pass. Capture the previously
     /// presented backing at the menu's normal placement, before clearing the Settings page.
     pub(crate) fn prepare_dropdown(&mut self, p: &mut Painter) {

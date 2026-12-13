@@ -6230,8 +6230,8 @@ impl App for Next {
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
-            frost_ground(cx, p, &view, pal.page);
-            settings_host::paint(&self.page, sp, p, &view, Some(&mut self.theme_anim));
+            settings_host::paint_with_background(&self.page, sp, p, &view, Some(&mut self.theme_anim),
+                |p| frost_ground(cx, p, &view, pal.page));
             let ime = sp.ime_rect();
             let modal = {
                 let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
