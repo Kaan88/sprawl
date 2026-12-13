@@ -295,6 +295,12 @@ impl Next {
         }
     }
 
+    pub(crate) fn watch_delete_progress(&self, cx: &mut Cx<'_, Msg>) {
+        if let Some(at) = self.page.deleting.progress_due() {
+            cx.timer_at(crate::deleting::PROGRESS_TIMER, at);
+        }
+    }
+
     fn confirm_other_delete(&mut self, review: search_delete::Review) {
         let scene = self.delete_scene_for_scan(false);
         let why = self.page.deleting.busy(&scene)

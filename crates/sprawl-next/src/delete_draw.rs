@@ -115,6 +115,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     let chrome = 18.0 + title_h + 14.0 + 14.0 + button::HEIGHT + 18.0;
     let visible = height.min(BODY_MAX).min((window.h - 2.0 * SHEET_MARGIN - chrome).max(BODY_LINE));
     let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + chrome) / 2.0, width, visible + chrome);
+    crate::theme_style::input_layer(window);
     p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
     p.shadow(card, 10.0, pal.dark);
     let edge = if high_contrast { pal.line } else if danger { ink.fail } else { ink.link };

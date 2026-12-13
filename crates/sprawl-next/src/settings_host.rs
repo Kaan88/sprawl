@@ -335,7 +335,13 @@ impl Next {
     }
 
     pub(crate) fn modal_caption_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let Some(effect) = self.modal_caption_input(cx.size().0, event) else { return false };
+        let before = self.page.hover;
+        let effect = self.modal_caption_input(cx.size().0, event);
+        if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) {
+            self.redraw_hover(cx, before);
+            return effect.is_some();
+        }
+        let Some(effect) = effect else { return false };
         match effect {
             ModalCaption::Close => self.close_window(cx),
             ModalCaption::Maximize => cx.toggle_maximize(),

@@ -1,7 +1,8 @@
 //! Resolve saved Theme picks into the toolkit's drawing styles.
 
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::anim::{Animator, Easing, Id, Motion, Snapshot};
@@ -148,6 +149,169 @@ impl Default for Style {
 thread_local! {
     static DRAW_STYLE: Cell<Style> = Cell::new(Style::default());
     static DRAW_ANIMATOR: RefCell<Option<Animator>> = const { RefCell::new(None) };
+    static MOTION_FRAME: RefCell<Option<MotionFrame>> = const { RefCell::new(None) };
+    static MOTION_GROUP: Cell<Option<Id>> = const { Cell::new(None) };
+}
+
+#[derive(Default)]
+struct MotionFrame {
+    bounds: Vec<(Id, Rect)>,
+    retry: Vec<Rect>,
+    faces: Vec<(Id, Rect, Rect)>,
+    layers: Vec<(Rect, usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct MotionRedraw {
+    pending: Vec<(Id, Rect, Instant)>,
+    retry: Vec<Rect>,
+    faces: Vec<(Id, Rect, Rect)>,
+    layers: Vec<(Rect, usize)>,
+    press: Option<(mdshared_ui::host::Button, Rect, Rect)>,
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
+fn surface_damage(r: Rect, finish: Finish, depth: Depth, filled: bool) -> Rect {
+    Surface { fill: filled.then_some([0; 3]), depth, finish, ..Default::default() }.damage(r)
+}
+
+impl MotionRedraw {
+    pub fn begin(&self) {
+        MOTION_FRAME.set(Some(MotionFrame::default()));
+    }
+
+    pub fn finish(&mut self, anim: &Animator, damage: Rect, now: Instant) -> Option<Instant> {
+        let frame = MOTION_FRAME.take().expect("theme frame");
+        let mut previous = std::mem::take(&mut self.pending);
+        for &(id, deadline) in anim.group_deadlines() {
+            let Some(rect) = frame.bounds.iter().filter(|(key, _)| *key == id).map(|&(_, r)| r).reduce(union) else { continue };
+            let old = previous.iter().position(|(key, _, _)| *key == id).map(|i| previous.swap_remove(i));
+            let (rect, at) = match old {
+                Some((_, old, at)) if !crate::holds(damage, old) => (union(old, rect), at.min(deadline)),
+                _ => (rect, deadline),
+            };
+            self.pending.push((id, rect, at));
+        }
+        // A control can settle while an unrelated region is being painted.
+        self.retry.retain(|&r| !crate::holds(damage, r));
+        self.retry.extend(frame.retry);
+        self.retry.extend(previous.into_iter().filter_map(|(_, r, _)| (!crate::holds(damage, r)).then_some(r)));
+
+        let rect_key = |r: Rect| [r.x, r.y, r.w, r.h].map(f32::to_bits);
+        let old_faces: HashMap<_, _> = self.faces.drain(..).filter(|&(_, rest, shown)| rest != shown)
+            .map(|(id, rest, shown)| (rect_key(rest), (id, shown))).collect();
+        self.faces = frame.faces.into_iter().map(|(id, rest, shown)| {
+            let shown = old_faces.get(&rect_key(rest)).filter(|&&(old, face)| {
+                old == id && !crate::holds(damage, union(face, shown))
+            }).map_or(shown, |&(_, face)| face);
+            (id, rest, shown)
+        }).collect();
+        self.layers = frame.layers;
+        self.deadline(now)
+    }
+
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        self.pending.iter().map(|&(_, _, at)| at).chain((!self.retry.is_empty()).then_some(now)).min()
+    }
+
+    pub fn intersects(&self, area: Rect) -> bool {
+        self.pending.iter().any(|&(_, r, _)| {
+            r.x < area.right() && r.right() > area.x && r.y < area.bottom() && r.bottom() > area.y
+        })
+    }
+
+    pub fn due(&mut self, now: Instant) -> Vec<Rect> {
+        let mut damage = std::mem::take(&mut self.retry);
+        self.pending.retain(|&(_, r, at)| {
+            if at > now { return true; }
+            damage.push(r);
+            false
+        });
+        damage
+    }
+
+    /// The nominal targets get first refusal, so a lift never steals an adjacent control's hit.
+    pub fn input(&mut self, mut event: mdshared_ui::host::Event) -> mdshared_ui::host::Event {
+        use mdshared_ui::host::Event;
+        let (down, up) = match event {
+            Event::Press { button, .. } => (Some(button), None),
+            Event::Release { button, .. } => (None, Some(button)),
+            Event::PressLost { .. } | Event::Focus(false) | Event::Scale(_) | Event::Resize { .. } => {
+                self.press = None;
+                return event;
+            }
+            _ => (None, None),
+        };
+        let (x, y) = match &mut event {
+            Event::PointerMove { x, y } | Event::Press { x, y, .. } | Event::Release { x, y, .. } => (x, y),
+            _ => return event,
+        };
+        let first = self.layers.iter().rev().find(|(r, _)| r.contains(*x, *y)).map_or(0, |&(_, first)| first);
+        let faces = &self.faces[first..];
+        let covers = |rest: Rect, shown: Rect| {
+            *y < rest.y && *x >= rest.x && *x < rest.right() && shown.contains(*x, *y)
+                && !faces.iter().any(|&(_, other, _)| other.contains(*x, *y) && !crate::holds(other, rest))
+        };
+        let held = self.press.filter(|(button, rest, shown)| {
+            down.is_none() && up.is_none_or(|up| up == *button) && covers(*rest, *shown)
+                && faces.iter().any(|&(_, candidate, _)| candidate == *rest)
+        });
+        let target = held.map(|(_, rest, shown)| (rest, shown)).or_else(|| {
+            faces.iter().rev().find(|&&(_, rest, shown)| covers(rest, shown)).map(|&(_, rest, shown)| (rest, shown))
+        });
+        if let Some(button) = down {
+            self.press = target.map(|(rest, shown)| (button, rest, shown));
+        }
+        if self.press.is_some_and(|(button, _, _)| up == Some(button)) {
+            self.press = None;
+        }
+        if let Some((rest, _)) = target {
+            *y = rest.y;
+        }
+        event
+    }
+}
+
+pub(crate) struct MotionArea(Option<Id>);
+
+impl Drop for MotionArea {
+    fn drop(&mut self) {
+        MOTION_GROUP.set(self.0);
+        with_anim(|anim| if let Some(anim) = anim {
+            if let Some(id) = self.0 { anim.group(id); } else { anim.ungroup(); }
+        });
+    }
+}
+
+pub(crate) fn motion_area(r: Rect, id: impl mdshared_ui::anim::AsId) -> MotionArea {
+    let id = id.as_id();
+    MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame {
+        frame.bounds.push((id, r));
+    });
+    let previous = MOTION_GROUP.replace(Some(id));
+    with_anim(|anim| if let Some(anim) = anim { anim.group(id); });
+    MotionArea(previous)
+}
+
+fn motion_retry(r: Rect) {
+    MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame { frame.retry.push(r); });
+}
+
+pub(crate) fn button_face(p: &Painter, id: Id, rest: Rect, shown: Rect) {
+    if p.origin() != (0, 0) { return; }
+    MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame {
+        frame.faces.push((id, rest, shown));
+    });
+}
+
+pub(crate) fn input_layer(r: Rect) {
+    MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame {
+        frame.layers.push((r, frame.faces.len()));
+    });
 }
 
 /// Shares the frame clock with nested painters, including bodies reached through the tab
@@ -193,28 +357,16 @@ pub(crate) enum NavigationFrame {
     Incoming { background: Snapshot, opacity: f32, clip: (i32, i32, i32, i32), origin: (i32, i32) },
 }
 
-pub(crate) fn pointer_position(event: &mdshared_ui::host::Event, pointer: (f32, f32)) -> Option<(f32, f32)> {
-    use mdshared_ui::host::Event;
-    match *event {
-        Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => Some((x, y)),
-        Event::Wheel { .. } => Some(pointer),
-        _ => None,
-    }
-}
-
 impl<K: Copy + Eq> Navigation<K> {
     pub fn new(id: &'static str) -> Self {
         Self { id, shown: None, old: None, partial: None, motion: Motion::SNAP, distance: 0.0 }
-    }
-
-    pub fn pending(&self, shown: K) -> bool {
-        self.old.is_some() || self.shown.is_some_and(|old| old != shown)
     }
 
     /// Capture the outgoing pixels before clearing or painting the new background.
     pub fn paint_background(&mut self, p: &mut Painter, r: Rect, shown: K, style: Style,
         background: impl FnOnce(&mut Painter),
     ) {
+        let _area = motion_area(r, self.id);
         let changed = self.shown.replace(shown).is_some_and(|old| old != shown);
         self.partial = None;
         with_anim(|anim| {
@@ -244,7 +396,7 @@ impl<K: Copy + Eq> Navigation<K> {
                     // Keep an intervening partial repaint from mixing the two pages.
                     self.partial = Some(p.snapshot(r));
                     anim.keep(self.id);
-                    anim.wake_at(std::time::Instant::now());
+                    motion_retry(r);
                 }
             }
         });
@@ -256,6 +408,7 @@ impl<K: Copy + Eq> Navigation<K> {
             return NavigationFrame::Partial(previous);
         }
         if self.old.is_none() { return NavigationFrame::Plain; }
+        let _area = motion_area(r, self.id);
         let t = with_anim(|anim| anim.map_or(1.0, |anim| anim.value(self.id, 1.0_f32, self.motion)));
         if t >= 1.0 {
             self.old = None;
@@ -422,6 +575,7 @@ impl Style {
     ) -> Vec<Rect> {
         use mdshared_ui::segments::draw_tabs_styled;
         let style = self.tab_style();
+        let _area = motion_area(mdshared_ui::segments::styled_tabs_damage(r, style), id);
         let fading = if style.shape == TabShape::Pills && style.motion != MotionStyle::None {
             (0..tabs.len()).filter_map(|i| {
                 let selected = state.selected == Some(i);
@@ -431,7 +585,7 @@ impl Style {
         } else {
             Vec::new()
         };
-        with_anim(|mut anim| {
+        let rects = with_anim(|mut anim| {
             let mut base = state;
             if fading.iter().any(|&(i, _)| state.selected == Some(i)) {
                 base.selected = None;
@@ -448,7 +602,11 @@ impl Style {
                 p.restore(clip);
             }
             rects
-        })
+        });
+        for (i, &rect) in rects.iter().enumerate() {
+            button_face(p, id.with(i), rect, rect);
+        }
+        rects
     }
 
     fn styled_press(self) -> PressStyle {
@@ -482,6 +640,8 @@ impl Style {
             anim.set_policy(Policy::Always);
         }
     }
+
+    pub(crate) fn moves(self) -> bool { self.motion != MotionStyle::None }
 
     fn duration(self) -> Duration {
         match self.motion {
@@ -591,6 +751,7 @@ impl Style {
     }
 
     pub fn draw_form(self, form: &mut mdshared_ui::settings::Form, p: &mut Painter, pal: &Palette, r: Rect, caret: bool, id: Id) {
+        let _area = motion_area(r.inset(-10.0), id);
         form.set_high_contrast(self.high_contrast);
         with_anim(|anim| match anim {
             Some(anim) if self.motion != MotionStyle::None => form.draw_animated(p, pal, r, caret, anim, id),
@@ -616,6 +777,8 @@ impl Style {
     }
 
     pub fn table_row(self, p: &mut Painter, pal: &Palette, r: Rect, id: Id, state: mdshared_ui::table::RowState) {
+        let _area = motion_area(r.inset(-3.0), id);
+        button_face(p, id, r, r);
         use mdshared_ui::table::{Selection as ToolkitSelection, draw_row_fill_rounded};
         if self.high_contrast || state.high_contrast {
             draw_row_fill_rounded(p, pal, r, state, ToolkitSelection::Marked, self.control_radius(0.0));
@@ -698,6 +861,7 @@ impl Style {
 /// A functional busy mark shares the frame clock with the controls. The toolkit's
 /// static marks communicate busy state without registering any redraw under reduced motion.
 pub(crate) fn busy_bar(p: &mut Painter, pal: &Palette, r: Rect, id: Id) {
+    let _area = motion_area(r, id);
     with_anim(|anim| match anim {
         Some(anim) if Style::current().motion != MotionStyle::None => {
             mdshared_ui::slider::draw_progress_indeterminate(p, pal, anim, id, r);
@@ -707,6 +871,7 @@ pub(crate) fn busy_bar(p: &mut Painter, pal: &Palette, r: Rect, id: Id) {
 }
 
 pub(crate) fn busy_spinner(p: &mut Painter, pal: &Palette, cx: f32, cy: f32, r: f32, id: Id) {
+    let _area = motion_area(Rect::new(cx - r - 2.0, cy - r - 2.0, 2.0 * r + 4.0, 2.0 * r + 4.0), id);
     with_anim(|anim| match anim {
         Some(anim) if Style::current().motion != MotionStyle::None => {
             mdshared_ui::slider::draw_spinner(p, pal, anim, id, cx, cy, r);
@@ -723,13 +888,16 @@ pub(crate) mod dropdown {
     pub fn draw<T>(p: &mut Painter, pal: &Palette, r: Rect, dropdown: &Dropdown<T>, look: Look, id: Id) {
         let style = Style::current();
         if style.high_contrast || look.disabled {
+            button_face(p, id, r, r);
             mdshared_ui::dropdown::draw_dropdown_styled(p, pal, r, dropdown, look, style.field(), style.high_contrast);
             return;
         }
+        let _area = motion_area(surface_damage(r, style.finish, Depth::Control, true), id);
         let pal = style.field_palette(*pal);
         let pressed = (look.hovered && dropdown.pressed()) || dropdown.is_open();
         let feedback = style.pose(id, look.hovered, pressed, false).unwrap_or_default();
         let posed = feedback.rect(r);
+        button_face(p, id, r, posed);
         let (ink, opacity) = style.pointer_wash(&pal, id, look.hovered, pressed);
         // The toolkit's styled field draws its own label, arrow and outline. Supply the
         // sampled face colors and rectangle while keeping its hit box in the caller.
@@ -821,23 +989,18 @@ pub(crate) fn panel(p: &mut Painter, bounds: Rect, id: Id, draw: impl FnOnce(&mu
 
 /// Also usable when the painter belongs to a drawing kit taken by several helpers.
 pub(crate) struct PanelEntrance {
+    _area: MotionArea,
     under: Option<mdshared_ui::anim::Snapshot>,
     opacity: f32,
-}
-
-pub(crate) fn paint_covers(p: &mut Painter, rect: Rect) -> bool {
-    let expected = p.dev_rect(rect);
-    let old = p.clip(rect);
-    let covered = p.clip(rect);
-    p.restore(old);
-    covered == expected
 }
 
 impl PanelEntrance {
     pub fn begin(p: &mut Painter, bounds: Rect, id: Id) -> Self {
         // Popups keep their drawn positions aligned with pointer and accessibility bounds.
+        input_layer(bounds);
+        let area = motion_area(bounds, id);
         let opacity = Style::current().entrance(id, true);
-        Self { under: (opacity < 1.0).then(|| p.snapshot(bounds)), opacity }
+        Self { _area: area, under: (opacity < 1.0).then(|| p.snapshot(bounds)), opacity }
     }
 
     pub fn finish(self, p: &mut Painter) {
@@ -896,10 +1059,12 @@ pub(crate) mod button {
     /// Draw the button and return the pose for any caller-drawn content (for example a system icon).
     pub fn draw_named(p: &mut Painter, pal: &Palette, r: Rect, label: &str, kind: Kind, look: Look, id: Id) -> mdshared_ui::controls::surface::Pose {
         let style = Style::current();
+        let _area = motion_area(damage(r, style, kind), id);
         let state = look.surface_state();
         let feedback = style.pose(id, state == State::Hovered, state == State::Pressed, kind == Kind::Primary);
         let appearance = SurfaceStyle { radius: style.corners.control(), finish: style.finish, feedback };
         let pose = feedback.filter(|_| !look.disabled && !look.high_contrast).unwrap_or_default();
+        button_face(p, id, r, pose.rect(r));
         if style.text_scale == 1.0 || label.is_empty() {
             draw_styled(p, pal, r, label, kind, look, appearance);
             return pose;
@@ -910,6 +1075,11 @@ pub(crate) mod button {
         p.theme_text_center(label_face(kind), TEXT * pose.scale(), posed.inset(PAD / 2.0), label, label_ink(pal, kind, look));
         p.restore(clip);
         pose
+    }
+
+    pub(super) fn damage(r: Rect, style: Style, kind: Kind) -> Rect {
+        let depth = if kind == Kind::Primary { Depth::Primary } else { Depth::Control };
+        union(surface_damage(r, style.finish, depth, kind != Kind::Subtle), r.inset(-6.0))
     }
     fn label_ink(pal: &Palette, kind: Kind, look: Look) -> Rgb {
         if look.disabled { pal.faint }
@@ -960,14 +1130,16 @@ pub(crate) mod field {
 pub(crate) mod checkbox {
     pub use mdshared_ui::controls::checkbox::*;
 
-    use super::{ChoiceLook, Id, Painter, Palette, Rect, Style, with_anim};
+    use super::{ChoiceLook, Id, Painter, Palette, Rect, Style, button_face, motion_area, with_anim};
 
     #[track_caller]
     pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, label: &str, state: State, look: ChoiceLook) {
         let id = Id::new((std::panic::Location::caller(), label));
+        let _area = motion_area(r.inset(-4.0), id);
         let style = Style::current();
         let feedback = style.pose(id, look.hovered && !look.disabled, look.pressed && !look.disabled, false).unwrap_or_default();
         let posed = feedback.rect(r);
+        button_face(p, id, r, posed);
         let (ink, opacity) = style.pointer_wash(pal, id, look.hovered && !look.disabled, look.pressed && !look.disabled);
         if !style.high_contrast && opacity > 0.0 { p.rbox_a(posed, 5.0, ink, opacity); }
         let look = if style.high_contrast { look } else { ChoiceLook { hovered: false, pressed: false, ..look } };
@@ -981,9 +1153,11 @@ pub(crate) mod check {
     use super::*;
 
     pub fn draw_named(p: &mut Painter, pal: &Palette, r: Rect, state: mdshared_ui::controls::checkbox::State, tick: Tick, look: ChoiceLook, id: Id) {
+        let _area = motion_area(r.inset(-4.0), id);
         let style = Style::current();
         let posed = style.pose(id.with("pointer"), tick.enabled && look.hovered, tick.enabled && look.pressed, false)
             .unwrap_or_default().rect(r);
+        button_face(p, id, r, posed);
         if !style.high_contrast {
             let (ink, opacity) = style.pointer_wash(pal, id, tick.enabled && look.hovered, tick.enabled && look.pressed);
             if opacity > 0.0 { p.rbox_a(posed, style.control_radius(5.0), ink, opacity); }
@@ -1003,6 +1177,7 @@ pub(crate) fn choice_chip(
     look: ChoiceLook, selected: bool, arrow: bool, id: Id,
 ) {
     let style = Style::current();
+    let _area = motion_area(surface_damage(r, style.finish, Depth::Control, true), id);
     let feedback = style.pose(id, look.hovered && !look.disabled, look.pressed && !look.disabled, false).unwrap_or_default();
     let selection = style.amount(id.with("selected"), selected);
     let radius = match style.chips {
@@ -1016,6 +1191,7 @@ pub(crate) fn choice_chip(
         else { mix(pal.field, wash, selection) };
     let posed = Surface { radius, fill: Some(fill), edge: Some(mix(pal.popup_line, pal.accent, selection)),
         finish: style.finish, depth: Depth::Control }.draw(p, pal, r, feedback);
+    button_face(p, id, r, posed);
     let clip = p.clip(posed);
     let remove = chip.remove_rect(posed);
     let mark = if let Some(remove) = remove {
@@ -1099,6 +1275,28 @@ pub(crate) fn card(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, fill: R
     }
 }
 
+/// Draw the pane's shadow only where the opaque card will leave it visible.
+pub(crate) fn pane_shadow(p: &mut Painter, r: Rect, window: Rect, dark: bool) {
+    let style = Style::current();
+    let radius = style.card_radius(8.0);
+    // Allow for the antialiased corners and rounding to device pixels.
+    let inside = r.inset(radius + 2.0);
+    if style.finish != Finish::Flat || inside.w <= 0.0 || inside.h <= 0.0 {
+        p.shadow_with(r, radius, dark, 0.35);
+    } else {
+        for edge in [
+            Rect::new(window.x, window.y, window.w, inside.y - window.y),
+            Rect::new(window.x, inside.bottom(), window.w, window.bottom() - inside.bottom()),
+            Rect::new(window.x, inside.y, inside.x - window.x, inside.h),
+            Rect::new(inside.right(), inside.y, window.right() - inside.right(), inside.h),
+        ] {
+            let clip = p.clip(edge);
+            p.shadow_with(r, radius, dark, 0.35);
+            p.restore(clip);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1119,6 +1317,69 @@ pub(crate) mod tests {
         if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
             bitmap.write_png(&std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
         }
+    }
+
+    #[test]
+    fn motion_damage_preserves_local_deadlines_across_map_only_frames() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let button = Rect::new(100.0, 60.0, 80.0, 28.0);
+        let style = style("lively", "liftsink", "soft", false);
+        let area = button::damage(button, style, button::Kind::Primary);
+        let map = Rect::new(0.0, 300.0, 900.0, 260.0);
+        let window = Rect::new(0.0, 0.0, 900.0, 560.0);
+        let id = Id::new("theme damage test");
+        let mut anim = Animator::new();
+        anim.set_policy(Policy::Always);
+        anim.set_max_step(Duration::from_secs(1));
+        let _style = style.scope();
+        let mut redraw = MotionRedraw::default();
+        let mut bmp = Bitmap::new(900, 560);
+        let mut gfx = Gfx::new();
+        let mut frame = |redraw: &mut MotionRedraw, ms, hovered, damage| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            redraw.begin();
+            {
+                let _motion = motion_scope(Some(&mut anim));
+                button::draw_named(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &LIGHT, button, "Scan",
+                    button::Kind::Primary, button::Look { hovered, ..Default::default() }, id);
+            }
+            anim.end_frame();
+            redraw.finish(&anim, damage, clock.now())
+        };
+        assert_eq!(frame(&mut redraw, 0, false, window), None);
+        let due = frame(&mut redraw, 1, true, window).expect("hover animates");
+        assert_eq!(frame(&mut redraw, 5, true, map), Some(due), "map paint must not postpone the button");
+        assert_eq!(redraw.due(due), [area]);
+        assert!(frame(&mut redraw, 30, true, area).is_some());
+        assert_eq!(frame(&mut redraw, 340, true, map), Some(start + Duration::from_millis(340)));
+        assert_eq!(redraw.due(start + Duration::from_millis(340)), [area]);
+    }
+
+    #[test]
+    fn lifted_edge_keeps_its_press_when_the_face_sinks_but_yields_to_its_neighbor() {
+        use mdshared_ui::host::{Button, Event};
+        let rename = Rect::new(100.0, 40.0, 80.0, 28.0);
+        let cancel = Rect::new(180.0, 40.0, 80.0, 28.0);
+        let upper = Rect::new(100.0, 20.0, 80.0, 19.0);
+        let style = style("lively", "liftsink", "flat", false);
+        let shown = style.styled_press().pose(State::Hovered, style.motion, true).rect(rename);
+        let mut input = MotionRedraw { faces: vec![
+            (Id::new("Rename"), rename, shown),
+            (Id::new("Cancel"), cancel, cancel),
+            (Id::new("Above"), upper, upper),
+        ], ..Default::default() };
+        let press = |x, y| Event::Press { x, y, button: Button::Left, clicks: 1 };
+        let point = |event| match event {
+            Event::Press { x, y, .. } | Event::Release { x, y, .. } => (x, y),
+            _ => unreachable!(),
+        };
+        assert_eq!(point(input.input(press(rename.cx(), 38.5))), (rename.cx(), 38.5), "the upper control owns its nominal hit");
+        assert_eq!(point(input.input(press(rename.cx(), 39.5))), (rename.cx(), rename.y));
+        input.faces[0].2 = style.styled_press().pose(State::Pressed, style.motion, true).rect(rename);
+        assert_eq!(point(input.input(Event::Release { x: rename.cx(), y: 39.5, button: Button::Left })), (rename.cx(), rename.y));
+        assert_eq!(point(input.input(press(cancel.x, cancel.y))), (cancel.x, cancel.y));
     }
 
     /// A fresh animator on each paint makes this check sensitive to entrance travel and opacity.
@@ -1433,6 +1694,30 @@ pub(crate) mod tests {
         assert!(sampled != pixels_in(&after, menu_row) && sampled != pixels_in(&hover_end, menu_row));
         save_frame("menu-hover-80ms", &hover_mid);
         save_frame("menu-hover-settled", &hover_end);
+    }
+
+    #[test]
+    fn pane_shadow_matches_a_full_shadow_behind_the_card() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = mdshared_ui::theme::DARK;
+        let _style = Style::from_picks(&Picks::default(), true, false).scope();
+        let window = Rect::new(0.0, 0.0, 240.0, 180.0);
+        let r = Rect::new(12.3, 24.6, 205.7, 139.0);
+        for scale in [1.0, 1.25, 2.0] {
+            let draw = |gfx: &mut mdshared_ui::gfx::Gfx, full| {
+                let mut bitmap = mdshared_text::Bitmap::new((window.w * scale) as u32, (window.h * scale) as u32);
+                let mut p = Painter::new(&mut bitmap, gfx, scale);
+                p.fill(window, pal.page);
+                if full {
+                    p.shadow_with(r, 8.0, pal.dark, 0.35);
+                } else {
+                    pane_shadow(&mut p, r, window, pal.dark);
+                }
+                card(&mut p, &pal, r, 8.0, pal.pane, pal.line);
+                bitmap.pixels
+            };
+            assert!(draw(&mut gfx, true) == draw(&mut gfx, false), "scale {scale}");
+        }
     }
 
     #[test]

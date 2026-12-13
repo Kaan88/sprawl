@@ -51,6 +51,49 @@ fn deleting(fx: Fake) -> Deleting {
     d
 }
 
+#[test]
+fn progress_tick_takes_the_latest_total_while_the_worker_is_still_busy() {
+    let (base, _cleanup) = temp("progress");
+    let scene = scanned(&base, &[]);
+    let mut d = deleting(Fake::default());
+    let (wake, wakes) = mpsc::channel();
+    d.wake = Arc::new(move || { let _ = wake.send(()); });
+    let (reported, updates) = mpsc::channel();
+    let (resume, next) = mpsc::channel();
+    d.spawn_run(&scene, true, 3, 100, None, move |_, progress| {
+        progress(20);
+        reported.send(()).unwrap();
+        next.recv().unwrap();
+        progress(40);
+        progress(60);
+        reported.send(()).unwrap();
+        next.recv().unwrap();
+        progress(100);
+        (md::Finished::default(), Vec::new())
+    });
+
+    let timeout = Duration::from_secs(5);
+    updates.recv_timeout(timeout).unwrap();
+    let first = d.progress_due().unwrap();
+    assert!(d.poll_progress(first));
+    assert_eq!(d.run.as_ref().unwrap().done, 20);
+    resume.send(()).unwrap();
+    updates.recv_timeout(timeout).unwrap();
+    let second = d.progress_due().unwrap();
+    assert_eq!(second - first, PROGRESS_EVERY);
+    assert!(!d.poll_progress(second - Duration::from_millis(1)));
+    assert!(d.poll_progress(second));
+    assert_eq!(d.run.as_ref().unwrap().done, 60);
+    assert_eq!(d.foot.as_deref(), Some(md::foot_progress(DeleteVerb::Forever, "60 B").as_str()));
+    assert_eq!(wakes.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    resume.send(()).unwrap();
+    wakes.recv_timeout(timeout).unwrap();
+    assert!(d.poll(&scene).redraw, "completion is available without another progress tick");
+    assert!(d.progress_due().is_none());
+    assert!(!d.poll_progress(second + PROGRESS_EVERY));
+}
+
 /// `base` with `names` (files of 10 bytes) written, then scanned: the scene of a window showing
 /// that scan, begun after they were written.
 fn scanned(base: &Path, names: &[&str]) -> Scene {
@@ -685,6 +728,8 @@ fn overwrite_stop_and_close_wait_for_the_current_file_and_report_all_damage() {
         click_yes(&mut d, &scene);
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(d.card_words().unwrap().0, "Overwriting and deleting 2 items...");
+        // An update is waiting to be sampled while the worker is held in the current file.
+        d.run.as_ref().unwrap().progress.store(10, Ordering::Relaxed);
         if close {
             assert!(d.hold_close(&mut |title, words, button| {
                 assert_eq!((title, button), ("Close Sprawl?", "Stop and close"));
@@ -697,6 +742,13 @@ fn overwrite_stop_and_close_wait_for_the_current_file_and_report_all_damage() {
             d.stop();
         }
         assert!(d.card_words().unwrap().0.contains("Stopping"));
+        let footer = d.foot.take(); // the window has already taken the stopping message
+        if close {
+            assert_eq!(footer.as_deref(), Some("Stopping the Delete, then closing..."));
+        }
+        assert!(d.poll_progress(d.progress_due().unwrap()));
+        assert_eq!(d.run.as_ref().unwrap().done, 10);
+        assert!(d.foot.is_none(), "a late progress tick leaves the window's footer alone");
         assert!(!d.poll(&scene).close);
         resume.send(()).unwrap();
         let end = settle(&mut d, &scene);

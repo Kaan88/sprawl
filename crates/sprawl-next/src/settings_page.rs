@@ -821,7 +821,16 @@ impl SettingsPage {
 
         // the main side: the header, the groups, the bar
         let section = Rect::new(head.x, head.y, head.w, body.bottom() - head.y);
-        self.navigation.paint_background(p, section, (sec, self.one_group()), theme, background);
+        let mut menu_open = false;
+        self.each_shown(|b| {
+            b.prepare_dropdown(p);
+            menu_open |= b.form.popup_open();
+        });
+        let mut navigation_theme = theme;
+        if menu_open || matches!(self.section_of(), Sec::Data | Sec::History) {
+            navigation_theme.motion = mdshared_ui::controls::surface::MotionStyle::None;
+        }
+        self.navigation.paint_background(p, section, (sec, self.one_group()), navigation_theme, background);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
         let navigation = self.navigation.begin_content(p, section);
         self.draw_head(p, &pal, &ink, head);
@@ -859,6 +868,7 @@ impl SettingsPage {
     fn draw_ask(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
         use mdshared_ui::overlay::{dialog_button_w, draw_dialog_card, DIALOG_FOOTER, DIALOG_PAD};
         let Some(a) = self.asking.as_ref() else { return };
+        crate::theme_style::input_layer(area);
         p.fill_a(area, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         // 1.0.16's card: at least 380 wide, at most 560
         let cw = 520.0f32.min(area.w - 48.0).max(380.0f32.min(area.w));
@@ -1055,6 +1065,7 @@ impl SettingsPage {
             let open = i == self.sec;
             let alone = self.one_group();
             let id = mdshared_ui::anim::Id::new(("Settings section", i));
+            let _area = crate::theme_style::motion_area(row.inset(-6.0), id);
             let shown = self.rail_face(p, pal, row, Hit::Section(i), id, open, ink.row);
             let mark = crate::theme_style::Style::current().amount(id.with("marker"), open && alone.is_none());
             if mark > 0.0 {
@@ -1082,6 +1093,7 @@ impl SettingsPage {
                     let sub = Rect::new(row.x, y, row.w, sub_h);
                     let on = alone == Some(g);
                     let id = mdshared_ui::anim::Id::new(("Settings group", i, g));
+                    let _area = crate::theme_style::motion_area(sub.inset(-6.0), id);
                     let shown = self.rail_face(p, pal, sub, Hit::Sub(g), id, on, pal.hover);
                     p.theme_text(Face::Ui, 12.5, shown.x + 37.0, shown.cy(), name, if on { ink.text0 } else { pal.muted }, shown.w - 44.0);
                     self.geo.rail.push((sub, Hit::Sub(g)));
@@ -1112,11 +1124,14 @@ impl SettingsPage {
         let radius = style.control_radius(6.0);
         if self.high_contrast {
             if selected > 0.0 || hovered { p.rbox(row, radius, if pressed { pal.press } else if hovered { pal.hover } else { fill }); }
+            crate::theme_style::button_face(p, id, row, row);
             return row;
         }
         let pose = style.pose(id, hovered, pressed, false).unwrap_or_default();
         if selected > 0.0 { p.rbox_a(pose.rect(row), radius, fill, selected); }
-        mdshared_ui::controls::surface::Surface { radius, ..Default::default() }.draw(p, pal, row, pose)
+        let shown = mdshared_ui::controls::surface::Surface { radius, ..Default::default() }.draw(p, pal, row, pose);
+        crate::theme_style::button_face(p, id, row, shown);
+        shown
     }
 
     /// The names the rail lists under the open section.
@@ -1784,14 +1799,6 @@ impl SettingsPage {
                 }
                 _ => return Outcome::Redraw,
             }
-        }
-        if !asking && matches!(event, Event::Press { x, y, .. }
-            if (self.geo.body.contains(*x, *y) || self.geo.reset.contains(*x, *y))
-                && !self.geo.results.iter().any(|r| r.contains(*x, *y)))
-            && self.navigation.pending((self.sec, self.one_group()))
-            && self.theme_style().motion != mdshared_ui::controls::surface::MotionStyle::None
-        {
-            return Outcome::None;
         }
         let (now, scale, mods) = (cx.now(), cx.scale(), cx.mods());
         let out = match event {

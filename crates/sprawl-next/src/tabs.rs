@@ -499,6 +499,9 @@ pub trait Body {
 
     fn show_ai_proposals(&mut self) {}
 
+    /// The page has a proposal review whose buttons can persist a decision.
+    fn shows_ai_proposals(&self) -> bool { false }
+
     fn ai_notes(&mut self) -> Option<usize> { None }
 
     fn forget_ai_notes(&mut self) -> Option<Result<usize, String>> { None }
@@ -764,6 +767,11 @@ impl Slot {
             Slot::Built(b) => b.sheet_open(),
             _ => false,
         }
+    }
+
+    /// The slot's [`Body::shows_ai_proposals`].
+    pub fn shows_ai_proposals(&self) -> bool {
+        matches!(self, Slot::Built(body) if body.shows_ai_proposals())
     }
 
     /// The slot's [`Body::take_said`].

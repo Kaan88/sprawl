@@ -672,6 +672,7 @@ impl Dialog {
         self.path_scroll.layout(path_height, path_h);
         let height = fixed + path_h;
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - height / 2.0, width, height);
+        crate::theme_style::input_layer(window);
         p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
         p.shadow(card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, if hc { pal.line } else { pal.accent });

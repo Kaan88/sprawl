@@ -133,6 +133,7 @@ impl Next {
             return None;
         };
         let job = self.page.header.job.as_ref();
+        let scanning = job.is_some();
         let fade = self.page.theme_style().fade();
         let opacity = self.theme_anim.presence("Map scan panel", job.is_some(), fade, fade);
         let pulse = (job.is_some() && self.theme_anim.animates()).then(|| {
@@ -140,6 +141,7 @@ impl Next {
             (phase * std::f32::consts::PI).sin()
         });
         self.page.map.hud_step(job, dt, opacity, pulse);
+        let scan_refresh = scanning || opacity > 0.0;
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
@@ -165,7 +167,7 @@ impl Next {
         if let Some(times) = &mut m.times {
             times.push((updated.as_secs_f64() * 1000.0, (started.elapsed() - updated).as_secs_f64() * 1000.0));
         }
-        if schedule_map(cx.anim(), now, m, busy, lights) {
+        if schedule_map(cx.anim(), now, m, busy, scan_refresh, lights) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         Some((slot, layer))
@@ -198,7 +200,7 @@ impl Next {
             SurfaceOp::Capture(slot) => m.draw_frame(slot, device_size(p, slot), cx.scale(), true, true),
         });
         let m = &mut self.page.map;
-        if map.is_some() && wake_map(cx.anim(), now, false, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
+        if map.is_some() && wake_map(cx.anim(), None, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         self.page.paint_over(p, view, Some(&mut self.theme_anim));
@@ -698,20 +700,21 @@ fn map_room(l: &page::Lay) -> Rect {
     Rect::new(l.map_bar.x, l.map_bar.y, l.map_bar.w, l.map_bar.h + l.map.h)
 }
 
-fn wake_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, active: bool, history: Option<Instant>, gpu_retry: Option<Instant>) -> bool {
-    let at = active.then(|| now + Duration::from_millis(16)).into_iter().chain(history).chain(gpu_retry).min();
+fn wake_map(anim: &mut mdshared_ui::anim::Animator, motion: Option<Instant>, history: Option<Instant>, gpu_retry: Option<Instant>) -> bool {
+    let at = motion.into_iter().chain(history).chain(gpu_retry).min();
     if let Some(at) = at {
         anim.wake_at(at);
     }
     at.is_some()
 }
 
-fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, lights: Option<Instant>) -> bool {
+fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, scanning: bool, lights: Option<Instant>) -> bool {
     let moving = if map.views_on() { map.views.moving } else { changed };
-    let active = map.gpu_retry.ready() && !map.waiting() && (moving || !map.drawn_once);
+    let active = scanning || (map.gpu_retry.ready() && !map.waiting() && (moving || !map.drawn_once));
+    let motion = active.then(|| now + Duration::from_millis(if scanning { 33 } else { 16 }));
     let history = map.hist.as_ref().and_then(|h| h.playback_deadline()).into_iter().chain(map.history_deadline).min();
     let retry = map.gpu_retry.deadline().into_iter().chain(lights).min();
-    wake_map(anim, now, active, history, retry)
+    wake_map(anim, motion, history, retry)
 }
 
 enum SurfaceOp {

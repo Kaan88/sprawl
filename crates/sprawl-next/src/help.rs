@@ -165,6 +165,7 @@ impl Card {
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + 98.0) / 2.0, width, visible + 98.0);
         body.p.fill_a_over_chrome(window, if pal.dark { mdshared_ui::gfx::rgb(0x000000) } else { mdshared_ui::gfx::rgb(0x18263C) }, 0.48);
         if self.content == Content::AllUsers {
+            crate::theme_style::input_layer(window);
             self.draw_card(body.p, card, title, pal, ink, high_contrast, height, visible);
         } else {
             let id = mdshared_ui::anim::Id::new(("Help card", title));

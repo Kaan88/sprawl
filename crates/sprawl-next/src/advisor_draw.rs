@@ -69,6 +69,7 @@ pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
 }
 
 fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
+    pg.begin_draw_figures();
     pg.sync_dropdowns();
     let pal = *f.pal;
     let t = tones(&pal, f.ink, f.high_contrast);
@@ -178,6 +179,7 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     pg.show_dd.set_field(geo.show_field);
     pg.more_dd.set_field(geo.more_field);
     pg.geo = geo;
+    pg.end_draw_figures();
 }
 
 /// A text with paths in it as a picture shows it: the fixture's folder that stands for the
@@ -684,20 +686,6 @@ fn rows_in_view(n: usize, top: f32, view: Rect) -> (usize, usize) {
     (first.min(n), end.clamp(first.min(n), n))
 }
 
-/// The bar's figures for the ticks: how many, what they free (and whether "up to"), and what
-/// of it goes for good. With nothing ticked the findings aren't looked at (`ticked` isn't
-/// called).
-fn pick_sums(c: &sprawl_shell::cleanup_logic::Cleanup, bin_on: bool, ticked: impl FnOnce() -> Vec<(usize, sprawl_advisor::Finding)>) -> (usize, u64, bool, u64) {
-    if c.ticked().is_empty() {
-        return (0, 0, false, 0);
-    }
-    let picked = ticked();
-    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f, bin_on).0).sum();
-    let up_to = picked.iter().any(|(_, f)| c.review_size(f, bin_on).1);
-    let gone: u64 = picked.iter().filter(|(_, f)| !goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f, bin_on).0).sum();
-    (picked.len(), bytes, up_to, gone)
-}
-
 pub(crate) fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Group) -> f32 {
     #[cfg(test)]
     ROWS_DRAWN.with(|n| n.set(n.get() + 1));
@@ -1012,12 +1000,7 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     k.hline(bar.x, bar.y, bar.w);
     let cy = bar.cy();
     let have = pg.report.is_some();
-    let cl = pg.cl.borrow();
-    let (picked, bytes, up_to, gone) = match pg.active() {
-        Some(a) => pick_sums(&cl.cleanup, cl.recycle_on, || crate::clean_flow::ticked(&cl.cleanup, &a)),
-        None => (0, 0, false, 0),
-    };
-    drop(cl);
+    let (picked, bytes, up_to, gone) = pg.picked_totals();
     let none = picked == 0;
     let safe_bytes = pg.safe_bytes();
     let names_w = flow_draw::steps_w(k, 0, true);
@@ -1092,13 +1075,6 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// With nothing ticked the bar's figures are none, and the findings aren't looked at.
-    #[test]
-    fn the_bar_looks_at_no_finding_when_nothing_is_ticked() {
-        let c = sprawl_shell::cleanup_logic::Cleanup::default();
-        assert_eq!(pick_sums(&c, true, || panic!("looked at the findings with nothing ticked")), (0, 0, false, 0));
-    }
 
     /// The rows in view of a list, by arithmetic: every row any part of which shows, and no other.
     #[test]

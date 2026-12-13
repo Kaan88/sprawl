@@ -1727,6 +1727,11 @@ impl Page {
         }
     }
 
+    pub(crate) fn activity_pill_rect(&self, l: &Lay) -> Option<Rect> {
+        let tabs_right = self.tab_rects.iter().map(|r| r.right()).fold(l.tabs.x, f32::max);
+        crate::activity::Activity::pill_rect(l.filter, tabs_right)
+    }
+
     /// Draws the whole window. Everything is painted every time; the painter's clip cuts it to
     /// the frame's damage. With an animator the tab row's line slides to a newly picked tab;
     /// without one (a picture) it is drawn at rest. The map's 3D frame is the last one read back
@@ -1764,12 +1769,6 @@ impl Page {
         self.paint_base_with_background(p, v, anim, |_| {});
     }
 
-    pub(crate) fn pane_navigating(&self) -> bool {
-        self.navigation.pending(self.tab)
-            && self.theme_style().motion != mdshared_ui::controls::surface::MotionStyle::None
-            && !self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running())
-    }
-
     pub fn paint_base_with_background(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>,
         background: impl FnOnce(&mut Painter),
     ) {
@@ -1781,7 +1780,8 @@ impl Page {
         self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
         let mut navigation_style = style;
-        if self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running()) {
+        // Confirmations and Stop use the final layout on the first frame.
+        if self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running() || slot.shows_ai_proposals()) {
             navigation_style.motion = mdshared_ui::controls::surface::MotionStyle::None;
         }
         self.navigation.paint_background(p, l.pane, self.tab, navigation_style, background);
@@ -1828,11 +1828,10 @@ impl Page {
         let row = Rect::new(l.tabs.x, l.tabs.y, (l.filter.x - 16.0 - l.tabs.x).max(0.0), l.tabs.h);
         self.tab_rects = style.draw_tabs(p, &pal, row, &tabs, state, Id::new("main tabs"));
         // the activity pill between the tabs and the filter box, when something runs
-        let tabs_right = self.tab_rects.iter().map(|r| r.right()).fold(l.tabs.x, f32::max);
-        match crate::activity::Activity::pill_rect(l.filter, tabs_right) {
+        match self.activity_pill_rect(&l) {
             Some(r) => {
                 let (hovered, pressed) = (self.hover == Some(Hover::Activity), self.armed.shows_pressed(&Hover::Activity, self.hover.as_ref()));
-                self.activity.paint_pill(p, &pal, &ink, self.high_contrast, r, hovered, pressed);
+                self.activity.paint_pill(p, &pal, &ink, self.high_contrast, r, hovered, pressed, Instant::now());
             }
             None => self.activity.pill = Rect::default(),
         }
@@ -1850,6 +1849,7 @@ impl Page {
         let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
         let welcome = self.welcome_shown();
         if welcome || !own_cards {
+            crate::theme_style::pane_shadow(p, l.pane, window, pal.dark);
             crate::theme_style::card(p, &pal, l.pane, 8.0, ink.card, pal.line);
         }
         let navigation = self.navigation.begin_content(p, l.pane);

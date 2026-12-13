@@ -167,6 +167,7 @@ impl MapView {
         let pressed = self.armed.shows_pressed(&MapHover::Bar(item), self.hover.as_ref());
         let style = crate::theme_style::Style::current();
         let id = mdshared_ui::anim::Id::new(("Map toolbar", item));
+        let _area = crate::theme_style::motion_area(b.inset(-8.0), id);
         let selected = style.amount(id.with("selected"), lit);
         let (fill, pose) = if s.high_contrast {
             let fill = if lit { pal.accent } else if pressed { pal.press } else if hovered { pal.hover } else { s.item() };
@@ -174,9 +175,11 @@ impl MapView {
         } else {
             (mix(s.item(), pal.accent, selected), style.pose(id, hovered, pressed, false).unwrap_or_default())
         };
+        let rest = b;
         let b = mdshared_ui::controls::surface::Surface {
             radius: style.control_radius(4.0), fill: Some(fill), edge: s.high_contrast.then_some(pal.line), ..Default::default()
         }.draw(p, pal, b, pose);
+        crate::theme_style::button_face(p, id, rest, b);
         let on_accent = if s.high_contrast { lit } else {
             mdshared_ui::cover::contrast(fill, pal.on_accent) > mdshared_ui::cover::contrast(fill, pal.text)
         };

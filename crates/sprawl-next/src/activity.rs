@@ -135,7 +135,7 @@ impl Activity {
     /// Draws the pill in `r` (the lit chip's wash, a spinner, the first job, how many more) and
     /// remembers where it is. `hovered` and `pressed` are the pointer's.
     #[allow(clippy::too_many_arguments)] // drawing call: a place, a look and the pointer
-    pub fn paint_pill(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, high_contrast: bool, r: Rect, hovered: bool, pressed: bool) {
+    pub fn paint_pill(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, high_contrast: bool, r: Rect, hovered: bool, pressed: bool, now: Instant) {
         let (line, more) = summary(self.tracker.listed());
         if line.is_empty() {
             self.pill = Rect::default();
@@ -146,7 +146,12 @@ impl Activity {
         let fill = if pressed { mix(fill, pal.text, 0.12) } else if hovered || self.open { mix(fill, pal.text, 0.06) } else { fill };
         p.frame(r, 6.0, fill, edge);
         let cy = r.cy();
-        crate::theme_style::busy_spinner(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, mdshared_ui::anim::Id::new("Activity spinner"));
+        static ZERO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let phase = crate::theme_style::Style::current().moves().then(|| {
+            let ms = now.saturating_duration_since(*ZERO.get_or_init(Instant::now)).as_millis();
+            ((ms % 1000) as f32 / 1000.0, (ms % 1600) as f32 / 1600.0)
+        });
+        mdshared_ui::slider::draw_spinner_at(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, phase);
         let mut right = r.right() - ROW_PAD;
         if !more.is_empty() {
             right -= p.theme_text_right(Face::Semibold, 12.0, right, cy, &more, pal.text) + 8.0;
@@ -202,6 +207,11 @@ impl Activity {
     /// Where the list is, for the menus' under-copy and the map's layer (empty when it is closed).
     pub fn bounds(&self) -> Option<Rect> {
         self.card.map(|c| c.rect())
+    }
+
+    /// The list's painted rectangle, including the toolkit popup shadow (14 px, 3 px down).
+    pub fn list_damage(&self) -> Option<Rect> {
+        self.bounds().map(|r| Rect::new(r.x - 14.0, r.y - 11.0, r.w + 28.0, r.h + 28.0))
     }
 
     /// The row under `(x, y)` in the list as last drawn.

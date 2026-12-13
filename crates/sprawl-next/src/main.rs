@@ -590,6 +590,7 @@ struct Next {
     filter_job: Option<(String, Arc<Tree>)>,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     theme_anim: mdshared_ui::anim::Animator,
+    theme_redraw: theme_style::MotionRedraw,
     last_tab: LastTab,
     pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     pending_map_reveal: Option<(Instant, rowmenu::MapTile)>,
@@ -700,11 +701,13 @@ struct Next {
     settings_applied: std::collections::HashMap<&'static str, u64>,
     /// When the map last moved on (its animation's clock).
     map_dt: Instant,
-    static_scan_progress: StaticScanProgress,
     /// The map's composition layer was asked for (once).
     map_layer_tried: bool,
     /// `--map-times`: the map's measuring run.
     bench: Option<Box<map_bench::Bench>>,
+    /// Worker wakes deliver results promptly, with their redraws paced separately.
+    prepared_draw_at: Instant,
+    progress_timer_armed: bool,
     /// The folder watcher behind Live Change Pulses: the folder, the scan it was started for, and
     /// the watcher. It only reads, and ends with the window (or when the scan is replaced).
     watching: Option<(PathBuf, u64, sprawl_shell::watch::Watcher)>,
@@ -1353,6 +1356,7 @@ impl Next {
             saves: !time && seconds.is_none(),
             profile: !time && seconds.is_none(),
             theme_anim: mdshared_ui::anim::Animator::new(),
+            theme_redraw: theme_style::MotionRedraw::default(),
             last_tab: LastTab::default(),
             pending_tree_reveal: None,
             pending_map_reveal: None,
@@ -1425,9 +1429,10 @@ impl Next {
             writer: None,
             settings_applied: Default::default(),
             map_dt: Instant::now(),
-            static_scan_progress: StaticScanProgress::default(),
             map_layer_tried: false,
             bench: None,
+            prepared_draw_at: Instant::now(),
+            progress_timer_armed: false,
             watching: None,
             changes: 0,
             changes_asked: Arc::new(AtomicBool::new(false)),
@@ -3018,6 +3023,61 @@ impl Next {
     fn activity_poll(&mut self, now: Instant) -> bool {
         let running = self.running();
         self.page.activity.poll(&running, now)
+    }
+
+    fn poll_activity_damage(&mut self, now: Instant, l: &page::Lay, active: bool) -> impl Iterator<Item = Rect> + use<> {
+        let was_open = self.page.activity.open;
+        let old_pill = self.page.activity.pill;
+        let old_list = self.page.activity.list_damage();
+        if !self.activity_poll(now) {
+            return [None; 5].into_iter().flatten();
+        }
+        let new_pill = self.page.activity_pill_rect(l).filter(|_| self.page.activity.shown());
+        // With the last popup gone, the focused field can draw its caret again and the setup
+        // offer can reappear. A steady caret will not schedule a frame of its own.
+        let (field, offer) = if was_open && !self.popup_open() {
+            let field = if !active {
+                None
+            } else if self.typing_box() {
+                Some(self.main_box_rect(l))
+            } else {
+                self.body_box(false)
+            };
+            let offer = self.setup_offer.as_ref().filter(|_| self.settings_refused().is_none())
+                .map(|offer| offer.paint_bounds(l.title.w, l.foot.bottom()));
+            (field, offer)
+        } else {
+            (None, None)
+        };
+        [Some(old_pill).filter(|r| r.w > 0.0), new_pill.filter(|r| *r != old_pill), old_list, field, offer].into_iter().flatten()
+    }
+
+    fn clear_caption_hover(&mut self, event: &Event, w: f32) -> Option<Hover> {
+        let left_caption = match *event {
+            Event::Focus(false) | Event::PointerLeave => true,
+            Event::PointerMove { x, y } => !Rect::new(0.0, 0.0, w, chrome::TITLE_H).contains(x, y),
+            _ => false,
+        };
+        self.page.hover.take_if(|hover| left_caption && matches!(hover, Hover::Caption(_)))
+    }
+
+    fn set_hover(&mut self, cx: &mut Cx<'_, Msg>, hover: Option<Hover>) {
+        let before = std::mem::replace(&mut self.page.hover, hover);
+        self.redraw_hover(cx, before);
+    }
+
+    fn redraw_hover(&self, cx: &mut Cx<'_, Msg>, before: Option<Hover>) {
+        let after = self.page.hover;
+        if before == after {
+            return;
+        }
+        if let Some(buttons) = caption_hover_damage(cx.size().0, [before, after]) {
+            for button in buttons.into_iter().flatten() {
+                cx.request_redraw(button);
+            }
+        } else {
+            cx.request_redraw_all();
+        }
     }
 
     /// Starts, restarts or ends the folder watcher so it matches the window: Live Change Pulses
@@ -5414,6 +5474,7 @@ impl Next {
     }
 
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let event = self.theme_redraw.input(event);
         let _theme = self.page.theme_style().scope();
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
@@ -5422,6 +5483,10 @@ impl Next {
         }
         if let Event::Modifiers(m) = &event {
             self.mods = *m;
+        }
+        // Deactivation or a body taking the pointer can bypass the regular hover handler.
+        if let Some(before) = self.clear_caption_hover(&event, w) {
+            self.redraw_hover(cx, Some(before));
         }
         // a press the window lost is let go of, everywhere, before anything else
         if press::is_lost(&event) {
@@ -5496,14 +5561,6 @@ impl Next {
             }
         }
         if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
-            return;
-        }
-        // The incoming page moves as a visual layer. Keep its final input layout inactive
-        // during the transition, after giving fixed-position overlays their events.
-        if theme_style::pointer_position(&event, self.pointer).is_some_and(|(x, y)| l.pane.contains(x, y))
-            && self.page.pane_navigating()
-        {
-            if matches!(event, Event::Release { .. }) { self.let_go(cx); }
             return;
         }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
@@ -5639,16 +5696,9 @@ impl Next {
                     None | Some(Hover::Row(_)) if in_text => Cursor::Text,
                     _ => Cursor::Default,
                 });
-                if t != self.page.hover {
-                    self.page.hover = t;
-                    cx.request_redraw_all();
-                }
+                self.set_hover(cx, t);
             }
-            Event::PointerLeave => {
-                if self.page.hover.take().is_some() {
-                    cx.request_redraw_all();
-                }
-            }
+            Event::PointerLeave => self.set_hover(cx, None),
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let t = self.target(w, h, x, y);
                 // a press anywhere but on the suggestions puts them away
@@ -5919,6 +5969,10 @@ impl App for Next {
             cx.timer_at("changes", due);
             return;
         }
+        let prepared = matches!(message, Msg::Prepared);
+        if prepared {
+            views_body::begin_wake();
+        }
         let mut effects = Vec::new();
         let message = self.dispatch_search_message(&view_of(cx), message, |effect| effects.push(effect));
         for effect in effects {
@@ -6003,10 +6057,23 @@ impl App for Next {
         self.watch_search_reads(cx);
         self.watch_sync();
         self.publish_mcp();
-        cx.request_redraw_all();
+        if prepared {
+            cx.timer_at("prepared-draw", self.prepared_draw_at);
+        } else {
+            cx.request_redraw_all();
+        }
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "theme-motion" {
+            for rect in self.theme_redraw.due(cx.now()) {
+                cx.request_redraw(rect);
+            }
+            if let Some(at) = self.theme_redraw.deadline(cx.now()) {
+                cx.timer_at(name, at);
+            }
+            return;
+        }
         if name == "explorer-menu" {
             self.explorer_menu_retry_armed = false;
             self.read_explorer_menu();
@@ -6029,19 +6096,15 @@ impl App for Next {
         }
         if name == "activity" {
             // a job reached the age at which the pill lists it
-            cx.request_redraw_all();
-            return;
-        }
-        if name == "static-scan-progress" {
-            self.static_scan_progress.polling = false;
             let (w, h) = cx.size();
-            if let Some((header, map)) = self.static_scan_regions(&self.page.lay(w, h)) {
-                if let Some(job) = &self.page.header.job {
-                    if self.static_scan_progress.changed(&job.progress.snapshot(), header.is_some(), map.is_some()) {
-                        cx.request_redraw_all();
-                    }
-                    self.static_scan_progress.start_poll(cx);
+            let l = self.page.lay(w, h);
+            for rect in self.poll_activity_damage(cx.now(), &l, cx.focused()) {
+                if self.settings_open.is_none() {
+                    cx.request_redraw(rect);
                 }
+            }
+            if let Some(due) = self.page.activity.next_due() {
+                cx.timer_at("activity", due);
             }
             return;
         }
@@ -6052,6 +6115,32 @@ impl App for Next {
             return;
         }
         match name {
+            "prepared-draw" => {
+                self.prepared_draw_at = cx.now() + Duration::from_millis(33);
+                cx.request_redraw_all();
+                return;
+            }
+            "job-progress" => {
+                self.progress_timer_armed = false;
+                if self.settings_open.is_none() {
+                    if self.page.header.job.is_some() && self.page.show_header {
+                        let (w, h) = cx.size();
+                        cx.request_redraw(header::cards(self.page.lay(w, h).cards).select);
+                    }
+                    if self.page.activity.shown() && self.page.theme_style().moves() {
+                        cx.request_redraw(self.page.activity.pill);
+                    }
+                }
+                return;
+            }
+            deleting::PROGRESS_TIMER => {
+                if self.page.deleting.poll_progress(cx.now()) {
+                    self.delete_settle();
+                    cx.request_redraw_all();
+                }
+                self.watch_delete_progress(cx);
+                return;
+            }
             "close" => return self.close_window(cx),
             search_rename::FIELD_TIMER => {
                 if let Some(rename) = &mut self.page.rename {
@@ -6120,6 +6209,7 @@ impl App for Next {
         let draw_style = self.settings_open.as_deref().map_or(style, settings_page::SettingsPage::theme_style);
         draw_style.apply_motion_policy(&mut self.theme_anim);
         self.theme_anim.begin_frame(cx.now());
+        self.theme_redraw.begin();
         let pal = self.page.pal;
         let material = mdshared_ui::theme::Palette { pane: pal.page, bar: pal.page, ..pal };
         cx.set_backdrop(style.backdrop, &material);
@@ -6128,16 +6218,11 @@ impl App for Next {
         } else {
             mdshared_ui::anim::Policy::System
         });
-        self.activity_poll(cx.now());
+        let window = Rect::new(0.0, 0.0, w, h);
+        self.watch_delete_progress(cx);
         self.watch_sync();
         let l = self.page.lay(w, h);
-        if let Some(((header, map), job)) = self.static_scan_regions(&l).zip(self.page.header.job.as_ref()) {
-            self.static_scan_progress.painting(p, &job.progress, header, map);
-            self.static_scan_progress.start_poll(cx);
-        } else {
-            self.static_scan_progress.header = None;
-            self.static_scan_progress.map = None;
-        }
+        let activity_damage = self.poll_activity_damage(cx.now(), &l, active);
         let popup = self.popup_open();
         let focused = self.typing_box() && active;
         let (body_box, caret_on) = self.frame_caret(cx.anim(), active);
@@ -6155,7 +6240,7 @@ impl App for Next {
             cx.set_ime_focus(if modal { None } else { ime });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
-            self.schedule_theme_frame(cx, &view);
+            self.schedule_theme_frame(cx, damage);
             return;
         }
         // the map moved on and its 3D frame drawn, before the menus' copy is looked at: a new
@@ -6172,7 +6257,10 @@ impl App for Next {
         match reach {
             Some(reach) => {
                 let stamp = self.page.under_stamp(&view);
-                if self.theme_anim.animating() || self.under != Some(stamp) {
+                let affected = within(reach, damage);
+                if affected.w > 0.0 && affected.h > 0.0
+                    && (self.theme_redraw.intersects(reach) || self.under != Some(stamp))
+                {
                     if holds(damage, reach) || self.under_asked {
                         self.page.under_changed();
                         (self.under, self.under_asked) = (Some(stamp), false);
@@ -6184,7 +6272,21 @@ impl App for Next {
             }
             None => (self.under, self.under_asked) = (None, false),
         }
+        let activity = &self.page.activity;
+        let old_bounds = [Some(activity.pill), activity.list_damage()];
         self.map_paint(cx, p, &view, map);
+        let activity = &self.page.activity;
+        let new_bounds = [Some(activity.pill), activity.list_damage()];
+        // Painting measures the tabs and the flyout. A partial frame can discover a different
+        // size or position, so also repaint any old or new pixels outside this frame's clip.
+        for rect in activity_damage.chain(old_bounds.into_iter().zip(new_bounds)
+            .filter(|(old, new)| old != new).flat_map(|(old, new)| [old, new].into_iter().flatten()))
+        {
+            let rect = within(rect, window);
+            if rect.w > 0.0 && rect.h > 0.0 && within(rect, damage) != rect {
+                cx.request_redraw(rect);
+            }
+        }
         self.publish_mcp();
         let show_offer = self.setup_wizard.is_none() && !popup && self.settings_refused().is_none();
         {
@@ -6199,13 +6301,9 @@ impl App for Next {
                 }
             }
         }
-        let ime_rect = match self.page.focus {
-            Focus::Filter => l.filter,
-            _ => l.field,
-        };
         if focused {
             // the caret's blink redraws its box only
-            cx.animating(ime_rect);
+            cx.animating(self.main_box_rect(&l));
         }
         if let Some(r) = self.page.rename.as_ref().and_then(search_rename::Dialog::ime_rect).filter(|_| active) {
             cx.animating(r);
@@ -6215,11 +6313,18 @@ impl App for Next {
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
         self.update_tick(cx.now(), |at| cx.timer_at("update", at));
-        // A job not yet old enough to be listed wakes the window when it is.
+        // The scan status and activity pill repaint on their own cadence. Adding them to the
+        // map's animation damage joins the top and bottom of the window into one large redraw.
+        let scan_status = self.page.header.job.is_some() && self.page.show_header;
+        let activity_pill = self.page.activity.shown() && self.page.activity.pill.w > 0.0 && style.moves();
+        if (scan_status || activity_pill) && !self.progress_timer_armed {
+            self.progress_timer_armed = true;
+            cx.timer_at("job-progress", cx.now() + Duration::from_millis(67));
+        }
         if let Some(due) = self.page.activity.next_due() {
             cx.timer_at("activity", due);
         }
-        self.schedule_theme_frame(cx, &view);
+        self.schedule_theme_frame(cx, damage);
         cx.set_ime_focus(self.main_ime_rect(&view, &l, body_box.is_some()));
         self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
@@ -6334,6 +6439,13 @@ impl Next {
         }
     }
 
+    fn main_box_rect(&self, l: &page::Lay) -> Rect {
+        match self.page.focus {
+            Focus::Filter => l.filter,
+            _ => l.field,
+        }
+    }
+
     fn frame_caret(&mut self, anim: &mut mdshared_ui::anim::Animator, active: bool) -> (Option<Rect>, bool) {
         if let Some(dialog) = &mut self.page.rename {
             return (None, dialog.blink_caret(anim, self.blink, active));
@@ -6350,12 +6462,12 @@ impl Next {
         (None, field.field_mut().blink_caret(anim, name, self.blink, focused))
     }
 
-    fn schedule_theme_frame(&mut self, cx: &mut Cx<'_, Msg>, view: &View) {
-        if let Some(deadline) = self.theme_anim.end_frame() {
-            // A moving face, shadow or popup can extend beyond its hit rectangle. Include
-            // the window in the host's next timed damage even if a caret is also blinking.
-            cx.animating(Rect::new(0.0, 0.0, view.w, view.h));
-            cx.anim().wake_at(deadline);
+    fn schedule_theme_frame(&mut self, cx: &mut Cx<'_, Msg>, damage: Rect) {
+        self.theme_anim.end_frame();
+        if let Some(at) = self.theme_redraw.finish(&self.theme_anim, damage, cx.now()) {
+            cx.timer_at("theme-motion", at);
+        } else {
+            cx.cancel_timer("theme-motion");
         }
     }
 
@@ -6461,52 +6573,14 @@ impl Next {
     }
 }
 
-/// The progress drawn into each independently damaged region of a stationary scan.
-#[derive(Default)]
-struct StaticScanProgress {
-    header: Option<sprawl_core::ProgressSnapshot>,
-    map: Option<sprawl_core::ProgressSnapshot>,
-    polling: bool,
-}
-
-impl StaticScanProgress {
-    fn painting(&mut self, p: &mut Painter, progress: &sprawl_core::Progress, header: Option<Rect>, map: Option<Rect>) {
-        let header = header.is_some_and(|r| theme_style::paint_covers(p, r));
-        let map = map.is_some_and(|r| theme_style::paint_covers(p, r));
-        if !header && !map {
-            return;
-        }
-        // Read before the painters sample progress so a concurrent update remains eligible for a poll.
-        let snapshot = progress.snapshot();
-        if header {
-            self.header = Some(snapshot.clone());
-        }
-        if map {
-            self.map = Some(snapshot);
-        }
-    }
-
-    fn changed(&self, snapshot: &sprawl_core::ProgressSnapshot, header: bool, map: bool) -> bool {
-        (header && self.header.as_ref() != Some(snapshot)) || (map && self.map.as_ref() != Some(snapshot))
-    }
-
-    fn start_poll(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.polling {
-            self.polling = true;
-            cx.timer_at("static-scan-progress", cx.now() + Duration::from_millis(100));
-        }
-    }
-}
-
-impl Next {
-    fn static_scan_regions(&self, lay: &page::Lay) -> Option<(Option<Rect>, Option<Rect>)> {
-        if self.settings_open.is_some() || self.theme_anim.animates() {
-            return None;
-        }
-        let header = self.page.show_header.then(|| header::cards(lay.cards).select);
-        let map = (lay.map.h > 2.0 && lay.map.w > 2.0).then_some(lay.map);
-        (header.is_some() || map.is_some()).then_some((header, map))
-    }
+/// The old and new caption backgrounds, or none if a different control also changed hover.
+fn caption_hover_damage(w: f32, hovers: [Option<Hover>; 2]) -> Option<[Option<Rect>; 2]> {
+    let [before, after] = hovers.map(|hover| match hover {
+        Some(Hover::Caption(button)) => Some(Some(caption(w, button))),
+        None => Some(None),
+        Some(_) => None,
+    });
+    Some([before?, after?])
 }
 
 /// The part of `r` inside `area`.
@@ -7465,30 +7539,6 @@ mod tests {
     /// The window's state as `main` makes it, with no window: no proxy, so no worker starts.
     fn next() -> Next {
         Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), true, None, Marks::default())
-    }
-
-    #[test]
-    fn map_only_paints_leave_new_scan_progress_pending_for_the_header() {
-        let progress = sprawl_core::Progress::new();
-        let mut shown = StaticScanProgress::default();
-        let mut bmp = mdshared_text::Bitmap::new(400, 300);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        let header = Rect::new(0.0, 0.0, 230.0, 90.0);
-        let map = Rect::new(0.0, 100.0, 400.0, 200.0);
-        shown.painting(&mut p, &progress, Some(header), Some(map));
-        assert!(!shown.changed(&progress.snapshot(), true, true));
-        let original = p.clip(map);
-        for phase in ["Reading MFT", "Building tree"] {
-            progress.set_phase(phase);
-            shown.painting(&mut p, &progress, Some(header), Some(map));
-            let latest = progress.snapshot();
-            assert!(shown.changed(&latest, true, false));
-            assert!(!shown.changed(&latest, false, true));
-        }
-        p.restore(original);
-        shown.painting(&mut p, &progress, Some(header), Some(map));
-        assert!(!shown.changed(&progress.snapshot(), true, true));
     }
 
     /// A folder of its own in the temp folder, removed when dropped.

@@ -220,6 +220,7 @@ impl UpdateBar {
         let visible = notes_h.min(NOTES_MAX).min(room);
         let height = fixed + visible;
         let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
+        crate::theme_style::input_layer(card);
         self.rect = card;
         p.shadow(card, 8.0, pal.dark);
         p.theme_frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });

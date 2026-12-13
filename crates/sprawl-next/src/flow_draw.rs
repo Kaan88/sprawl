@@ -565,6 +565,7 @@ pub fn sheet_card(area: Rect) -> Rect {
 pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String, scan_again: bool) -> SheetGeo {
     let t = k.t;
     let pal = k.pal;
+    crate::theme_style::input_layer(area);
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
     let card = sheet_card(area);
     k.p.shadow_with(card, 10.0, pal.dark, 0.35);
