@@ -2761,7 +2761,7 @@ name = "sprawl-release"
 version = "2.1.1"
 dependencies = [
  "ed25519-dalek",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "proc-macro2",
  "serde_json",
  "sprawl-core",
