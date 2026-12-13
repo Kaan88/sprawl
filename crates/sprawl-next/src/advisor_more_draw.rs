@@ -3,7 +3,8 @@
 //! part's card and what the scan can't see. Heights are worked out from the widths and the text,
 //! never from what a press did, so a press moves nothing above the pointer.
 
-use crate::theme_style::DrawTheme;
+use crate::theme_style::{DrawTheme, dropdown};
+use mdshared_ui::anim::Id;
 use mdshared_ui::controls::button::Kind;
 use mdshared_ui::gfx::{Face, Rect};
 
@@ -44,9 +45,9 @@ pub fn head(pg: &AdvisorPage, k: &mut K, head: Rect, geo: &mut Geo) {
     let show = Rect::new(show_x, top, show_w, FIELD_H);
     let look = |k: &K, hit: &Hit| mdshared_ui::dropdown::Look { hovered: k.hover.as_ref() == Some(hit), focused: false, disabled: !usable };
     let l = look(k, &Hit::SortMenu);
-    mdshared_ui::dropdown::draw_dropdown_styled(k.p, &pal, sort, &pg.sort_dd, l, crate::theme_style::Style::current().field(), k.hc);
+    dropdown::draw(k.p, &pal, sort, &pg.sort_dd, l, Id::new("Advisor sort"));
     let l = look(k, &Hit::ShowMenu);
-    mdshared_ui::dropdown::draw_dropdown_styled(k.p, &pal, show, &pg.show_dd, l, crate::theme_style::Style::current().field(), k.hc);
+    dropdown::draw(k.p, &pal, show, &pg.show_dd, l, Id::new("Advisor show"));
     if usable {
         k.hits.push((sort, Hit::SortMenu));
         k.hits.push((show, Hit::ShowMenu));
@@ -63,7 +64,7 @@ pub fn more(pg: &AdvisorPage, k: &mut K, right: f32, cy: f32, geo: &mut Geo) -> 
     let usable = pg.report.is_some() && pg.blocked.is_none();
     let look = mdshared_ui::dropdown::Look { hovered: k.hover.as_ref() == Some(&Hit::MoreMenu), focused: false, disabled: !usable };
     let pal = k.pal;
-    mdshared_ui::dropdown::draw_dropdown_styled(k.p, &pal, at, &pg.more_dd, look, crate::theme_style::Style::current().field(), k.hc);
+    dropdown::draw(k.p, &pal, at, &pg.more_dd, look, Id::new("Advisor more"));
     if usable {
         k.hits.push((at, Hit::MoreMenu));
     }

@@ -213,7 +213,6 @@ use tabs::{Done, Frame, Picture, Took, ViewCmd};
 /// of this front end's own: the WinUI front end's `window` holds another form.
 const PLACE_KEY: &str = "nextWindow";
 /// How long the tab row's line slides, with room to spare (the toolkit's move is 167 ms).
-const TAB_SLIDE: Duration = Duration::from_millis(400);
 /// How long the filter box waits after a keystroke before it filters.
 const FILTER_WAIT: Duration = Duration::from_millis(250);
 /// The Windows menu's switch as administrator, and its name (the WinUI front end's admin.rs).
@@ -590,7 +589,8 @@ struct Next {
     /// The one filter worker owns its input until it replies. The field holds the latest request.
     filter_job: Option<(String, Arc<Tree>)>,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
-    tab_moved: Option<Instant>,
+    theme_anim: mdshared_ui::anim::Animator,
+    theme_redraw: theme_style::MotionRedraw,
     last_tab: LastTab,
     pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     pending_map_reveal: Option<(Instant, rowmenu::MapTile)>,
@@ -1355,7 +1355,8 @@ impl Next {
             place: Saver::new(),
             saves: !time && seconds.is_none(),
             profile: !time && seconds.is_none(),
-            tab_moved: None,
+            theme_anim: mdshared_ui::anim::Animator::new(),
+            theme_redraw: theme_style::MotionRedraw::default(),
             last_tab: LastTab::default(),
             pending_tree_reveal: None,
             pending_map_reveal: None,
@@ -2804,7 +2805,7 @@ impl Next {
     }
 
     /// [`show_tab`](Self::show_tab) at `now`.
-    fn show_tab_at(&mut self, now: Instant, i: usize) {
+    fn show_tab_at(&mut self, _now: Instant, i: usize) {
         if i <= page::ABOUT_TAB && i != self.page.tab {
             // a Delete's check before its question is for the picks of the tab left
             self.delete_cancel_check();
@@ -2836,7 +2837,6 @@ impl Next {
                 let table = self.page.slots.get(i).is_some_and(|s| s.is_built());
                 self.page.focus = if table { Focus::Rows } else { Focus::Field };
             }
-            self.tab_moved = Some(now);
         }
     }
 
@@ -5474,6 +5474,7 @@ impl Next {
     }
 
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let event = self.theme_redraw.input(event);
         let _theme = self.page.theme_style().scope();
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
@@ -5719,6 +5720,7 @@ impl Next {
                     }
                     Some(Hover::Header(_)) => self.press_header(&l, x, y),
                     Some(Hover::Row(i)) => {
+                        self.page.armed.press(Hover::Row(i));
                         let row = self.page.rows(l.rows).rect(l.rows, i);
                         if self.press_result(i, self.page.table.column_at(row, x) == Some(0), clicks) {
                             self.open_search_rows(cx);
@@ -6063,6 +6065,15 @@ impl App for Next {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "theme-motion" {
+            for rect in self.theme_redraw.due(cx.now()) {
+                cx.request_redraw(rect);
+            }
+            if let Some(at) = self.theme_redraw.deadline(cx.now()) {
+                cx.timer_at(name, at);
+            }
+            return;
+        }
         if name == "explorer-menu" {
             self.explorer_menu_retry_armed = false;
             self.read_explorer_menu();
@@ -6116,7 +6127,7 @@ impl App for Next {
                         let (w, h) = cx.size();
                         cx.request_redraw(header::cards(self.page.lay(w, h).cards).select);
                     }
-                    if self.page.activity.shown() {
+                    if self.page.activity.shown() && self.page.theme_style().moves() {
                         cx.request_redraw(self.page.activity.pill);
                     }
                 }
@@ -6195,6 +6206,10 @@ impl App for Next {
         let active = cx.focused();
         let style = self.page.theme_style();
         let _theme = style.scope();
+        let draw_style = self.settings_open.as_deref().map_or(style, settings_page::SettingsPage::theme_style);
+        draw_style.apply_motion_policy(&mut self.theme_anim);
+        self.theme_anim.begin_frame(cx.now());
+        self.theme_redraw.begin();
         let pal = self.page.pal;
         let material = mdshared_ui::theme::Palette { pane: pal.page, bar: pal.page, ..pal };
         cx.set_backdrop(style.backdrop, &material);
@@ -6204,10 +6219,6 @@ impl App for Next {
             mdshared_ui::anim::Policy::System
         });
         let window = Rect::new(0.0, 0.0, w, h);
-        if cx.frosted() {
-            p.fill(window, self.page.pal.page);
-            cx.frost(p, window);
-        }
         self.watch_delete_progress(cx);
         self.watch_sync();
         let l = self.page.lay(w, h);
@@ -6219,19 +6230,23 @@ impl App for Next {
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
-            settings_host::paint(&self.page, sp, p, &view, Some(cx.anim()));
+            settings_host::paint_with_background(&self.page, sp, p, &view, Some(&mut self.theme_anim),
+                |p| frost_ground(cx, p, &view, pal.page));
             let ime = sp.ime_rect();
-            let modal = self.page.paint_settings_file_operation(p, &view, cx.now());
+            let modal = {
+                let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
+                self.page.paint_settings_file_operation(p, &view, cx.now())
+            };
             cx.set_ime_focus(if modal { None } else { ime });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
+            self.schedule_theme_frame(cx, damage);
             return;
         }
         // the map moved on and its 3D frame drawn, before the menus' copy is looked at: a new
         // frame of it under an open menu is a change of what is under the menu
         self.page.place_menus(p, &view);
         let map = self.map_frame(cx, p, &view);
-        let sliding = style.motion != mdshared_ui::controls::surface::MotionStyle::None && self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
         // menus are told first, and take a new copy. The copy is read from the frame, which
@@ -6242,7 +6257,10 @@ impl App for Next {
         match reach {
             Some(reach) => {
                 let stamp = self.page.under_stamp(&view);
-                if sliding || self.under != Some(stamp) {
+                let affected = within(reach, damage);
+                if affected.w > 0.0 && affected.h > 0.0
+                    && (self.under_asked || self.theme_redraw.intersects(affected) || self.under != Some(stamp))
+                {
                     if holds(damage, reach) || self.under_asked {
                         self.page.under_changed();
                         (self.under, self.under_asked) = (Some(stamp), false);
@@ -6269,20 +6287,18 @@ impl App for Next {
                 cx.request_redraw(rect);
             }
         }
-        if cx.anim().animating() && style.tab_style() != mdshared_ui::segments::TabStyle::default() {
-            cx.animating(mdshared_ui::segments::styled_tabs_damage(l.tabs, style.tab_style()));
-            cx.animating(header::cards(l.cards).select.inset(-12.0));
-            if self.page.on_search() { cx.animating(l.rows); }
-            if let Some(reach) = reach { cx.animating(reach.inset(-20.0)); }
-        }
         self.publish_mcp();
-        if let Some(wizard) = &mut self.setup_wizard {
-            if !self.page.deleting.overwrite_report_pending() {
-                wizard.paint(p, &self.page, &view);
-            }
-        } else if !popup && self.settings_refused().is_none() {
-            if let Some(offer) = &mut self.setup_offer {
-                offer.paint(p, &self.page, &view);
+        let show_offer = self.setup_wizard.is_none() && !popup && self.settings_refused().is_none();
+        {
+            let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
+            if let Some(wizard) = &mut self.setup_wizard {
+                if !self.page.deleting.overwrite_report_pending() {
+                    wizard.paint(p, &self.page, &view);
+                }
+            } else if show_offer {
+                if let Some(offer) = &mut self.setup_offer {
+                    offer.paint(p, &self.page, &view);
+                }
             }
         }
         if focused {
@@ -6300,7 +6316,7 @@ impl App for Next {
         // The scan status and activity pill repaint on their own cadence. Adding them to the
         // map's animation damage joins the top and bottom of the window into one large redraw.
         let scan_status = self.page.header.job.is_some() && self.page.show_header;
-        let activity_pill = self.page.activity.shown() && self.page.activity.pill.w > 0.0;
+        let activity_pill = self.page.activity.shown() && self.page.activity.pill.w > 0.0 && style.moves();
         if (scan_status || activity_pill) && !self.progress_timer_armed {
             self.progress_timer_armed = true;
             cx.timer_at("job-progress", cx.now() + Duration::from_millis(67));
@@ -6308,16 +6324,7 @@ impl App for Next {
         if let Some(due) = self.page.activity.next_due() {
             cx.timer_at("activity", due);
         }
-        if sliding {
-            // the line under the tabs is on its way to the tab just picked; an open menu over
-            // it takes a new copy on each of those frames
-            cx.animating(l.tabs);
-            if let Some(reach) = reach {
-                cx.animating(reach);
-            }
-        } else {
-            self.tab_moved = None;
-        }
+        self.schedule_theme_frame(cx, damage);
         cx.set_ime_focus(self.main_ime_rect(&view, &l, body_box.is_some()));
         self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
@@ -6344,6 +6351,15 @@ impl App for Next {
         if !drives_asked && self.drives_asked && self.setup_on_first_frame() {
             cx.request_redraw_all();
         }
+    }
+}
+
+/// Paint the frosted backdrop before the page and its content fade.
+fn frost_ground(cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, ground: mdshared_ui::gfx::Rgb) {
+    if cx.frosted() {
+        let window = Rect::new(0.0, 0.0, view.w, view.h);
+        p.fill(window, ground);
+        cx.frost(p, window);
     }
 }
 
@@ -6444,6 +6460,17 @@ impl Next {
             (&mut self.page.field, "search")
         };
         (None, field.field_mut().blink_caret(anim, name, self.blink, focused))
+    }
+
+    fn schedule_theme_frame(&mut self, cx: &mut Cx<'_, Msg>, damage: Rect) {
+        self.theme_anim.end_frame();
+        let (w, h) = cx.size();
+        let window = Rect::new(0.0, 0.0, w, h);
+        if let Some(at) = self.theme_redraw.finish(&self.theme_anim, damage, window, cx.now()) {
+            cx.timer_at("theme-motion", at);
+        } else {
+            cx.cancel_timer("theme-motion");
+        }
     }
 
     #[cfg(test)]
@@ -13085,6 +13112,43 @@ mod tests {
         fn viewport_changed(&mut self) { tabs::Body::viewport_changed(&mut *self.0.borrow_mut()); }
         fn show_said(&mut self, said: Option<&str>) { tabs::Body::show_said(&mut *self.0.borrow_mut(), said); }
         fn show_refusal(&mut self, reason: &str) { tabs::Body::show_refusal(&mut *self.0.borrow_mut(), reason); }
+    }
+
+    #[test]
+    fn cleaners_checkbox_works_on_the_first_frame_after_a_tab_switch() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+
+        let run = |motion| {
+            let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+            let mut n = next();
+            let mut looks = n.page.looks.clone();
+            assert!(looks.set("motion", motion));
+            n.page.set_looks(looks);
+            n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+            let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            n.page.theme_style().apply_motion_policy(&mut anim);
+            for (ms, tab) in [(0, page::TREE_TAB), (1, page::CLEANERS_TAB)] {
+                clock.set(Duration::from_millis(ms));
+                n.show_tab_at(clock.now(), tab);
+                anim.begin_frame(clock.now());
+                n.page.paint_base(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, Some(&mut anim));
+                anim.end_frame();
+            }
+            let mut pg = pg.borrow_mut();
+            let (tick, _) = pg.geo.hits.iter().find(|(_, hit)| matches!(hit, cleaners_page::Hit::AppTick(key) if key == "app.chrome"))
+                .expect("the first frame lays out the Chrome checkbox");
+            let tick = *tick;
+            let (x, y) = (tick.cx(), tick.cy());
+            assert!(pg.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 }).2);
+            assert!(pg.handle(&Event::Release { x, y, button: Button::Left }).2);
+            let ticked = pg.ticked_keys();
+            assert!(!ticked.is_empty(), "the click selects Chrome's findings");
+            (tick, ticked)
+        };
+        assert_eq!(run("lively"), run("none"));
     }
 
     #[test]

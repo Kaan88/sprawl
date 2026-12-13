@@ -2,7 +2,7 @@
 //! page's own (`cleaners_draw`'s `D`), over any kind of hit. The Cleaners page keeps its copy,
 //! so its pictures stay exactly as they are.
 
-use crate::theme_style::DrawTheme;
+use crate::theme_style::{self, DrawTheme};
 use crate::theme_style::check::{self, Tick};
 use crate::theme_style::button::{self, Kind};
 use mdshared_ui::controls::checkbox::State as TickState;
@@ -22,7 +22,7 @@ pub struct Kit<'a, 'p, H> {
     pub held: Option<H>,
 }
 
-impl<H: Clone + PartialEq> Kit<'_, '_, H> {
+impl<H: Clone + PartialEq + std::fmt::Debug> Kit<'_, '_, H> {
     pub fn look(&self, hit: &H, disabled: bool) -> button::Look {
         let hovered = self.hover.as_ref() == Some(hit);
         button::Look { hovered, pressed: hovered && self.held.as_ref() == Some(hit), disabled, high_contrast: self.hc, ..button::Look::default() }
@@ -38,10 +38,7 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
     pub fn button(&mut self, r: Rect, label: &str, icon: Option<&'static str>, kind: Kind, hit: H, disabled: bool) {
         let look = self.look(&hit, disabled);
         let pal = self.pal;
-        match icon {
-            Some(g) => button::draw_with_icon(self.p, &pal, r, Some(g), label, kind, look),
-            None => button::draw(self.p, &pal, r, label, kind, look),
-        }
+        button::draw_icon_named(self.p, &pal, r, icon, label, kind, look, theme_style::hit_id(&hit));
         if !disabled {
             self.hits.push((r, hit));
         }
@@ -114,7 +111,10 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
         let r = Rect::new((cx - 8.5).round(), (cy - 8.5).round(), 17.0, 17.0);
         let pal = self.pal;
         let tick = if enabled { Tick::new(state == TickState::Checked) } else { Tick::disabled(state == TickState::Checked) };
-        check::draw_tick_state(self.p, &pal, r, state, tick);
+        let look = self.look(&hit, !enabled);
+        check::draw_named(self.p, &pal, r, state, tick, mdshared_ui::controls::ChoiceLook {
+            hovered: look.hovered, pressed: look.pressed, high_contrast: self.hc, ..Default::default()
+        }, theme_style::hit_id(&hit));
         if enabled {
             self.hits.push((r.inset(-5.0), hit));
         }
@@ -122,14 +122,9 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
 
     /// A row's ground: lit when picked or under the pointer.
     pub fn row_ground(&mut self, r: Rect, picked: bool, hit: &H) {
-        if picked {
-            let (sel, edge) = (self.t.sel, self.t.edge);
-            self.p.fill(r, sel);
-            self.p.outline(r, 0.0, edge);
-        } else if self.hover.as_ref() == Some(hit) {
-            let hover = self.pal.hover;
-            self.p.fill(r, hover);
-        }
+        let look = self.look(hit, false);
+        theme_style::Style::current().table_row(self.p, &self.pal, r, theme_style::hit_id(hit),
+            mdshared_ui::table::RowState { selected: picked, hovered: look.hovered, pressed: look.pressed, high_contrast: self.hc });
     }
 
     /// Wrapped text: the height it took.
@@ -179,15 +174,12 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
         self.p.rbox(r, 6.0, ground);
     }
 
-    /// The toolkit's spinner on a quiet ring: the busy mark of a running item (the mockup's
-    /// `.ring`), turning by the clock while it is drawn.
-    pub fn ring(&mut self, cx: f32, cy: f32) {
-        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let phase = ((ms % 1000) as f32 / 1000.0, (ms % 1600) as f32 / 1600.0);
+    /// The toolkit's busy mark on a quiet ring.
+    pub fn ring(&mut self, cx: f32, cy: f32, id: mdshared_ui::anim::Id) {
         let line = self.t.line;
         self.p.ring(cx, cy, 6.5, 2.0, line, 1.0);
         let pal = self.pal;
-        mdshared_ui::slider::draw_spinner_at(self.p, &pal, cx, cy, 6.5, Some(phase));
+        theme_style::busy_spinner(self.p, &pal, cx, cy, 6.5, id);
     }
 }
 

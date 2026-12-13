@@ -3113,6 +3113,10 @@ impl Body for AdvisorPage {
         self.list_scroll = 0.0;
     }
 
+    fn shows_ai_proposals(&self) -> bool {
+        self.entry == Entry::Remembered
+    }
+
     fn clear_ai_conversation(&mut self) {
         self.ai.clear();
         self.ai_finding_keys.clear();
@@ -3134,10 +3138,12 @@ impl Body for AdvisorPage {
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
         let (pal, area) = (*f.pal, Rect::new(0.0, 0.0, w, h));
-        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.sort_dd, area);
-        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.show_dd, area);
-        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.more_dd, area);
-        self.ai.input.draw_menu(p, &pal, area);
+        use crate::theme_style::dropdown::draw_menu;
+        use mdshared_ui::anim::Id;
+        draw_menu(p, &pal, &mut self.sort_dd, area, Id::new("Advisor sort"));
+        draw_menu(p, &pal, &mut self.show_dd, area, Id::new("Advisor show"));
+        draw_menu(p, &pal, &mut self.more_dd, area, Id::new("Advisor more"));
+        crate::theme_style::field_menus(p, &pal, &mut self.ai.input, area, Id::new("Advisor Ask the AI edit menu"));
     }
 
     fn take_said(&mut self) -> Option<String> {
@@ -3225,6 +3231,10 @@ impl Body for CleanersTab {
         let mut cl = self.0.borrow_mut();
         cl.act(&crate::cleaners_page::Hit::Rail(crate::cleaners_page::Entry::Proposed));
         cl.list_scroll = 0.0;
+    }
+
+    fn shows_ai_proposals(&self) -> bool {
+        self.0.borrow().entry == crate::cleaners_page::Entry::Proposed
     }
 
     fn community_status(&mut self) -> Option<String> {

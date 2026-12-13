@@ -121,10 +121,8 @@ impl Next {
             m.drawn_once = false;
         }
         let now = cx.now();
-        let dt = now.saturating_duration_since(self.map_dt).as_secs_f32().min(0.05);
+        let dt = now.saturating_duration_since(self.map_dt).as_secs_f32();
         self.map_dt = now;
-        let job = self.page.header.job.as_ref();
-        let hud = m.hud_step(job.filter(|_| slot.is_some()), dt);
         if let Some(said) = m.hist_tick_at(now) {
             self.page.said = Some(said);
         }
@@ -134,6 +132,16 @@ impl Next {
             m.presented = None;
             return None;
         };
+        let job = self.page.header.job.as_ref();
+        let scanning = job.is_some();
+        let fade = self.page.theme_style().fade();
+        let opacity = self.theme_anim.presence("Map scan panel", job.is_some(), fade, fade);
+        let pulse = (job.is_some() && self.theme_anim.animates()).then(|| {
+            let phase = self.theme_anim.cycle("Map scan pulse", Duration::from_millis(450));
+            (phase * std::f32::consts::PI).sin()
+        });
+        self.page.map.hud_step(job, dt, opacity, pulse);
+        let scan_refresh = scanning || opacity > 0.0;
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
@@ -159,7 +167,7 @@ impl Next {
         if let Some(times) = &mut m.times {
             times.push((updated.as_secs_f64() * 1000.0, (started.elapsed() - updated).as_secs_f64() * 1000.0));
         }
-        if schedule_map(cx.anim(), now, m, busy, hud, job.is_some(), lights) {
+        if schedule_map(cx.anim(), now, m, busy, scan_refresh, lights) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         Some((slot, layer))
@@ -168,7 +176,9 @@ impl Next {
     /// Draws the frame: the page under the map, the map's 3D frame (the layer placed in the
     /// slot over the map's ground, or the read-back picture), then everything over it.
     pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
-        self.page.paint_base(p, view, Some(cx.anim()));
+        let ground = self.page.pal.page;
+        crate::frost_ground(cx, p, view, ground);
+        self.page.paint_base(p, view, Some(&mut self.theme_anim));
         // A Cleaners report can be replaced while its pane paints and close its file list.
         let current = self.page.map_slot(view);
         let map = if map.map(|(slot, _)| slot) == current {
@@ -194,7 +204,7 @@ impl Next {
         if map.is_some() && wake_map(cx.anim(), None, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
-        self.page.paint_over(p, view, Some(cx.anim()));
+        self.page.paint_over(p, view, Some(&mut self.theme_anim));
     }
 
     fn paint_map_surface(&mut self, p: &mut Painter, view: &View, map: Option<(Rect, bool)>, now: Instant, target: MapLayer, mut output: impl FnMut(SurfaceOp, &mut crate::map::MapView, &mut Painter) -> bool) {
@@ -699,9 +709,9 @@ fn wake_map(anim: &mut mdshared_ui::anim::Animator, motion: Option<Instant>, his
     at.is_some()
 }
 
-fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, hud: bool, scanning: bool, lights: Option<Instant>) -> bool {
+fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, scanning: bool, lights: Option<Instant>) -> bool {
     let moving = if map.views_on() { map.views.moving } else { changed };
-    let active = scanning || hud || (map.gpu_retry.ready() && !map.waiting() && (moving || !map.drawn_once));
+    let active = scanning || (map.gpu_retry.ready() && !map.waiting() && (moving || !map.drawn_once));
     let motion = active.then(|| now + Duration::from_millis(if scanning { 33 } else { 16 }));
     let history = map.hist.as_ref().and_then(|h| h.playback_deadline()).into_iter().chain(map.history_deadline).min();
     let retry = map.gpu_retry.deadline().into_iter().chain(lights).min();

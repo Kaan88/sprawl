@@ -140,16 +140,21 @@ impl Hud {
     /// opacity moved or is above 0 (the front end sets it), and what to show while a scan runs.
     pub fn step(&mut self, dt: f32, live: Option<&Live>, room: &dyn Fn(usize) -> f32) -> (bool, Option<Shown>) {
         let target = if live.is_some() { 1.0 } else { 0.0 };
-        let h = self;
-        h.time += dt;
-        let before = h.opacity;
-        h.opacity += (target - h.opacity) * (dt * 6.0).min(1.0);
-        if (h.opacity - target).abs() < 0.01 {
-            h.opacity = target;
+        self.time += dt;
+        let before = self.opacity;
+        self.opacity += (target - self.opacity) * (dt * 6.0).min(1.0);
+        if (self.opacity - target).abs() < 0.01 {
+            self.opacity = target;
         }
-        let fade = h.opacity != before || h.opacity > 0.0;
-        let Some(live) = live else { return (fade, None) };
+        let fade = self.opacity != before || self.opacity > 0.0;
+        let pulse = (self.time * 14.0).sin().abs();
+        (fade, live.map(|live| self.sample(dt, live, room, Some(pulse))))
+    }
 
+    /// Updates the scan data. The front end supplies an animated pulse amount or None for a
+    /// stationary panel. Counters and the throughput samples follow the scan in either mode.
+    pub fn sample(&mut self, dt: f32, live: &Live, room: &dyn Fn(usize) -> f32, pulse: Option<f32>) -> Shown {
+        let h = self;
         // progress estimate
         let fraction = live.fraction.unwrap_or_else(|| {
             if h.expected_bytes > 0 {
@@ -199,7 +204,7 @@ impl Hud {
 
         h.since_bitmap += dt;
         let mut bitmap = None;
-        if h.since_bitmap >= 1.0 / 30.0 {
+        if pulse.is_none() || h.since_bitmap >= 1.0 / 30.0 {
             h.since_bitmap = 0.0;
             let mut px = vec![0u8; BMP_W * BMP_H * 4];
             let map_h = 84.0;
@@ -208,7 +213,7 @@ impl Hud {
                 let (x, y) = ((i % CELLS_X) as f32 * cw, (i / CELLS_X) as f32 * ch);
                 let (c, a) = match h.cells[i] {
                     Some(c) => (c, 0.9),
-                    None if i == done => ((255, 255, 255), 0.45 + 0.45 * (h.time * 14.0).sin().abs()),
+                    None if i == done => ((255, 255, 255), 0.45 + 0.45 * pulse.unwrap_or(0.5)),
                     None => ((255, 255, 255), 0.07),
                 };
                 fill(&mut px, (x + 1.0) as i32, (y + 1.0) as i32, (x + cw - 1.0) as i32, (y + ch - 1.0) as i32, c, a);
@@ -260,6 +265,7 @@ impl Hud {
             }
         }
         let mut lanes = Vec::with_capacity(LANES);
+        let step = dt.min(0.05);
         for (k, lane) in h.lanes.iter_mut().enumerate() {
             let Some(ext) = lane.ext.clone() else {
                 lanes.push(None);
@@ -268,25 +274,51 @@ impl Hud {
             let rank = top.iter().position(|e| e.0 == ext).unwrap_or(LANES);
             let e = top[rank.min(top.len() - 1)];
             let ty = rank as f32 * 22.0;
-            lane.vel += ((ty - lane.y) * 160.0 - lane.vel * 18.0) * dt;
-            lane.y += lane.vel * dt;
             // the bar's column (the lane less the 56 px name, the 70 px value and two 8 px
             // gaps): a fixed 170 px was wider than a narrow panel's column, which cut the
             // biggest bar's rounded end off square
             let room = room(k) - 56.0 - 70.0 - 16.0;
             let room = if room > 0.0 { room.min(170.0) } else { 170.0 };
             let tw = (e.1 as f32 / max as f32) * room;
-            lane.width += (tw - lane.width) * (dt * 8.0).min(1.0);
+            if pulse.is_some() {
+                lane.vel += ((ty - lane.y) * 160.0 - lane.vel * 18.0) * step;
+                lane.y += lane.vel * step;
+                lane.width += (tw - lane.width) * (step * 8.0).min(1.0);
+            } else {
+                lane.y = ty;
+                lane.vel = 0.0;
+                lane.width = tw;
+            }
             let name = if ext == "(none)" { "(none)".to_string() } else { format!(".{ext}") };
             lanes.push(Some(LaneShown { y: lane.y, width: lane.width.max(2.0), name, value: size(e.1), colour: rank_colour(rank) }));
         }
-        (fade, Some(Shown { pct, files, folders, bytes, rate, method, bitmap, lanes }))
+        Shown { pct, files, folders, bytes, rate, method, bitmap, lanes }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_static_sample_stops_the_pulse_and_snaps_the_file_types_into_place() {
+        let mut h = Hud::default();
+        let live = Live {
+            fraction: Some(0.2),
+            by_ext: vec![("mp4".into(), 900_000, 3), ("dll".into(), 450_000, 9)],
+            ..Default::default()
+        };
+        let room = |_| 312.0;
+        let animated = h.sample(0.04, &live, &room, Some(1.0));
+        let first = h.sample(0.0, &live, &room, None);
+        let later = h.sample(0.04, &live, &room, None);
+        let positions = |shown: &Shown| shown.lanes.iter().flatten().map(|lane| (lane.y, lane.width)).collect::<Vec<_>>();
+        assert_ne!(positions(&animated), positions(&first));
+        assert_eq!(positions(&first), [(0.0, 170.0), (22.0, 85.0)]);
+        assert_eq!(positions(&later), positions(&first));
+        assert_ne!(animated.bitmap, first.bitmap);
+        assert_eq!(first.bitmap, later.bitmap);
+    }
 
     #[test]
     fn the_panel_fades_in_with_a_scan_and_out_after_it() {

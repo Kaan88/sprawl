@@ -537,7 +537,7 @@ impl Next {
 }
 
 use mdshared_ui::{
-    controls::{button, field::{self, FramedField}},
+    controls::field::{self, FramedField},
     gfx::{rgb, Face, Painter, Rect, Wrap},
     host::{Button, Cx, Event},
     keys::KeyName,
@@ -547,6 +547,7 @@ use mdshared_ui::{
 };
 
 use crate::Msg;
+use crate::theme_style::button;
 
 pub(super) const FIELD_TIMER: &str = "search-rename-field";
 
@@ -671,6 +672,7 @@ impl Dialog {
         self.path_scroll.layout(path_height, path_h);
         let height = fixed + path_h;
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - height / 2.0, width, height);
+        crate::theme_style::input_layer(window);
         p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
         p.shadow(card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, if hc { pal.line } else { pal.accent });
@@ -704,14 +706,14 @@ impl Dialog {
             (Control::Rename, self.rename, "Rename", button::Kind::Primary),
             (Control::Cancel, self.cancel, "Cancel", button::Kind::Secondary),
         ] {
-            button::draw(p, pal, rect, label, kind, button::Look {
+            button::draw_named(p, pal, rect, label, kind, button::Look {
                 hovered: self.hover == Some(control),
                 pressed: self.hover == Some(control) && self.armed.is(&control),
                 focused: view.active && self.focus == control,
                 high_contrast: hc, ..button::Look::default()
-            });
+            }, mdshared_ui::anim::Id::new(("Rename dialog button", control as u8)));
         }
-        self.input.draw_menu(p, pal, window);
+        crate::theme_style::field_menus(p, pal, &mut self.input, window, mdshared_ui::anim::Id::new("Rename edit menu"));
     }
 
     fn path_thumb(&self) -> Option<(Rect, Rect)> {
@@ -874,6 +876,21 @@ mod tests {
 
     fn no_reread(_: &mut Next, _: u64, _: Vec<RowPath>, _: &[PathBuf], _: bool) {
         panic!("a refusal must not schedule a reread");
+    }
+
+    #[test]
+    fn rename_confirmation_paints_instantly() {
+        let dir = temp();
+        fs::write(dir.path().join("report.txt"), "report").unwrap();
+        let (mut next, _) = in_search(find::scan(dir.path(), &[]).unwrap(), None, "ext:txt");
+        start(&mut next);
+        let mut dialog = next.page.rename.take().expect("Rename dialog");
+        crate::theme_style::tests::assert_instant_card("search-rename-first", (900, 560), |p, window| {
+            let view = page::View { w: window.w, h: window.h, active: true, maximized: false, caret_on: false, bar_active: false };
+            dialog.paint(p, window, &next.page.pal, false, &view);
+            assert!(dialog.rename.w > 0.0 && window.contains(dialog.rename.cx(), dialog.rename.cy()));
+            (dialog.entry, dialog.rename, dialog.cancel)
+        });
     }
 
     #[test]

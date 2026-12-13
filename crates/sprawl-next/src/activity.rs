@@ -10,9 +10,8 @@
 use crate::theme_style::DrawTheme;
 use std::time::Instant;
 
-use mdshared_ui::flyout::{self, Flyout, Outcome, Side};
+use mdshared_ui::flyout::{Flyout, Outcome, Side};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
-use mdshared_ui::slider::draw_spinner_at;
 use mdshared_ui::submenu::RootAlign;
 use mdshared_ui::theme::Palette;
 use sprawl_shell::jobs::{jobs, summary, Job, Running, Tracker};
@@ -147,9 +146,12 @@ impl Activity {
         let fill = if pressed { mix(fill, pal.text, 0.12) } else if hovered || self.open { mix(fill, pal.text, 0.06) } else { fill };
         p.frame(r, 6.0, fill, edge);
         let cy = r.cy();
-        let ms = now.saturating_duration_since(clock_zero()).as_millis();
-        let phase = ((ms % 1000) as f32 / 1000.0, (ms % 1600) as f32 / 1600.0);
-        draw_spinner_at(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, Some(phase));
+        static ZERO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let phase = crate::theme_style::Style::current().moves().then(|| {
+            let ms = now.saturating_duration_since(*ZERO.get_or_init(Instant::now)).as_millis();
+            ((ms % 1000) as f32 / 1000.0, (ms % 1600) as f32 / 1600.0)
+        });
+        mdshared_ui::slider::draw_spinner_at(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, phase);
         let mut right = r.right() - ROW_PAD;
         if !more.is_empty() {
             right -= p.theme_text_right(Face::Semibold, 12.0, right, cy, &more, pal.text) + 8.0;
@@ -179,22 +181,26 @@ impl Activity {
         let mut card = Flyout::new(self.pill, (w, h)).side(Side::Below).align(RootAlign::Right);
         card.place_in(window);
         let inner = card.content_rect();
-        flyout::draw_card(p, pal, card.rect());
-        p.theme_text(Face::Ui, 12.0, inner.x + ROW_PAD, inner.y + TITLE_H / 2.0 - 2.0, "Running now", pal.faint, inner.w - 2.0 * ROW_PAD);
         self.rows.clear();
-        let mut y = inner.y + TITLE_H;
-        let lit = if high_contrast { pal.on } else { pal.hover };
-        for (i, j) in listed.iter().enumerate() {
-            let row = Rect::new(inner.x, y, inner.w, ROW_H);
-            if hovered == Some(i) || self.cursor == Some(i) {
-                p.rbox(row, 4.0, lit);
+        use crate::theme_style::{self, Style};
+        use mdshared_ui::anim::Id;
+        theme_style::panel(p, card.rect().inset(-24.0), Id::new("Activity panel"), |p| {
+            theme_style::card(p, pal, card.rect(), 8.0, pal.popup, pal.popup_line);
+            p.theme_text(Face::Ui, 12.0, inner.x + ROW_PAD, inner.y + TITLE_H / 2.0 - 2.0, "Running now", pal.faint, inner.w - 2.0 * ROW_PAD);
+            let mut y = inner.y + TITLE_H;
+            for (i, j) in listed.iter().enumerate() {
+                let row = Rect::new(inner.x, y, inner.w, ROW_H);
+                let selected = self.cursor == Some(i);
+                Style::current().table_row(p, pal, row, Id::new(("Activity row", j.key)),
+                    mdshared_ui::table::RowState { selected, hovered: hovered == Some(i), pressed: false, high_contrast });
+                let (primary, secondary) = if high_contrast && selected { (pal.on_accent, pal.on_accent) } else { (pal.text, pal.faint) };
+                let tab = tab_text(j);
+                let tab_w = p.theme_text_right(Face::Ui, 12.0, row.right() - ROW_PAD, row.cy(), &tab, secondary);
+                p.theme_text(Face::Ui, 12.0, row.x + ROW_PAD, row.cy(), &j.what, primary, (row.w - 2.0 * ROW_PAD - ROW_SPREAD - tab_w).max(0.0));
+                self.rows.push(row);
+                y += ROW_H + ROW_GAP;
             }
-            let tab = tab_text(j);
-            let tab_w = p.theme_text_right(Face::Ui, 12.0, row.right() - ROW_PAD, row.cy(), &tab, pal.faint);
-            p.theme_text(Face::Ui, 12.0, row.x + ROW_PAD, row.cy(), &j.what, pal.text, (row.w - 2.0 * ROW_PAD - ROW_SPREAD - tab_w).max(0.0));
-            self.rows.push(row);
-            y += ROW_H + ROW_GAP;
-        }
+        });
         self.card = Some(card);
     }
 
@@ -268,12 +274,6 @@ impl Activity {
 /// A row's tab, as 1.0.16 writes it: the name and an arrow.
 pub fn tab_text(j: &Job) -> String {
     format!("{}  \u{203a}", tab_name(j.tab))
-}
-
-/// A fixed moment the spinner's turns are counted from.
-fn clock_zero() -> Instant {
-    static ZERO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *ZERO.get_or_init(Instant::now)
 }
 
 #[cfg(test)]

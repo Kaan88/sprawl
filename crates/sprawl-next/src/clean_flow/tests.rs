@@ -930,6 +930,29 @@ fn draw_sheet(b: &Bench) -> crate::flow_draw::SheetGeo {
     on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false))
 }
 
+#[test]
+fn advisor_and_cleaners_reviews_paint_instantly() {
+    fn check<H: Clone + PartialEq + std::fmt::Debug + From<crate::flow_draw::FlowHit>>(
+        name: &str, b: &Bench, r: &Review, scan_again: bool,
+    ) {
+        crate::theme_style::tests::assert_instant_card(name, (900, 560), |p, _| {
+            let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+            let t = crate::cleaners_draw::tones(&pal, &ink, false);
+            let mut k = crate::kit::Kit::<H> { p, pal, t, hc: false, hits: Vec::new(), hover: None, held: None };
+            let geo = crate::flow_draw::sheet(&mut k, small_pane(), r, &b.c, true, 0.0, None, "C:", None, &str::to_owned, scan_again);
+            assert!(k.hits.iter().any(|(rect, hit)| *rect == geo.run && *hit == H::from(crate::flow_draw::FlowHit::Run)));
+            (geo.view, geo.run, k.hits)
+        });
+    }
+
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    let r = review(&b.c, &b.active(), &b.memory, true, None, SystemTime::now(), &b.shown);
+    assert!(r.can_run);
+    check::<crate::advisor_page::Hit>("advisor-cleanup-review-first", &b, &r, true);
+    check::<crate::cleaners_page::Hit>("cleaners-cleanup-review-first", &b, &r, false);
+}
+
 /// What a press would hold back, every gate passed (nothing starts).
 fn held_at_press(b: &mut Bench, world: &dyn World) -> Vec<String> {
     match b.plan(world) {

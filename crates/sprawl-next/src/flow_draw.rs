@@ -32,6 +32,7 @@ pub enum FlowHit {
     PrivacyOk,
     /// "Check again": the running programs read again.
     CheckAgain,
+    CheckPrivacyAgain,
     /// The Advisor review's disk scan.
     ScanAgain,
     /// The sheet's card (a press there is the sheet's) and its list's scroll bar.
@@ -68,7 +69,7 @@ pub fn risk_colour(t: &crate::cleaners_draw::Tones, r: Risk) -> Rgb {
 /// The three steps, Pick, Review and Clean, from `x` on the line `cy`: `now` is the step the
 /// flow is at (those before it are done). `names`: every step's name, else only the current
 /// one's. The x after them.
-pub fn steps<H: Clone + PartialEq>(k: &mut Kit<H>, mut x: f32, cy: f32, now: usize, names: bool) -> f32 {
+pub fn steps<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, mut x: f32, cy: f32, now: usize, names: bool) -> f32 {
     let t = k.t;
     let labels = ["Pick", "Review", "Clean"];
     for (i, name) in labels.iter().enumerate() {
@@ -98,7 +99,7 @@ pub fn steps<H: Clone + PartialEq>(k: &mut Kit<H>, mut x: f32, cy: f32, now: usi
 }
 
 /// The width [`steps`] takes.
-pub fn steps_w<H: Clone + PartialEq>(k: &mut Kit<H>, now: usize, names: bool) -> f32 {
+pub fn steps_w<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, now: usize, names: bool) -> f32 {
     let labels = ["Pick", "Review", "Clean"];
     let mut w = 0.0;
     for (i, name) in labels.iter().enumerate() {
@@ -131,7 +132,7 @@ impl RunView {
 
 /// The bar's third step: the steps, the turning ring, the headline (1.0.16's), how far it is,
 /// a bar of the items done, and Stop after this item.
-pub fn run_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, run: &RunView, stop_pressed: bool) {
+pub fn run_bar<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, run: &RunView, stop_pressed: bool) {
     let t = k.t;
     k.p.fill(Rect::new(bar.x + 1.0, bar.y, bar.w - 2.0, bar.h - 1.0), t.rowopen);
     k.hline(bar.x, bar.y, bar.w);
@@ -141,7 +142,7 @@ pub fn run_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, 
     x = steps(k, x, cy, 2, names);
     k.vline(x + 4.0, bar.y + 14.0, bar.h - 28.0);
     x += 20.0;
-    k.ring(x + 7.5, cy);
+    k.ring(x + 7.5, cy, mdshared_ui::anim::Id::new("Cleanup run spinner"));
     x += 15.0 + 12.0;
     // Stop at the right, where Review was
     let mut right = bar.right() - 16.0;
@@ -175,7 +176,7 @@ pub fn run_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, 
 
 /// The result in the bar's place (1.0.16's result card's first lines): the headline, what
 /// happened in plain words and the disk's free space, the record, and Done.
-pub fn done_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, d: &Done, free_after: Option<u64>) {
+pub fn done_bar<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, d: &Done, free_after: Option<u64>) {
     let t = k.t;
     let fine = d.fine();
     let tone = if fine { t.good } else { t.warn };
@@ -219,12 +220,12 @@ fn clock(t: std::time::SystemTime) -> String {
     s.rsplit(' ').next().unwrap_or(&s).to_string()
 }
 
-fn item_row<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title: &str, mark: Mark, state: &str) -> f32 {
+fn item_row<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title: &str, mark: Mark, state: &str, i: usize) -> f32 {
     let t = k.t;
     let cy = y + 19.0;
     match mark {
         Mark::Waiting => {}
-        Mark::Running => k.ring(x + 7.5, cy),
+        Mark::Running => k.ring(x + 7.5, cy, mdshared_ui::anim::Id::new(("Cleanup run item", i))),
         Mark::Good => k.p.icon(glyph::CHECK, 14.0, x + 7.5, cy, t.good),
         Mark::Warn => k.p.icon(glyph::WARN, 14.0, x + 7.5, cy, t.warn),
     }
@@ -244,7 +245,7 @@ fn item_row<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title:
 
 /// What the flow said last (why nothing ran, a record or the clipboard that failed, what Put
 /// back did, why Sprawl stayed open), at the top of the pane while it runs and after.
-fn said_line<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, said: Option<&str>) -> f32 {
+fn said_line<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, x: f32, y: f32, w: f32, said: Option<&str>) -> f32 {
     let Some(text) = said else { return y };
     let t = k.t;
     let h = k.p.paragraph_height(Face::Ui, 12.0, w - 24.0, text);
@@ -256,7 +257,7 @@ fn said_line<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, said:
 
 /// The pane while the clean-up runs: each item's state, in 1.0.16's words, scrolled by
 /// `scroll`. The content's height (the page scrolls it).
-pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView, started: Option<std::time::SystemTime>, said: Option<&str>, scroll: f32) -> f32 {
+pub fn run_pane<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, area: Rect, run: &RunView, started: Option<std::time::SystemTime>, said: Option<&str>, scroll: f32) -> f32 {
     let t = k.t;
     let (x, w) = (area.x + 14.0, area.w - 28.0);
     let y0 = area.y + 12.0 - scroll;
@@ -267,8 +268,12 @@ pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView,
     let when = started.map_or(String::new(), |s| format!(" \u{b7} started {}", clock(s)));
     k.p.theme_text(Face::Ui, 12.5, x, y + 8.0, &format!("{} {}{when}", n, if n == 1 { "item" } else { "items" }), t.t3, w);
     y += 26.0;
-    for l in &run.items {
-        y = item_row(k, x, y, w, &l.title, l.mark, &l.state);
+    for (i, l) in run.items.iter().enumerate() {
+        if y + 38.0 > area.y && y < area.bottom() {
+            y = item_row(k, x, y, w, &l.title, l.mark, &l.state, i);
+        } else {
+            y += 38.0;
+        }
     }
     y += 12.0;
     y += k.para(Face::Ui, 12.0, x, y, w, "Stop ends it after the item it is on. What is already removed stays removed.", t.t3);
@@ -283,7 +288,7 @@ pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView,
 /// page was told without a press while the result showed (an Uncompress that ended, a command
 /// the window refused), which must move no Put back.
 #[allow(clippy::too_many_arguments)] // drawing call: the result and where it is drawn
-pub fn done_pane<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, below: Option<&str>, scroll: f32) -> f32 {
+pub fn done_pane<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, below: Option<&str>, scroll: f32) -> f32 {
     let first = k.hits.len();
     let y0 = area.y + 12.0 - scroll;
     let y = done_pane_in(k, area, y0, d, lines, started, ended, said, below);
@@ -293,7 +298,7 @@ pub fn done_pane<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rec
 }
 
 #[allow(clippy::too_many_arguments)] // drawing call: the result and where it is drawn
-fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, y0: f32, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, below: Option<&str>) -> f32 {
+fn done_pane_in<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, area: Rect, y0: f32, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, below: Option<&str>) -> f32 {
     let t = k.t;
     let (x, w) = (area.x + 14.0, area.w - 28.0);
     let mut y = said_line(k, x, y0, w, said);
@@ -486,7 +491,7 @@ fn wraps(f: &sprawl_advisor::Finding) -> bool {
 /// The height of a review row's words under its title, in `w`: a tool's command and its scope
 /// whole, wrapped between words and inside a long path too, so a path's end is never hidden;
 /// other rows' words fitted.
-fn row_words_h<H: Clone + PartialEq>(k: &mut Kit<H>, f: &sprawl_advisor::Finding, w: f32, words: &str) -> f32 {
+fn row_words_h<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, f: &sprawl_advisor::Finding, w: f32, words: &str) -> f32 {
     if wraps(f) {
         k.para_whole_h(Face::Ui, 12.0, w, words)
     } else {
@@ -557,9 +562,10 @@ pub fn sheet_card(area: Rect) -> Rect {
 /// outside the view is never one of its boxes. `shown`: a text with paths as the page shows it
 /// (a picture's fixture as C:).
 #[allow(clippy::too_many_arguments)] // drawing call: the review and where it is drawn
-pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String, scan_again: bool) -> SheetGeo {
+pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String, scan_again: bool) -> SheetGeo {
     let t = k.t;
     let pal = k.pal;
+    crate::theme_style::input_layer(area);
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
     let card = sheet_card(area);
     k.p.shadow_with(card, 10.0, pal.dark, 0.35);
@@ -684,7 +690,7 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
 }
 
 #[allow(clippy::too_many_arguments)] // drawing call: a line of the list and where it goes
-fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, y: f32, line: &Line, r: &Review, c: &Cleanup, bin_on: bool, shown: &dyn Fn(&str) -> String) -> f32 {
+fn sheet_line<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, view: Rect, y: f32, line: &Line, r: &Review, c: &Cleanup, bin_on: bool, shown: &dyn Fn(&str) -> String) -> f32 {
     let t = k.t;
     let (x, w) = (view.x, view.w);
     match line {
@@ -756,7 +762,7 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
 /// age, what can't be brought back, the open applications, and the boxes. Drawn when `draw`, at
 /// `y`; its height either way.
 #[allow(clippy::too_many_arguments)] // drawing call: the review and where it is drawn
-fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f32, r: &Review, c: &Cleanup, draw: bool, y0: f32) -> f32 {
+fn below_list<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f32, r: &Review, c: &Cleanup, draw: bool, y0: f32) -> f32 {
     let t = k.t;
     let mut y = y0;
     let para = |k: &mut Kit<H>, y: &mut f32, face: Face, sz: f32, indent: f32, text: &str, col: Rgb| {
@@ -815,7 +821,7 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
                 let th = k.p.paragraph_height(Face::Ui, 12.0, tw, &text);
                 k.para(Face::Ui, 12.0, x + 10.0, y + (h - th) / 2.0, tw, &text, t.warn);
                 let mut right = x + w - 10.0;
-                k.button_left_of(&mut right, y + h / 2.0, 26.0, "Check again", None, Kind::Secondary, H::from(FlowHit::CheckAgain), false);
+                k.button_left_of(&mut right, y + h / 2.0, 26.0, "Check again", None, Kind::Secondary, H::from(FlowHit::CheckPrivacyAgain), false);
             }
             y += h + 3.0;
         }

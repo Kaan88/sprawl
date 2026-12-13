@@ -102,7 +102,7 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
     for i in 0..steps {
         // nothing is selected in a picture; a reading scan is taken over only after it
         page.map.sync(tree.as_ref(), page.header.job.as_ref(), None, None);
-        page.map.hud_step(page.header.job.as_ref(), 1.0 / 60.0);
+        page.map.hud_step(page.header.job.as_ref(), 1.0 / 60.0, 1.0, Some(0.5));
         if let Some(said) = page.map.hist_tick() {
             return Err(said);
         }

@@ -3453,8 +3453,11 @@ impl Body for CleanersPage {
     }
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
-        self.goal_input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
-        self.ai.input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
+        use crate::theme_style::field_menus;
+        use mdshared_ui::anim::Id;
+        let area = Rect::new(0.0, 0.0, w, h);
+        field_menus(p, f.pal, &mut self.goal_input, area, Id::new("Cleaners goal edit menu"));
+        field_menus(p, f.pal, &mut self.ai.input, area, Id::new("Cleaners Ask the AI edit menu"));
     }
 
     fn typing(&self) -> Option<Rect> {

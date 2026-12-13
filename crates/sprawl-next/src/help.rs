@@ -164,8 +164,21 @@ impl Card {
         let visible = height.min((window.h - 146.0).max(1.0)).min(720.0);
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + 98.0) / 2.0, width, visible + 98.0);
         body.p.fill_a_over_chrome(window, if pal.dark { mdshared_ui::gfx::rgb(0x000000) } else { mdshared_ui::gfx::rgb(0x18263C) }, 0.48);
-        body.p.shadow(card, 10.0, pal.dark);
-        body.p.theme_frame(card, 10.0, pal.popup, if high_contrast { pal.line } else { ink.link });
+        if self.content == Content::AllUsers {
+            crate::theme_style::input_layer(window);
+            self.draw_card(body.p, card, title, pal, ink, high_contrast, height, visible);
+        } else {
+            let id = mdshared_ui::anim::Id::new(("Help card", title));
+            crate::theme_style::panel(body.p, card.inset(-24.0), id, |p| {
+                self.draw_card(p, card, title, pal, ink, high_contrast, height, visible);
+            });
+        }
+    }
+
+    fn draw_card(&mut self, p: &mut Painter, card: Rect, title: &str, pal: &Palette, ink: &Ink, high_contrast: bool, height: f32, visible: f32) {
+        let body_w = card.w - 44.0;
+        let mut body = CardBody { p, pal, ink, draw: false };
+        crate::theme_style::card(body.p, pal, card, 10.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + 22.0;
         body.p.theme_text(Face::Semibold, 17.0, x, card.y + 28.0, title, pal.text, body_w);
         let area = Rect::new(x, card.y + 49.0, body_w, visible);
@@ -353,6 +366,17 @@ pub fn about(p: &mut Painter, pane: Rect, pal: &Palette, logo: Option<&Image>, s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_users_install_offer_paints_instantly() {
+        crate::theme_style::tests::assert_instant_card("all-users-install-first", (900, 560), |p, window| {
+            let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
+            let mut card = super::Card::new(super::Content::AllUsers);
+            card.paint(p, window, &pal, &ink, false);
+            assert!(card.install.w > 0.0 && window.contains(card.install.cx(), card.install.cy()));
+            (card.install, card.ok)
+        });
+    }
+
     use super::*;
     use crate::table_keys::{self, Action, Pick};
     use mdshared_ui::keys::Mods;

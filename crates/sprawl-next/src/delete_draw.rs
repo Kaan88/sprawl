@@ -55,6 +55,7 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         let note = d.card_note();
         let r = card_rect(p, window.w, window.h, note);
         ui.card = r;
+        let entrance = crate::theme_style::PanelEntrance::begin(p, r.inset(-28.0), mdshared_ui::anim::Id::new("Overwrite progress"));
         p.shadow(r, 8.0, pal.dark);
         p.theme_frame(r, 8.0, pal.popup, ink.alert);
         let x = r.x + 14.0;
@@ -71,9 +72,12 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         let stop_w = p.theme_measure(Face::Ui, button::TEXT, "Stop") + 2.0 * button::PAD;
         ui.stop = Rect::new(r.right() - 14.0 - stop_w, y, stop_w, 30.0);
         p.theme_text(Face::Ui, 12.0, x, y + 15.0, &sub, pal.muted, (inner - stop_w - 12.0).max(1.0));
+        let clip = p.clip(ui.stop);
         button::draw(p, pal, ui.stop, "Stop", Kind::Secondary, button::Look { hovered: ui.hover, pressed: ui.hover && ui.armed, high_contrast, ..button::Look::default() });
+        p.restore(clip);
         y += 30.0 + 8.0;
         p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner, note, pal.muted, Wrap::Words);
+        entrance.finish(p);
     }
     let Some(m) = d.modals.front_mut() else { return };
     let (title, text, yes, danger) = match m {
@@ -111,6 +115,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     let chrome = 18.0 + title_h + 14.0 + 14.0 + button::HEIGHT + 18.0;
     let visible = height.min(BODY_MAX).min((window.h - 2.0 * SHEET_MARGIN - chrome).max(BODY_LINE));
     let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + chrome) / 2.0, width, visible + chrome);
+    crate::theme_style::input_layer(window);
     p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
     p.shadow(card, 10.0, pal.dark);
     let edge = if high_contrast { pal.line } else if danger { ink.fail } else { ink.link };
@@ -169,4 +174,82 @@ pub fn sheet_bars(ui: &crate::deleting::SheetUi) -> (scroll::Bars, Viewport) {
     let mut vp = Viewport::new((0.0, f64::from(content)), (0.0, f64::from(ui.visible)));
     vp.offset.1 = f64::from(ui.scroll);
     ((scroll::scrollbar(ui.body, content, ui.visible, ui.scroll), None), vp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deleting::SheetUi;
+    use crate::theme_style::{self, Style};
+    use mdshared_ui::anim::{Animator, Clock, ManualClock};
+    use mdshared_ui::gfx::Gfx;
+    use sprawl_shell::theme_options::Picks;
+    use std::time::Duration;
+
+    fn lively() -> Style {
+        let mut picks = Picks::default();
+        assert!(picks.set("motion", "lively"));
+        Style::from_picks(&picks, false, false)
+    }
+
+    fn save(name: &str, bitmap: &mdshared_text::Bitmap) {
+        if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
+            bitmap.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn overwrite_progress_fades_at_its_final_position() {
+        let mut d = Deleting::default();
+        d.pretend_running();
+        d.run.as_mut().unwrap().verb = sprawl_shell::manual_delete::DeleteVerb::Overwrite;
+        let mut ui = CardUi::default();
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        lively().apply_motion_policy(&mut anim);
+        let _style = lively().scope();
+        let mut gfx = Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(690, 370);
+        let window = Rect::new(0.0, 0.0, 690.0, 370.0);
+        let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
+        let bar = BarPointer::default();
+        let mut draw = |d: &mut Deleting, ui: &mut CardUi, ms, file| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            {
+                let _motion = theme_style::motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+                p.fill(window, pal.page);
+                paint(d, ui, &bar, &mut p, window, &pal, &ink, false, clock.now());
+            }
+            anim.end_frame();
+            save(file, &bitmap);
+            bitmap.pixels.clone()
+        };
+        let first = draw(&mut d, &mut ui, 0, "overwrite-stop-first.png");
+        let stop = ui.stop;
+        assert!(stop.contains(stop.cx(), stop.y + 0.5));
+        let during = draw(&mut d, &mut ui, 48, "overwrite-stop-48ms.png");
+        assert_eq!(stop, ui.stop);
+        assert!(first != during);
+    }
+
+    #[test]
+    fn delete_overwrite_and_wipe_confirmations_paint_instantly() {
+        use crate::theme_style::tests::assert_instant_card;
+        for (name, title, message, yes, danger) in [
+            ("delete-confirm-first", "Delete permanently?", "This file cannot be restored.", "Delete", true),
+            ("recycle-confirm-first", "Send to the Recycle Bin?", "Move the selected file to the Recycle Bin?", "Delete", false),
+            ("overwrite-confirm-first", crate::overwriting::TITLE, "Overwrite this file before deleting it?", crate::overwriting::YES, true),
+            ("wipe-confirm-first", "Wipe free space on C:?", "This writes over unused space on the volume.", crate::wiping::BUTTON, true),
+        ] {
+            assert_instant_card(name, (690, 370), |p, window| {
+                let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
+                let mut ui = SheetUi::new();
+                sheet(p, window, &pal, &ink, false, title, message, Some(yes), danger, &mut ui, &BarPointer::default());
+                assert!(ui.yes.w > 0.0 && ui.card.contains(ui.yes.cx(), ui.yes.cy()));
+                (ui.card, ui.yes, ui.no)
+            });
+        }
+    }
 }

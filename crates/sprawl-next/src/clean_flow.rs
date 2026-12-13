@@ -931,7 +931,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
         }
         FlowHit::OwnOk => c.toggle_own_ok(),
         FlowHit::PrivacyOk => c.toggle_privacy_ok(),
-        FlowHit::CheckAgain => *h.procs = Some((Instant::now(), world.procs())),
+        FlowHit::CheckAgain | FlowHit::CheckPrivacyAgain => *h.procs = Some((Instant::now(), world.procs())),
         FlowHit::Run => {
             if !c.is_reviewing() {
                 return out;

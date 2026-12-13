@@ -128,7 +128,7 @@ pub enum Pop {
 }
 
 /// Which button the open menu hangs from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
     Chip(usize),
     Saved,

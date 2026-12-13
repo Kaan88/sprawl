@@ -28,7 +28,7 @@ use std::collections::HashMap;
 
 use crate::theme_style::button::{self, Kind};
 use crate::theme_style::field::{self, FramedField};
-use mdshared_ui::gfx::{mix, Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use std::time::Instant;
 
@@ -229,6 +229,7 @@ struct Routed {
 
 pub struct SettingsPage {
     pub draft: Draft,
+    navigation: crate::theme_style::Navigation<(usize, Option<usize>)>,
     sec: usize,
     pub(crate) group: usize,
     built: Vec<Option<Built>>,
@@ -327,6 +328,7 @@ impl SettingsPage {
         find.set_escape_clears(true);
         SettingsPage {
             draft: Draft::new(settings, env, store),
+            navigation: crate::theme_style::Navigation::new("Settings content"),
             sec: sec.min(Sec::ALL.len() - 1),
             group: 0,
             built: Sec::ALL.iter().map(|_| None).collect(),
@@ -766,30 +768,27 @@ impl SettingsPage {
     /// Draws the page in `area` (the window under its title row).
     #[cfg(test)]
     pub fn draw(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
-        self.draw_animated(p, area, caret_on, None);
+        self.draw_animated(p, area, caret_on, None, |_| {});
     }
 
-    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>) {
-        let (pal, ink) = self.colors();
-        let theme = crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced());
-        let _theme = theme.scope();
-        let (rail, head, body, foot, main) = Self::lay(area);
-        if p.frost_key().is_none() { p.fill(area, pal.page); }
-        self.geo = Geometry { area, body, ..Geometry::default() };
+    pub(crate) fn theme_style(&self) -> crate::theme_style::Style {
+        crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced())
+    }
 
+    fn layout_content(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
         // the groups first, so that the header and the rail know what is shown
         let previous = self.shown;
         self.ensure(self.sec, None);
         let sec = self.sec;
         if self.is_theme() {
-            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, &pal, body));
+            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, pal, body));
             self.shown = Shown::Theme(wide);
         } else {
             self.shown = Shown::All;
             self.sync_shown();
             let all_fit = {
                 let b = self.built[sec].as_mut().expect("built");
-                b.layout(p, &pal, body);
+                b.layout(p, pal, body);
                 Self::fits(&b.form, body)
             };
             if !all_fit {
@@ -810,12 +809,46 @@ impl SettingsPage {
                 self.note = Some((format!("{}: {why}.", name_of(key)), false));
             }
         }
+    }
+
+    fn navigation_style(&mut self, mut theme: crate::theme_style::Style) -> crate::theme_style::Style {
+        let menu_open = self.find_shown(|b| b.form.popup_open().then_some(())).is_some();
+        if menu_open || matches!(self.section_of(), Sec::Data | Sec::History) {
+            theme.motion = mdshared_ui::controls::surface::MotionStyle::None;
+        }
+        theme
+    }
+
+    fn navigation_rect(area: Rect, head: Rect, body: Rect) -> Rect {
+        crate::within(Rect::new(head.x, head.y, head.w, body.bottom() - head.y), area)
+    }
+
+    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool,
+        anim: Option<&mut mdshared_ui::anim::Animator>, background: impl FnOnce(&mut Painter),
+    ) {
+        let (pal, ink) = self.colors();
+        let theme = self.theme_style();
+        let _theme = theme.scope();
+        let _motion = crate::theme_style::motion_scope(anim);
+        let (rail, head, body, foot, main) = Self::lay(area);
+        self.geo = Geometry { area, body, ..Geometry::default() };
+        self.layout_content(p, &pal, body);
 
         // the main side: the header, the groups, the bar
+        let sec = self.sec;
+        let section = Self::navigation_rect(area, head, body);
+        // A root dropdown is drawn with its form, so its entrance needs the displayed
+        // pixels before either the opaque fill or the host's Acrylic clear.
+        self.each_shown(|b| b.prepare_dropdown(p));
+        background(p);
+        let navigation_theme = self.navigation_style(theme);
+        if p.frost_key().is_none() { p.fill(area, pal.page); }
+        let shown = (sec, self.one_group());
+        let fade = self.navigation.begin_content(p, section, shown, navigation_theme);
         self.draw_head(p, &pal, &ink, head);
         match self.shown {
-            Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, anim.map(|anim| (anim, mdshared_ui::anim::Id::new("Settings").with(sec)))),
-            Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, anim.map(|anim| (anim, mdshared_ui::anim::Id::new("Settings").with(sec).with(g)))),
+            Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec))),
+            Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec, g))),
             Shown::Theme(_) => {
                 let (icon_face, draft) = (self.icon_face, &self.draft);
                 let theme_hit = |h: Option<Hit>| match h {
@@ -828,6 +861,7 @@ impl SettingsPage {
                 }
             }
         }
+        if let Some(fade) = fade { fade.finish(p); }
         self.draw_foot(p, &pal, foot, main);
         // the rail over its own ground, after the groups: its popups hang over them
         if p.frost_key().is_none() { p.fill(rail, pal.page); }
@@ -835,7 +869,7 @@ impl SettingsPage {
         self.draw_rail(p, &pal, &ink, rail, caret_on);
         self.draw_results(p, &pal, &ink);
         // the Find box's edit menu (right-click, Shift+F10) over everything
-        self.input.draw_menu(p, &pal, area);
+        crate::theme_style::field_menus(p, &pal, &mut self.input, area, mdshared_ui::anim::Id::new("Find settings edit menu"));
         // the Put back question over all of it
         self.draw_ask(p, &pal, area);
         self.ime = if self.asking.is_some() { None } else { self.ime_place() };
@@ -845,7 +879,8 @@ impl SettingsPage {
     /// buttons, Put back and No, the keyboard's ring on the one it is on.
     fn draw_ask(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
         use mdshared_ui::overlay::{dialog_button_w, draw_dialog_card, DIALOG_FOOTER, DIALOG_PAD};
-        let Some(a) = self.asking.clone() else { return };
+        let Some(a) = self.asking.as_ref() else { return };
+        crate::theme_style::input_layer(area);
         p.fill_a(area, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         // 1.0.16's card: at least 380 wide, at most 560
         let cw = 520.0f32.min(area.w - 48.0).max(380.0f32.min(area.w));
@@ -866,7 +901,7 @@ impl SettingsPage {
         let yes = Rect::new(no.x - 8.0 - yes_w, by, yes_w, 32.0);
         for (r, label, kind, hit, focused) in [(yes, reg_backups::PUT_BACK, Kind::Primary, Hit::AskYes, a.on_yes), (no, "No", Kind::Secondary, Hit::AskNo, !a.on_yes)] {
             let look = button::Look { hovered: self.hover == Some(hit), pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), focused, high_contrast: self.high_contrast, ..button::Look::default() };
-            button::draw(p, pal, r, label, kind, look);
+            button::draw_named(p, pal, r, label, kind, look, crate::theme_style::hit_id(&hit));
         }
         self.geo.ask_gen = Some(a.gen);
         self.geo.ask_card = card;
@@ -961,7 +996,7 @@ impl SettingsPage {
     #[allow(clippy::too_many_arguments)]
     fn draw_button(&self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, kind: Kind, hit: Hit, disabled: bool) {
         let look = button::Look { hovered: self.hover == Some(hit), pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), disabled, high_contrast: self.high_contrast, ..button::Look::default() };
-        button::draw(p, pal, r, label, kind, look);
+        button::draw_named(p, pal, r, label, kind, look, crate::theme_style::hit_id(&hit));
     }
 
     fn draw_foot(&mut self, p: &mut Painter, pal: &Palette, foot: Rect, main: Rect) {
@@ -1040,28 +1075,28 @@ impl SettingsPage {
         for (i, sec) in Sec::ALL.iter().enumerate() {
             let row = Rect::new(rail.x + 14.0 - 4.0, y, w + 8.0, row_h);
             let open = i == self.sec;
-            let hovered = self.hover == Some(Hit::Section(i));
             let alone = self.one_group();
-            if open && alone.is_none() {
-                p.rbox(row, 6.0, ink.row);
-                p.rbox(Rect::new(row.x, row.y + 8.0, 3.0, row.h - 16.0), 1.5, pal.accent);
-            } else if hovered {
-                p.rbox(row, 6.0, pal.hover);
+            let id = mdshared_ui::anim::Id::new(("Settings section", i));
+            let _area = crate::theme_style::motion_area(row.inset(-6.0), id);
+            let shown = self.rail_face(p, pal, row, Hit::Section(i), id, open, ink.row);
+            let mark = crate::theme_style::Style::current().amount(id.with("marker"), open && alone.is_none());
+            if mark > 0.0 {
+                p.rbox_a(Rect::new(shown.x, shown.y + 8.0, 3.0, shown.h - 16.0), 1.5, pal.accent, mark);
             }
             let (code, stock) = icon_of(*sec);
-            let ic = Rect::new(row.x + 10.0, row.y, 16.0, row.h);
+            let ic = Rect::new(shown.x + 10.0, shown.y, 16.0, shown.h);
             if self.icon_face {
                 p.system_icon(code, 16.0, ic, pal.text);
             } else {
                 p.icon(stock, 16.0, ic.cx(), ic.cy(), pal.text);
             }
             let face = if open && alone.is_some() { Face::Semibold } else { Face::Ui };
-            p.theme_text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
+            p.theme_text(face, 13.5, ic.right() + 11.0, shown.cy(), sec.title(), pal.text, shown.w - 60.0);
             // the chevron promises sub-entries: only where opening the section would list some
             let listed = if *sec == Sec::Theme { settings_theme::GROUP_NAMES.len() } else { settings_data::groups(*sec).len() };
             if !open && alone.is_some() && listed > 1 {
                 self.geo.chevrons += 1;
-                p.icon(glyph::RIGHT, 10.0, row.right() - 14.0, row.cy(), pal.faint);
+                p.icon(glyph::RIGHT, 10.0, shown.right() - 14.0, shown.cy(), pal.faint);
             }
             self.geo.rail.push((row, Hit::Section(i)));
             y = row.bottom() + gap;
@@ -1069,12 +1104,10 @@ impl SettingsPage {
                 for (g, name) in groups.iter().enumerate() {
                     let sub = Rect::new(row.x, y, row.w, sub_h);
                     let on = alone == Some(g);
-                    if on {
-                        p.rbox(sub, 6.0, pal.hover);
-                    } else if self.hover == Some(Hit::Sub(g)) {
-                        p.rbox(sub, 6.0, mix(pal.page, pal.hover, 0.6));
-                    }
-                    p.theme_text(Face::Ui, 12.5, sub.x + 37.0, sub.cy(), name, if on { ink.text0 } else { pal.muted }, sub.w - 44.0);
+                    let id = mdshared_ui::anim::Id::new(("Settings group", i, g));
+                    let _area = crate::theme_style::motion_area(sub.inset(-6.0), id);
+                    let shown = self.rail_face(p, pal, sub, Hit::Sub(g), id, on, pal.hover);
+                    p.theme_text(Face::Ui, 12.5, shown.x + 37.0, shown.cy(), name, if on { ink.text0 } else { pal.muted }, shown.w - 44.0);
                     self.geo.rail.push((sub, Hit::Sub(g)));
                     y = sub.bottom() + gap;
                 }
@@ -1095,6 +1128,24 @@ impl SettingsPage {
         p.theme_text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { ink.accent_text }, link.w);
     }
 
+    fn rail_face(&self, p: &mut Painter, pal: &Palette, row: Rect, hit: Hit, id: mdshared_ui::anim::Id, selected: bool, fill: Rgb) -> Rect {
+        let style = crate::theme_style::Style::current();
+        let selected = style.amount(id.with("selected"), selected);
+        let hovered = self.hover == Some(hit);
+        let pressed = self.armed.shows_pressed(&hit, self.hover.as_ref());
+        let radius = style.control_radius(6.0);
+        if self.high_contrast {
+            if selected > 0.0 || hovered { p.rbox(row, radius, if pressed { pal.press } else if hovered { pal.hover } else { fill }); }
+            crate::theme_style::button_face(p, id, row, row);
+            return row;
+        }
+        let pose = style.pose(id, hovered, pressed, false).unwrap_or_default();
+        if selected > 0.0 { p.rbox_a(pose.rect(row), radius, fill, selected); }
+        let shown = mdshared_ui::controls::surface::Surface { radius, ..Default::default() }.draw(p, pal, row, pose);
+        crate::theme_style::button_face(p, id, row, shown);
+        shown
+    }
+
     /// The names the rail lists under the open section.
     fn group_names(&mut self) -> Vec<String> {
         self.ensure(self.sec, None);
@@ -1109,6 +1160,9 @@ impl SettingsPage {
         if self.focus != Focus::Find {
             return;
         }
+        use crate::theme_style::{self, Style};
+        use mdshared_ui::anim::Id;
+        let id = Id::new("Find settings results");
         let find = self.geo.find;
         if self.hits.is_empty() {
             // something typed that names nothing says so, as the WinUI front end's list does
@@ -1118,25 +1172,34 @@ impl SettingsPage {
             let said = "No setting matches.";
             let w = (p.theme_measure(Face::Ui, 13.0, said) + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
             let card = Rect::new(find.x, find.bottom() + 4.0, w, 38.0);
-            p.shadow_with(card, 8.0, pal.dark, 0.35);
-            p.theme_frame(card, 8.0, pal.popup, pal.popup_line);
-            p.theme_text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
+            theme_style::panel(p, card.inset(-28.0), id, |p| {
+                theme_style::card(p, pal, card, 8.0, pal.popup, pal.popup_line);
+                p.theme_text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
+            });
             self.geo.no_match = true;
             return;
         }
         let longest = self.hits.iter().map(|h| p.theme_measure(Face::Ui, 13.0, &h.3)).fold(0.0, f32::max);
         let w = (longest + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
         let card = Rect::new(find.x, find.bottom() + 4.0, w, 8.0 + 30.0 * self.hits.len() as f32);
-        p.shadow_with(card, 8.0, pal.dark, 0.35);
-        p.theme_frame(card, 8.0, pal.popup, pal.popup_line);
-        for (i, hit) in self.hits.iter().enumerate() {
-            let row = Rect::new(card.x + 4.0, card.y + 4.0 + 30.0 * i as f32, card.w - 8.0, 30.0);
-            if i == self.pick || self.hover == Some(Hit::Result(i)) {
-                p.rbox(row, 5.0, if i == self.pick { pal.on } else { pal.hover });
+        theme_style::panel(p, card.inset(-28.0), id, |p| {
+            theme_style::card(p, pal, card, 8.0, pal.popup, pal.popup_line);
+            let style = Style::current();
+            for (i, hit) in self.hits.iter().enumerate() {
+                let row = Rect::new(card.x + 4.0, card.y + 4.0 + 30.0 * i as f32, card.w - 8.0, 30.0);
+                let target = Hit::Result(i);
+                let selected = i == self.pick;
+                let clip = p.clip(row);
+                style.table_row(p, pal, row, id.with((hit.0, hit.1, hit.2)), mdshared_ui::table::RowState {
+                    selected, hovered: self.hover == Some(target), pressed: self.armed.shows_pressed(&target, self.hover.as_ref()),
+                    high_contrast: self.high_contrast,
+                });
+                let text = if self.high_contrast && selected { pal.on_accent } else { ink.text0 };
+                p.theme_text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, text, row.w - 20.0);
+                p.restore(clip);
+                self.geo.results.push(row);
             }
-            p.theme_text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, ink.text0, row.w - 20.0);
-            self.geo.results.push(row);
-        }
+        });
     }
 
     // ---- the forms an event goes to --------------------------------------------------------
@@ -2385,6 +2448,155 @@ mod tests {
     fn open(r: &mut Rig, sec: Sec) {
         r.page.open(Sec::ALL.iter().position(|s| *s == sec).unwrap());
         r.draw();
+    }
+
+    #[test]
+    fn acrylic_motion_dropdown_preserves_the_displayed_form_on_its_first_frame() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock, Snapshot};
+        use mdshared_ui::frost::{Key, MARK, mark};
+        use std::time::Duration;
+
+        let mut r = Rig::new((1100.0, 710.0), 1.0, false);
+        assert!(r.page.draft.pick_look("backdrop", 2));
+        assert!(r.page.draft.pick_look("motion", 1));
+        let style = r.page.theme_style();
+        if !style.moves() { return; }
+        r.page.open(crate::settings_host::section_index(Sec::Theme));
+        r.page.pick_group(3);
+
+        let page = crate::page::Page::new(false, false, &Settings::default(), false);
+        let view = crate::page::View { w: r.size.0, h: r.size.1, active: true, maximized: false, caret_on: false, bar_active: false };
+        let window = Rect::new(0.0, 0.0, view.w, view.h);
+        let ground = page.pal.page;
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        style.apply_motion_policy(&mut anim);
+        anim.set_max_step(Duration::from_secs(1));
+        let mut bmp = mdshared_text::Bitmap::new(view.w as u32, view.h as u32);
+        let mut draw = |r: &mut Rig, ms| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
+            p.set_frost_key(Some(Key::new(ground, 64)));
+            crate::settings_host::paint_with_background(&page, &mut r.page, &mut p, &view, Some(&mut anim), |p| {
+                p.fill(window, ground);
+                let rect = p.dev_rect(window);
+                mark(p.bmp, rect);
+            });
+            anim.end_frame();
+            bmp.clone()
+        };
+        let closed = draw(&mut r, 0);
+        assert!(r.page.open_dropdown("motion"));
+        let first = draw(&mut r, 1);
+        let bounds = r.page.find_shown(|b| b.root_dropdown_bounds()).expect("Motion's dropdown was placed");
+        let bounds = crate::within(bounds, window);
+        let (x0, y0, x1, y1) = (bounds.x.round() as i32, bounds.y.round() as i32, bounds.right().round() as i32, bounds.bottom().round() as i32);
+        let take = |bmp| Snapshot::take(bmp, x0, y0, x1, y1);
+        assert!((y0..y1).any(|y| (x0..x1).any(|x| closed.pixels[(y as usize * closed.width as usize + x as usize) * 4 + 3] != MARK)),
+            "the menu's footprint covers painted form pixels");
+        assert!(take(&first) == take(&closed), "the first frame preserves the form under the dropdown");
+        let middle = draw(&mut r, 85);
+        let settled = draw(&mut r, 341);
+        assert!(take(&middle) != take(&first) && take(&middle) != take(&settled), "the menu fades over the retained form");
+    }
+
+    #[test]
+    fn settings_heading_shows_the_new_section_on_its_first_frame() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+        use std::time::Duration;
+
+        let mut r = Rig::new((1100.0, 710.0), 1.0, false);
+        assert!(r.page.draft.pick_look("motion", 1));
+        let style = r.page.theme_style();
+        if style.motion == mdshared_ui::controls::surface::MotionStyle::None { return; }
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        style.apply_motion_policy(&mut anim);
+        anim.set_max_step(Duration::from_secs(1));
+        let mut bmp = mdshared_text::Bitmap::new(1100, 710);
+        let area = r.area();
+        let (_, head, _, _, _) = SettingsPage::lay(area);
+        let mut draw = |r: &mut Rig, ms, name| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
+            r.page.draw_animated(&mut p, area, false, Some(&mut anim), |_| {});
+            anim.end_frame();
+            if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
+                bmp.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
+            }
+            bmp.clone()
+        };
+        r.page.open(crate::settings_host::section_index(Sec::Theme));
+        let theme = draw(&mut r, 0, "settings-theme-before.png");
+        r.page.open(crate::settings_host::section_index(Sec::Scanning));
+        let first = draw(&mut r, 1, "settings-scanning-first.png");
+        let middle = draw(&mut r, 61, "settings-scanning-60ms.png");
+        let scanning = draw(&mut r, 221, "settings-scanning-settled.png");
+        let [red, green, blue] = r.page.palette().page;
+        let ground = [blue, green, red];
+        let mut changed = 0;
+        for y in head.y as usize..head.bottom() as usize {
+            for x in head.x as usize..head.right() as usize {
+                let at = (y * first.width as usize + x) * 4;
+                for (channel, bg) in ground.into_iter().enumerate() {
+                    let i = at + channel;
+                    let target = f32::from(scanning.pixels[i]);
+                    let expected = f32::from(bg) + (target - f32::from(bg)) * 0.64;
+                    assert!((f32::from(first.pixels[i]) - expected).abs() <= 2.0, "heading pixel {x},{y}");
+                    changed += usize::from(first.pixels[i] != theme.pixels[i]);
+                }
+            }
+        }
+        assert!(changed > 0);
+        assert!(middle.pixels != first.pixels && middle.pixels != scanning.pixels);
+    }
+
+    #[test]
+    fn settings_remove_accepts_click_and_enter_on_the_first_frame_of_a_switch() {
+        use crate::tabs::KeepEdit;
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+        use std::time::Duration;
+
+        let run = |motion, keyboard| {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            assert!(r.page.draft.pick_look("motion", motion));
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            r.page.theme_style().apply_motion_policy(&mut anim);
+            let mut bmp = mdshared_text::Bitmap::new(1360, 860);
+            let area = r.area();
+            let path = "D:\\Photos";
+            for (ms, sec) in [(0, Sec::Cleaning), (1, Sec::Scanning), (2, Sec::Cleaning)] {
+                r.page.open(crate::settings_host::section_index(sec));
+                clock.set(Duration::from_millis(ms));
+                anim.begin_frame(clock.now());
+                let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
+                r.page.draw_animated(&mut p, area, false, Some(&mut anim), |_| {});
+                anim.end_frame();
+                if ms == 0 && keyboard {
+                    let focused = r.page.find_shown(|b| {
+                        let id = b.slots.iter().position(|s| *s == Slot::KeepItem(path.into()))? as u32 + 1;
+                        b.form.focus_row(id);
+                        Some(())
+                    });
+                    assert!(focused.is_some());
+                }
+            }
+            let at = keep_remove_button(&mut r.page, path).expect("Remove is on the first frame");
+            let outcome = if keyboard {
+                r.page.key_press(&mdshared_ui::host::KeyPress { name: Some(KeyName::Enter),
+                    mods: Mods::default(), text: None, repeat: false })
+            } else {
+                press_at(&mut r, at, 1)
+            };
+            assert_eq!(outcome, Outcome::Keep(KeepEdit::Remove(path.into())));
+            at
+        };
+        for keyboard in [false, true] {
+            assert_eq!(run(1, keyboard), run(2, keyboard), "Lively and None use the same hit rectangle");
+        }
     }
 
     /// History on disk's row as the form has it: the button's words (empty while a worker runs:
@@ -4405,6 +4617,20 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(r.page.asking().is_none());
+    }
+
+    #[test]
+    fn put_back_paints_instantly() {
+        let mut r = backups_rig(6, 1.0, true);
+        r.page.ask_put_back(0, None);
+        let area = r.area();
+        let (pal, _) = r.page.colors();
+        crate::theme_style::tests::assert_instant_card("put-back-first", (r.size.0 as u32, r.size.1 as u32), |p, _| {
+            r.page.draw_ask(p, &pal, area);
+            let g = &r.page.geo;
+            assert!(g.ask_yes.w > 0.0 && g.ask_card.contains(g.ask_yes.cx(), g.ask_yes.cy()));
+            (g.ask_card, g.ask_yes, g.ask_no)
+        });
     }
 
     /// The keys, as 1.0.16's question takes them: No has the keyboard, Enter on it and Esc say

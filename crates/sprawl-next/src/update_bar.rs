@@ -220,6 +220,7 @@ impl UpdateBar {
         let visible = notes_h.min(NOTES_MAX).min(room);
         let height = fixed + visible;
         let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
+        crate::theme_style::input_layer(card);
         self.rect = card;
         p.shadow(card, 8.0, pal.dark);
         p.theme_frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });
@@ -248,13 +249,30 @@ impl UpdateBar {
             let r = Rect::new(bx, y, w, BUTTON_H);
             self.buttons[b as usize] = r;
             let hovered = self.hover == Some(b);
-            button::draw(p, pal, r, label, kind, button::Look {
+            button::draw_named(p, pal, r, label, kind, button::Look {
                 hovered,
                 pressed: hovered && self.armed.held() == Some(&b),
                 high_contrast,
                 ..button::Look::default()
-            });
+            }, crate::theme_style::hit_id(&b));
             bx += w + 8.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_restart_offer_paints_instantly() {
+        crate::theme_style::tests::assert_instant_card("update-restart-first", (900, 560), |p, window| {
+            let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
+            let mut bar = UpdateBar::new("2.1.1", "Sprawl 2.1.1 is ready".into(), "You have 2.1.0".into(), "Release notes".into(), String::new());
+            bar.paint(p, window, 40.0, 530.0, &pal, &ink, false);
+            let now = bar.button(Btn::Now);
+            assert!(now.w > 0.0 && bar.rect().contains(now.cx(), now.cy()));
+            (bar.rect(), bar.buttons)
+        });
     }
 }

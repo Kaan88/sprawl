@@ -60,14 +60,14 @@ impl Buttons {
             let width = button::width(p, label, kind);
             x -= width;
             let rect = Rect::new(x, at.y, width, at.h);
-            button::draw(p, &page.pal, rect, label, kind, button::Look {
+            button::draw_named(p, &page.pal, rect, label, kind, button::Look {
                 disabled: !enabled,
                 hovered: self.hover == Some(action),
                 pressed: self.hover == Some(action) && self.armed.held() == Some(&action),
                 focused: self.focus == Some(action),
                 high_contrast: page.high_contrast,
                 ..button::Look::default()
-            });
+            }, crate::theme_style::hit_id(&action));
             if enabled {
                 self.hits.push((rect, action));
             }
@@ -263,6 +263,7 @@ impl Wizard {
         let w = window.w.min(724.0) - 32.0;
         let h = (window.h - 48.0).min(610.0);
         let card = Rect::new(window.cx() - w / 2.0, window.cy() - h / 2.0, w, h);
+        crate::theme_style::input_layer(window);
         p.fill_a_over_chrome(window, rgb(if page.dark { 0x000000 } else { 0x18263C }), 0.48);
         p.shadow(card, 10.0, page.dark);
         p.theme_frame(card, 10.0, page.pal.popup, page.pal.line);
@@ -287,7 +288,7 @@ impl Wizard {
             labels.push((Action::Next, next));
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
-        self.rows.draw(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none());
+        self.rows.draw_animated(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none(), mdshared_ui::anim::Id::new("Setup form"));
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -322,6 +323,7 @@ impl Offer {
 
     pub(crate) fn paint(&mut self, p: &mut Painter, page: &Page, view: &View) {
         let card = self.card_rect(view.w, view.h);
+        crate::theme_style::input_layer(card);
         self.card = card;
         p.shadow(card, 8.0, page.dark);
         p.theme_frame(card, 8.0, page.pal.popup, page.pal.line);
@@ -683,6 +685,29 @@ mod tests {
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         wizard.paint(&mut painter, page, &VIEW);
+    }
+
+    #[test]
+    fn setup_offer_and_wizard_confirmations_paint_instantly() {
+        use crate::theme_style::tests::assert_instant_card;
+
+        let next = window(Settings::default());
+        assert_instant_card("setup-offer-first", (900, 560), |p, _| {
+            let mut offer = Offer::default();
+            offer.paint(p, &next.page, &VIEW);
+            assert!(offer.buttons.hits.iter().any(|(_, action)| *action == Action::Next));
+            (offer.card, offer.buttons.hits)
+        });
+        for (name, step) in [("setup-wizard-first", 0), ("setup-wizard-confirm-first", WIZARD.len() - 1)] {
+            assert_instant_card(name, (900, 560), |p, _| {
+                let mut wizard = Wizard::new(Draft::for_setup(Settings::default(), Env::default(), Store::Never));
+                wizard.step = step;
+                wizard.rebuild();
+                wizard.paint(p, &next.page, &VIEW);
+                assert!(wizard.buttons.hits.iter().any(|(_, action)| *action == Action::Next));
+                wizard.buttons.hits
+            });
+        }
     }
 
     #[test]

@@ -140,6 +140,15 @@ pub struct Built {
     paragraphs: Vec<Paragraph>,
     form_style: Style,
     group_help: Vec<(String, String)>,
+    drawn_at: Rect,
+    root_dropdown: Option<RootDropdown>,
+}
+
+struct RootDropdown {
+    row: u32,
+    bounds: Rect,
+    scale: f32,
+    under: Option<mdshared_text::Bitmap>,
 }
 
 impl Built {
@@ -850,13 +859,53 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
         style.dropdown_width = Some(212.0);
     }
     form = form.style(style);
-    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, paragraphs: Vec::new(), form_style: style, group_help };
+    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, paragraphs: Vec::new(), form_style: style, group_help, drawn_at: Rect::default(), root_dropdown: None };
     b.apply();
     b.unfocus();
     b
 }
 
 impl Built {
+    #[cfg(test)]
+    pub(super) fn root_dropdown_bounds(&self) -> Option<Rect> {
+        self.root_dropdown.as_ref().map(|root| root.bounds)
+    }
+
+    /// The toolkit paints a flat form's root menu in its form pass. Capture the previously
+    /// presented backing at the menu's normal placement, before clearing the Settings page.
+    pub(crate) fn prepare_dropdown(&mut self, p: &mut Painter) {
+        use mdshared_ui::menu::{Item, Menu};
+
+        let row = self.form.popup_open().then(|| self.form.focus_id()).flatten();
+        let Some((i, Row::Choice { id, options, value, .. })) = self.form.rows().iter().enumerate()
+            .find(|(_, setting)| row.is_some() && setting.id() == row)
+        else {
+            self.root_dropdown = None;
+            return;
+        };
+        if self.drawn_at.w <= 0.0 { return; }
+        let (id, options, value) = (*id, options.clone(), *value);
+        self.form.layout(p, self.drawn_at);
+        if self.form.is_segmented(i) { return; }
+        let control = self.form.control_rect(i);
+        let items = options.into_iter().enumerate().map(|(i, label)| Item::new(i, label).checked(i == value)).collect();
+        let mut menu = Menu::new(items, control.right(), control.bottom() + 4.0, true);
+        menu.place_in(p, self.drawn_at);
+        let bounds = menu.drawn_bounds();
+        if self.root_dropdown.as_ref().is_some_and(|root| root.row == id) {
+            if let Some(root) = self.root_dropdown.as_mut() {
+                if root.bounds != bounds || root.scale != p.scale {
+                    root.under = None;
+                    root.bounds = bounds;
+                    root.scale = p.scale;
+                }
+            }
+        } else {
+            let under = crate::theme_style::Style::current().moves().then(|| p.bmp.clone());
+            self.root_dropdown = Some(RootDropdown { row: id, bounds, scale: p.scale, under });
+        }
+    }
+
     /// The pinned toolkit has single-line notes. Use inert rows to reserve room for the
     /// wrapped paragraph while the form keeps the interactive rows and their IDs.
     pub fn layout(&mut self, p: &mut Painter, pal: &Palette, r: Rect) {
@@ -901,14 +950,36 @@ impl Built {
         }
     }
 
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool) {
-        self.draw_animated(p, pal, r, caret_on, None);
-    }
+    pub fn draw_animated(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool, id: mdshared_ui::anim::Id) {
+        use crate::theme_style::{self, Style as ThemeStyle};
 
-    pub fn draw_animated(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool, mut anim: Option<(&mut mdshared_ui::anim::Animator, mdshared_ui::anim::Id)>) {
         self.layout(p, pal, r);
-        self.form.draw(p, pal, r, caret_on);
-        let style = crate::theme_style::Style::current();
+        let style = ThemeStyle::current();
+        let entrance = id.with("root dropdown");
+        let mut blend = None;
+        if let Some(root) = &mut self.root_dropdown {
+            theme_style::input_layer(root.bounds);
+            if let Some(under) = &root.under {
+                if self.drawn_at == r && under.width == p.bmp.width && under.height == p.bmp.height && p.origin() == (0, 0) {
+                    let _area = theme_style::motion_area(root.bounds, entrance);
+                    let opacity = style.entrance(entrance, true);
+                    if opacity < 1.0 {
+                        let outer = p.clip(root.bounds);
+                        let (x0, y0, x1, y1) = p.clip(root.bounds);
+                        p.restore(outer);
+                        blend = Some((mdshared_ui::anim::Snapshot::take(under, x0, y0, x1, y1), opacity));
+                    }
+                }
+                if blend.is_none() { root.under = None; }
+            }
+        } else {
+            style.entrance(entrance, false);
+        }
+        self.drawn_at = r;
+        style.draw_form(&mut self.form, p, pal, r, caret_on, id);
+        if let Some((under, opacity)) = blend {
+            p.fade(&under, opacity);
+        }
         if self.form.popup_open() { return; }
         let card = self.form_style.card_fill.unwrap_or(if pal.dark { pal.bar } else { pal.field });
         let clip = p.clip(r);
@@ -926,21 +997,23 @@ impl Built {
         }
         if style.filled_switches() {
             // The form keeps the switch's hit rectangle, focus and input.
-            self.draw_filled_switches(p, pal, r, card, anim.as_mut());
+            self.draw_filled_switches(p, pal, r, card, id);
         }
         p.restore(clip);
     }
 
-    fn draw_filled_switches(&self, p: &mut Painter, pal: &Palette, r: Rect, card: mdshared_ui::gfx::Rgb, mut anim: Option<&mut (&mut mdshared_ui::anim::Animator, mdshared_ui::anim::Id)>) {
+    fn draw_filled_switches(&self, p: &mut Painter, pal: &Palette, r: Rect, card: mdshared_ui::gfx::Rgb, base: mdshared_ui::anim::Id) {
         let style = crate::theme_style::Style::current();
         for (i, row) in self.form.rows().iter().enumerate() {
             let Row::Toggle { id, value, .. } = row else { continue };
             if self.slot(*id).is_none_or(|slot| matches!(slot, Slot::Plain)) || self.form.disabled_reason(*id).is_some() { continue; }
             let control = self.form.control_rect(i);
             if control.w <= 0.0 || control.bottom() <= r.y || control.y >= r.bottom() { continue; }
+            let id = base.with(*id);
+            let _area = crate::theme_style::motion_area(control.inset(-4.0), id);
             p.fill(control, card);
-            let anim = anim.as_mut().map(|(a, base)| (&mut **a, base.with(*id)));
-            style.draw_switch(p, pal, control, *value, mdshared_ui::toggle::Look::default(), anim);
+            crate::theme_style::with_anim(|anim| style.draw_switch(
+                p, pal, control, *value, mdshared_ui::toggle::Look::default(), anim.map(|a| (a, id))));
         }
     }
 
@@ -1159,6 +1232,55 @@ mod tests {
     use super::*;
     use crate::settings_data::{Env, Store};
     use sprawl_shell::settings::Settings;
+
+    #[test]
+    fn lively_root_dropdown_fades_in_place_above_its_form() {
+        use mdshared_ui::anim::{Animator, Clock, Id, ManualClock, Snapshot};
+        use mdshared_ui::{gfx::Gfx, keys::{KeyName, Mods}, theme::LIGHT};
+        use std::time::Duration;
+
+        let d = Draft::new(Settings::default(), Env::demo(), Store::Never);
+        let mut b = build_theme(&d, 3);
+        let id = b.look_id("motion").expect("Feel contains Motion");
+        let window = Rect::new(0.0, 0.0, 840.0, 600.0);
+        let body = window.inset(18.0);
+        let mut bmp = mdshared_text::Bitmap::new(840, 600);
+        let mut gfx = Gfx::new();
+        let mut picks = sprawl_shell::theme_options::Picks::default();
+        assert!(picks.set("motion", "lively"));
+        let style = crate::theme_style::Style::from_picks(&picks, false, false);
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        style.apply_motion_policy(&mut anim);
+        anim.set_max_step(Duration::from_secs(1));
+        let _style = style.scope();
+        b.form.focus_row(id);
+        let mut frame = |b: &mut Built, ms| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            {
+                let _motion = crate::theme_style::motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                b.prepare_dropdown(&mut p);
+                p.fill(window, LIGHT.page);
+                b.draw_animated(&mut p, &LIGHT, body, false, Id::new("test Feel"));
+            }
+            anim.end_frame();
+            bmp.clone()
+        };
+        let closed = frame(&mut b, 0);
+        b.form.key(&KeyName::Enter, Mods::default(), None);
+        assert!(b.form.popup_open());
+        let first = frame(&mut b, 1);
+        let r = b.root_dropdown.as_ref().unwrap().bounds;
+        let take = |bmp: &mdshared_text::Bitmap| Snapshot::take(bmp, r.x.round() as i32, r.y.round() as i32,
+            r.right().round() as i32, r.bottom().round() as i32);
+        let mid = frame(&mut b, 90);
+        let settled = frame(&mut b, 341);
+        assert!(take(&closed) == take(&first), "opening starts over the last painted backing");
+        assert!(take(&mid) != take(&first) && take(&mid) != take(&settled), "the menu's full frame fades, including its shadow");
+        assert_eq!(b.root_dropdown.as_ref().unwrap().bounds, r);
+    }
 
     /// Section `sec`'s form as the page shows it: built, and its disabled marks put on.
     fn section(env: Env, sec: Sec) -> Built {
