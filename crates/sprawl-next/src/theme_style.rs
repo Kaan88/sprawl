@@ -1,7 +1,6 @@
 //! Resolve saved Theme picks into the toolkit's drawing styles.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mdshared_app::backdrop::Backdrop;
@@ -9,6 +8,7 @@ use mdshared_ui::anim::{Animator, Easing, Id, Motion, Snapshot};
 use mdshared_ui::check::{TickShape, TickStyle, TickWell};
 use mdshared_ui::controls::{ChoiceLook, surface::{Depth, Finish, MotionStyle, PressStyle, State, Surface}};
 use mdshared_ui::gfx::{Along, Face, Painter, Rect, Rgb, mix, rgb};
+use mdshared_ui::host::{Button, Event};
 use mdshared_ui::segments::{TabShape, TabStyle};
 use mdshared_ui::theme::Palette;
 use sprawl_shell::theme_options::Picks;
@@ -157,7 +157,7 @@ thread_local! {
 struct MotionFrame {
     bounds: Vec<(Id, Rect)>,
     retry: Vec<Rect>,
-    faces: Vec<(Id, Rect, Rect)>,
+    faces: Vec<HitFace>,
     layers: Vec<(Rect, usize)>,
 }
 
@@ -165,9 +165,31 @@ struct MotionFrame {
 pub(crate) struct MotionRedraw {
     pending: Vec<(Id, Rect, Instant)>,
     retry: Vec<Rect>,
-    faces: Vec<(Id, Rect, Rect)>,
+    issued: Vec<Rect>,
+    faces: Vec<HitFace>,
     layers: Vec<(Rect, usize)>,
-    press: Option<(mdshared_ui::host::Button, Rect, Rect)>,
+    press: Option<(Button, Id, Rect, Rect)>,
+}
+
+struct HitFace {
+    id: Id,
+    rest: Rect,
+    lifted: Vec<Rect>,
+}
+
+fn outside(rect: Rect, damage: Rect) -> impl Iterator<Item = Rect> {
+    let cut = crate::within(rect, damage);
+    let pieces = if cut.w > 0.0 && cut.h > 0.0 {
+        [
+            Rect::new(rect.x, rect.y, rect.w, cut.y - rect.y),
+            Rect::new(rect.x, cut.bottom(), rect.w, rect.bottom() - cut.bottom()),
+            Rect::new(rect.x, cut.y, cut.x - rect.x, cut.h),
+            Rect::new(cut.right(), cut.y, rect.right() - cut.right(), cut.h),
+        ]
+    } else {
+        [rect, Rect::default(), Rect::default(), Rect::default()]
+    };
+    pieces.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0)
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -184,7 +206,7 @@ impl MotionRedraw {
         MOTION_FRAME.set(Some(MotionFrame::default()));
     }
 
-    pub fn finish(&mut self, anim: &Animator, damage: Rect, now: Instant) -> Option<Instant> {
+    pub fn finish(&mut self, anim: &Animator, damage: Rect, window: Rect, now: Instant) -> Option<Instant> {
         let frame = MOTION_FRAME.take().expect("theme frame");
         let mut previous = std::mem::take(&mut self.pending);
         for &(id, deadline) in anim.group_deadlines() {
@@ -200,15 +222,16 @@ impl MotionRedraw {
         self.retry.retain(|&r| !crate::holds(damage, r));
         self.retry.extend(frame.retry);
         self.retry.extend(previous.into_iter().filter_map(|(_, r, _)| (!crate::holds(damage, r)).then_some(r)));
+        self.issued = self.issued.drain(..).flat_map(|r| outside(crate::within(r, window), damage)).collect();
 
-        let rect_key = |r: Rect| [r.x, r.y, r.w, r.h].map(f32::to_bits);
-        let old_faces: HashMap<_, _> = self.faces.drain(..).filter(|&(_, rest, shown)| rest != shown)
-            .map(|(id, rest, shown)| (rect_key(rest), (id, shown))).collect();
-        self.faces = frame.faces.into_iter().map(|(id, rest, shown)| {
-            let shown = old_faces.get(&rect_key(rest)).filter(|&&(old, face)| {
-                old == id && !crate::holds(damage, union(face, shown))
-            }).map_or(shown, |&(_, face)| face);
-            (id, rest, shown)
+        let mut old_faces: Vec<_> = self.faces.drain(..).filter(|face| !face.lifted.is_empty()).collect();
+        self.faces = frame.faces.into_iter().map(|mut face| {
+            // Only the pixels outside this frame's damage can still show the old lift.
+            if let Some(old) = old_faces.iter().position(|old| old.id == face.id && old.rest == face.rest) {
+                let lifted = old_faces.swap_remove(old).lifted;
+                face.lifted.extend(lifted.into_iter().flat_map(|r| outside(r, damage)));
+            }
+            face
         }).collect();
         self.layers = frame.layers;
         self.deadline(now)
@@ -219,9 +242,16 @@ impl MotionRedraw {
     }
 
     pub fn intersects(&self, area: Rect) -> bool {
-        self.pending.iter().any(|&(_, r, _)| {
-            r.x < area.right() && r.right() > area.x && r.y < area.bottom() && r.bottom() > area.y
+        self.pending.iter().map(|&(_, r, _)| r).chain(self.issued.iter().copied()).any(|r| {
+            let overlap = crate::within(r, area);
+            overlap.w > 0.0 && overlap.h > 0.0
         })
+    }
+
+    pub fn mark_issued(&mut self, area: Rect) {
+        if !self.issued.contains(&area) {
+            self.issued.push(area);
+        }
     }
 
     pub fn due(&mut self, now: Instant) -> Vec<Rect> {
@@ -231,12 +261,12 @@ impl MotionRedraw {
             damage.push(r);
             false
         });
+        for &r in &damage { self.mark_issued(r); }
         damage
     }
 
     /// The nominal targets get first refusal, so a lift never steals an adjacent control's hit.
-    pub fn input(&mut self, mut event: mdshared_ui::host::Event) -> mdshared_ui::host::Event {
-        use mdshared_ui::host::Event;
+    pub fn input(&mut self, mut event: Event) -> Event {
         let (down, up) = match event {
             Event::Press { button, .. } => (Some(button), None),
             Event::Release { button, .. } => (None, Some(button)),
@@ -253,23 +283,24 @@ impl MotionRedraw {
         let first = self.layers.iter().rev().find(|(r, _)| r.contains(*x, *y)).map_or(0, |&(_, first)| first);
         let faces = &self.faces[first..];
         let covers = |rest: Rect, shown: Rect| {
-            *y < rest.y && *x >= rest.x && *x < rest.right() && shown.contains(*x, *y)
-                && !faces.iter().any(|&(_, other, _)| other.contains(*x, *y) && !crate::holds(other, rest))
+            shown.contains(*x, *y)
+                && !faces.iter().any(|other| other.rest.contains(*x, *y) && !crate::holds(other.rest, rest))
         };
-        let held = self.press.filter(|(button, rest, shown)| {
+        let held = self.press.filter(|(button, id, rest, shown)| {
             down.is_none() && up.is_none_or(|up| up == *button) && covers(*rest, *shown)
-                && faces.iter().any(|&(_, candidate, _)| candidate == *rest)
+                && faces.iter().any(|face| face.id == *id && face.rest == *rest)
         });
-        let target = held.map(|(_, rest, shown)| (rest, shown)).or_else(|| {
-            faces.iter().rev().find(|&&(_, rest, shown)| covers(rest, shown)).map(|&(_, rest, shown)| (rest, shown))
+        let target = held.map(|(_, id, rest, shown)| (id, rest, shown)).or_else(|| {
+            faces.iter().rev().find_map(|face| face.lifted.iter().copied()
+                .find(|&shown| covers(face.rest, shown)).map(|shown| (face.id, face.rest, shown)))
         });
         if let Some(button) = down {
-            self.press = target.map(|(rest, shown)| (button, rest, shown));
+            self.press = target.map(|(id, rest, shown)| (button, id, rest, shown));
         }
-        if self.press.is_some_and(|(button, _, _)| up == Some(button)) {
+        if self.press.is_some_and(|(button, ..)| up == Some(button)) {
             self.press = None;
         }
-        if let Some((rest, _)) = target {
+        if let Some((_, rest, _)) = target {
             *y = rest.y;
         }
         event
@@ -301,10 +332,22 @@ fn motion_retry(r: Rect) {
     MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame { frame.retry.push(r); });
 }
 
-pub(crate) fn button_face(p: &Painter, id: Id, rest: Rect, shown: Rect) {
+pub(crate) fn button_face(p: &mut Painter, id: Id, rest: Rect, shown: Rect) {
     if p.origin() != (0, 0) { return; }
     MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame {
-        frame.faces.push((id, rest, shown));
+        let mut lift = Vec::new();
+        if shown.y < rest.y {
+            let (x0, y0, x1, y1) = p.clip(shown);
+            p.restore((x0, y0, x1, y1));
+            let (left, top, right, bottom) = p.dev_rect(shown);
+            let scale = p.scale;
+            let x = (x0.max(left) as f32 / scale).max(rest.x);
+            let y = y0.max(top) as f32 / scale;
+            let right = (x1.min(right) as f32 / scale).min(rest.right());
+            let bottom = (y1.min(bottom) as f32 / scale).min(rest.y);
+            if right > x && bottom > y { lift.push(Rect::new(x, y, right - x, bottom - y)); }
+        }
+        frame.faces.push(HitFace { id, rest, lifted: lift });
     });
 }
 
@@ -346,6 +389,7 @@ pub(crate) struct Navigation<K> {
     shown: Option<K>,
     old: Option<Snapshot>,
     partial: Option<Snapshot>,
+    settling: bool,
     motion: Motion,
     distance: f32,
 }
@@ -357,9 +401,64 @@ pub(crate) enum NavigationFrame {
     Incoming { background: Snapshot, opacity: f32, clip: (i32, i32, i32, i32), origin: (i32, i32) },
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum NavigationInput {
+    Pass,
+    Ignore,
+    ClearHover,
+    Reveal { area: Rect, swallow: Option<Button> },
+}
+
+/// A page or overlay can change again before the button that revealed it comes up.
+#[derive(Default)]
+pub(crate) struct NavigationReleases(Vec<Button>);
+
+impl NavigationReleases {
+    pub fn swallow(&mut self, button: Button) {
+        if !self.0.contains(&button) { self.0.push(button); }
+    }
+
+    pub fn filter(&mut self, event: &Event) -> bool {
+        match *event {
+            // A button can still come up after a focus loss. A new press of that button
+            // starts a new sequence even if the old release never arrived.
+            Event::Release { button, .. } | Event::Press { button, .. } => {
+                let Some(index) = self.0.iter().position(|&held| held == button) else { return false };
+                self.0.swap_remove(index);
+                matches!(event, Event::Release { .. })
+            }
+            _ => false,
+        }
+    }
+}
+
 impl<K: Copy + Eq> Navigation<K> {
     pub fn new(id: &'static str) -> Self {
-        Self { id, shown: None, old: None, partial: None, motion: Motion::SNAP, distance: 0.0 }
+        Self { id, shown: None, old: None, partial: None, settling: false, motion: Motion::SNAP, distance: 0.0 }
+    }
+
+    pub fn awaiting_page(&self, destination: K) -> bool {
+        self.shown.is_some_and(|old| old != destination)
+    }
+
+    pub fn input(&mut self, event: &Event, area: Rect, pointer: (f32, f32), destination: K, style: Style) -> NavigationInput {
+        use NavigationInput::*;
+        if area.w <= 0.0 || area.h <= 0.0 || style.motion == MotionStyle::None || style.high_contrast
+            || !(self.settling || self.old.is_some() || self.awaiting_page(destination))
+        {
+            return Pass;
+        }
+        let swallow = match *event {
+            Event::Press { x, y, button, .. } if area.contains(x, y) => Some(button),
+            Event::Key(_) | Event::MenuKey { .. } | Event::Text(_) | Event::Preedit(_) => None,
+            Event::PointerMove { x, y } if area.contains(x, y) => return ClearHover,
+            Event::Release { x, y, .. } if area.contains(x, y) => return Ignore,
+            Event::Wheel { .. } if area.contains(pointer.0, pointer.1) => return Ignore,
+            _ => return Pass,
+        };
+        self.old = None;
+        self.settling = true;
+        Reveal { area, swallow }
     }
 
     /// Capture the outgoing pixels before clearing or painting the new background.
@@ -370,14 +469,17 @@ impl<K: Copy + Eq> Navigation<K> {
         let changed = self.shown.replace(shown).is_some_and(|old| old != shown);
         self.partial = None;
         with_anim(|anim| {
-            let Some(anim) = anim else { self.old = None; return };
-            if style.motion == MotionStyle::None || style.high_contrast || !anim.animates() {
+            let Some(anim) = anim else { self.old = None; self.settling = false; return };
+            if r.w <= 0.0 || r.h <= 0.0 || style.motion == MotionStyle::None || style.high_contrast || !anim.animates() {
                 self.old = None;
+                self.settling = false;
                 anim.forget(self.id);
                 return;
             }
             let rect = p.dev_rect(r);
-            if changed {
+            if self.settling {
+                anim.forget(self.id);
+            } else if changed {
                 let (x0, y0, x1, y1) = rect;
                 self.old = Some(Snapshot::take(p.bmp, x0, y0, x1, y1));
                 self.motion = Motion::tween(style.duration(), Easing::Linear);
@@ -388,7 +490,7 @@ impl<K: Copy + Eq> Navigation<K> {
                 self.old = None;
                 anim.forget(self.id);
             }
-            if self.old.is_some() {
+            if self.settling || self.old.is_some() {
                 let clip = p.clip(r);
                 let covered = p.clip(r);
                 p.restore(clip);
@@ -397,6 +499,8 @@ impl<K: Copy + Eq> Navigation<K> {
                     self.partial = Some(p.snapshot(r));
                     anim.keep(self.id);
                     motion_retry(r);
+                } else {
+                    self.settling = false;
                 }
             }
         });
@@ -1346,15 +1450,20 @@ pub(crate) mod tests {
                     button::Kind::Primary, button::Look { hovered, ..Default::default() }, id);
             }
             anim.end_frame();
-            redraw.finish(&anim, damage, clock.now())
+            redraw.finish(&anim, damage, window, clock.now())
         };
         assert_eq!(frame(&mut redraw, 0, false, window), None);
         let due = frame(&mut redraw, 1, true, window).expect("hover animates");
         assert_eq!(frame(&mut redraw, 5, true, map), Some(due), "map paint must not postpone the button");
         assert_eq!(redraw.due(due), [area]);
+        assert!(redraw.intersects(area), "the glass check sees damage issued by the timer");
+        assert!(!redraw.intersects(map));
         assert!(frame(&mut redraw, 30, true, area).is_some());
         assert_eq!(frame(&mut redraw, 340, true, map), Some(start + Duration::from_millis(340)));
         assert_eq!(redraw.due(start + Duration::from_millis(340)), [area]);
+        assert!(redraw.intersects(area), "the last animation frame also invalidates glass");
+        assert_eq!(frame(&mut redraw, 341, true, area), None);
+        assert!(!redraw.intersects(area));
     }
 
     #[test]
@@ -1366,9 +1475,9 @@ pub(crate) mod tests {
         let style = style("lively", "liftsink", "flat", false);
         let shown = style.styled_press().pose(State::Hovered, style.motion, true).rect(rename);
         let mut input = MotionRedraw { faces: vec![
-            (Id::new("Rename"), rename, shown),
-            (Id::new("Cancel"), cancel, cancel),
-            (Id::new("Above"), upper, upper),
+            HitFace { id: Id::new("Rename"), rest: rename, lifted: vec![Rect::new(rename.x, shown.y, rename.w, rename.y - shown.y)] },
+            HitFace { id: Id::new("Cancel"), rest: cancel, lifted: vec![] },
+            HitFace { id: Id::new("Above"), rest: upper, lifted: vec![] },
         ], ..Default::default() };
         let press = |x, y| Event::Press { x, y, button: Button::Left, clicks: 1 };
         let point = |event| match event {
@@ -1377,9 +1486,117 @@ pub(crate) mod tests {
         };
         assert_eq!(point(input.input(press(rename.cx(), 38.5))), (rename.cx(), 38.5), "the upper control owns its nominal hit");
         assert_eq!(point(input.input(press(rename.cx(), 39.5))), (rename.cx(), rename.y));
-        input.faces[0].2 = style.styled_press().pose(State::Pressed, style.motion, true).rect(rename);
+        input.faces[0].lifted.clear();
         assert_eq!(point(input.input(Event::Release { x: rename.cx(), y: 39.5, button: Button::Left })), (rename.cx(), rename.y));
         assert_eq!(point(input.input(press(cancel.x, cancel.y))), (cancel.x, cancel.y));
+    }
+
+    #[test]
+    fn lifted_target_uses_the_paint_clip_and_keeps_only_unrepainted_pixels() {
+        let window = Rect::new(0.0, 0.0, 120.0, 100.0);
+        let stop = Rect::new(24.0, 40.0, 72.0, 28.0);
+        let raised = Rect::new(stop.x, stop.y - 2.0, stop.w, stop.h);
+        let left = Rect::new(0.0, 0.0, stop.cx(), window.h);
+        let mut bmp = Bitmap::new(120, 100);
+        let mut gfx = Gfx::new();
+        let mut input = MotionRedraw::default();
+        let mut paint = |input: &mut MotionRedraw, damage, clip| {
+            input.begin();
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.clip(damage);
+            p.clip(clip);
+            button_face(&mut p, Id::new("Stop"), stop, raised);
+            input.finish(&Animator::new(), damage, window, Instant::now());
+        };
+        let hover = |input: &mut MotionRedraw, x| input.input(Event::PointerMove { x, y: 39.0 });
+        paint(&mut input, window, stop);
+        assert_eq!(hover(&mut input, 50.0), Event::PointerMove { x: 50.0, y: 39.0 });
+        paint(&mut input, window, window);
+        assert_eq!(hover(&mut input, 50.0), Event::PointerMove { x: 50.0, y: 40.0 });
+        paint(&mut input, left, stop);
+        assert_eq!(hover(&mut input, 50.0), Event::PointerMove { x: 50.0, y: 39.0 });
+        assert_eq!(hover(&mut input, 70.0), Event::PointerMove { x: 70.0, y: 40.0 });
+    }
+
+    #[test]
+    fn navigation_ignores_hover_and_wheel_and_a_click_reveals_without_acting() {
+        let light = style("lively", "liftsink", "flat", false);
+        let area = Rect::new(20.0, 20.0, 100.0, 80.0);
+        let point = (30.0, 40.0);
+        let mut nav = Navigation::new("pointer navigation");
+        nav.shown = Some(0);
+        let hover = Event::PointerMove { x: point.0, y: point.1 };
+        let wheel = Event::Wheel { dx: 0.0, dy: -120.0, precise: false };
+        let press = Event::Press { x: point.0, y: point.1, button: Button::Left, clicks: 1 };
+        let release = Event::Release { x: 0.0, y: 0.0, button: Button::Left };
+        assert_eq!(nav.input(&hover, area, point, 1, light), NavigationInput::ClearHover);
+        assert_eq!(nav.input(&wheel, area, point, 1, light), NavigationInput::Ignore);
+        assert_eq!(nav.input(&wheel, area, (0.0, 0.0), 1, light), NavigationInput::Pass);
+        assert_eq!(nav.input(&press, area, point, 1, light), NavigationInput::Reveal { area, swallow: Some(Button::Left) });
+        let mut releases = NavigationReleases::default();
+        releases.swallow(Button::Left);
+        assert!(!releases.filter(&Event::Release { x: point.0, y: point.1, button: Button::Right }));
+        assert!(!releases.filter(&Event::PressLost { button: Button::Left }));
+        assert!(releases.filter(&release), "the matching release is consumed even outside the page");
+        assert!(!releases.filter(&release));
+        releases.swallow(Button::Left);
+        assert!(!releases.filter(&press));
+        assert!(!releases.filter(&release), "a new press owns its own release");
+        assert!(nav.settling);
+    }
+
+    #[test]
+    fn navigation_key_keeps_its_payload_and_the_next_frame_shows_the_page_at_rest() {
+        use mdshared_ui::host::KeyPress;
+        use mdshared_ui::keys::KeyName;
+        let lively = style("lively", "liftsink", "flat", false);
+        let none = style("none", "liftsink", "flat", false);
+        let area = Rect::new(0.0, 0.0, 100.0, 80.0);
+        let pointer = (40.0, 40.0);
+        let key = Event::Key(KeyPress { name: Some(KeyName::Char('a')), mods: Default::default(), text: Some("a".into()), repeat: false });
+        let mut nav = Navigation::new("key navigation");
+        let mut bmp = Bitmap::new(100, 80);
+        let mut gfx = Gfx::new();
+        let mut anim = Animator::new();
+        anim.set_policy(Policy::Always);
+        let clock = ManualClock::new();
+        let mut draw = |nav: &mut Navigation<usize>, page, ms| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            let frame = {
+                let _scope = motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                nav.paint_background(&mut p, area, page, lively, |p| p.fill(area, LIGHT.page));
+                let frame = nav.begin_content(&mut p, area);
+                let stage = match frame {
+                    NavigationFrame::Plain => "rest",
+                    NavigationFrame::Outgoing { .. } => "outgoing",
+                    _ => "other",
+                };
+                nav.finish_content(&mut p, frame);
+                stage
+            };
+            anim.end_frame();
+            frame
+        };
+        assert_eq!(draw(&mut nav, 0, 0), "rest");
+        assert_eq!(nav.input(&key, area, pointer, 1, none), NavigationInput::Pass);
+        assert_eq!(draw(&mut nav, 1, 1), "outgoing");
+        let hover = Event::PointerMove { x: pointer.0, y: pointer.1 };
+        assert_eq!(nav.input(&hover, area, pointer, 1, lively), NavigationInput::ClearHover);
+        let deliver = match nav.input(&key, area, pointer, 1, lively) {
+            NavigationInput::Reveal { area: reveal, swallow: None } if reveal == area => &key,
+            decision => panic!("key must be delivered after revealing the page: {decision:?}"),
+        };
+        assert!(matches!(deliver, Event::Key(k) if k.text.as_deref() == Some("a")));
+        assert_eq!(draw(&mut nav, 1, 2), "rest");
+        assert_eq!(nav.input(&key, area, pointer, 1, lively), NavigationInput::Pass);
+        assert_eq!(nav.input(&hover, area, pointer, 1, lively), NavigationInput::Pass);
+        assert_eq!(draw(&mut nav, 2, 3), "outgoing");
+        let click = Event::Press { x: pointer.0, y: pointer.1, button: Button::Left, clicks: 1 };
+        assert_eq!(nav.input(&click, area, pointer, 2, lively), NavigationInput::Reveal { area, swallow: Some(Button::Left) });
+        assert_eq!(draw(&mut nav, 2, 4), "rest");
+        assert_eq!(nav.input(&click, area, pointer, 2, lively), NavigationInput::Pass);
     }
 
     /// A fresh animator on each paint makes this check sensitive to entrance travel and opacity.

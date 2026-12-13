@@ -28,6 +28,7 @@ use std::collections::HashMap;
 
 use crate::theme_style::button::{self, Kind};
 use crate::theme_style::field::{self, FramedField};
+use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use std::time::Instant;
@@ -775,29 +776,20 @@ impl SettingsPage {
         crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced())
     }
 
-    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>,
-        background: impl FnOnce(&mut Painter),
-    ) {
-        let (pal, ink) = self.colors();
-        let theme = self.theme_style();
-        let _theme = theme.scope();
-        let _motion = crate::theme_style::motion_scope(anim);
-        let (rail, head, body, foot, main) = Self::lay(area);
-        self.geo = Geometry { area, body, ..Geometry::default() };
-
+    fn layout_content(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
         // the groups first, so that the header and the rail know what is shown
         let previous = self.shown;
         self.ensure(self.sec, None);
         let sec = self.sec;
         if self.is_theme() {
-            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, &pal, body));
+            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, pal, body));
             self.shown = Shown::Theme(wide);
         } else {
             self.shown = Shown::All;
             self.sync_shown();
             let all_fit = {
                 let b = self.built[sec].as_mut().expect("built");
-                b.layout(p, &pal, body);
+                b.layout(p, pal, body);
                 Self::fits(&b.form, body)
             };
             if !all_fit {
@@ -818,18 +810,65 @@ impl SettingsPage {
                 self.note = Some((format!("{}: {why}.", name_of(key)), false));
             }
         }
+    }
+
+    fn navigation_style(&mut self, mut theme: crate::theme_style::Style) -> crate::theme_style::Style {
+        let menu_open = self.find_shown(|b| b.form.popup_open().then_some(())).is_some();
+        if menu_open || matches!(self.section_of(), Sec::Data | Sec::History) {
+            theme.motion = mdshared_ui::controls::surface::MotionStyle::None;
+        }
+        theme
+    }
+
+    fn navigation_rect(area: Rect, head: Rect, body: Rect) -> Rect {
+        crate::within(Rect::new(head.x, head.y, head.w, body.bottom() - head.y), area)
+    }
+
+    pub(crate) fn navigation_input<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event, area: Rect,
+        pointer: (f32, f32),
+    ) -> crate::theme_style::NavigationInput {
+        use crate::theme_style::NavigationInput;
+        let (_, head, body, _, _) = Self::lay(area);
+        let theme = self.navigation_style(self.theme_style());
+        let group = match self.shown {
+            Shown::One(g) => Some(self.built[self.sec].as_ref().map_or(g, |b| self.group.min(b.headings.len().saturating_sub(1)))),
+            _ => self.one_group(),
+        };
+        let destination = (self.sec, group);
+        let awaiting = self.navigation.awaiting_page(destination);
+        let input = self.navigation.input(event, Self::navigation_rect(area, head, body), pointer, destination, theme);
+        if input == NavigationInput::ClearHover {
+            self.pointer = pointer;
+        }
+        if awaiting && matches!(input, NavigationInput::Reveal { swallow: None, .. }) {
+            // A key can arrive before the first frame, before the new form has been built.
+            let scale = cx.scale();
+            if let Some(gfx) = cx.gfx() {
+                let _theme = theme.scope();
+                let pal = self.palette();
+                let mut scratch = Bitmap::new(1, 1);
+                self.layout_content(&mut Painter::new(&mut scratch, gfx, scale), &pal, body);
+            }
+        }
+        input
+    }
+
+    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>,
+        background: impl FnOnce(&mut Painter),
+    ) {
+        let (pal, ink) = self.colors();
+        let theme = self.theme_style();
+        let _theme = theme.scope();
+        let _motion = crate::theme_style::motion_scope(anim);
+        let (rail, head, body, foot, main) = Self::lay(area);
+        self.geo = Geometry { area, body, ..Geometry::default() };
+        self.layout_content(p, &pal, body);
 
         // the main side: the header, the groups, the bar
-        let section = Rect::new(head.x, head.y, head.w, body.bottom() - head.y);
-        let mut menu_open = false;
-        self.each_shown(|b| {
-            b.prepare_dropdown(p);
-            menu_open |= b.form.popup_open();
-        });
-        let mut navigation_theme = theme;
-        if menu_open || matches!(self.section_of(), Sec::Data | Sec::History) {
-            navigation_theme.motion = mdshared_ui::controls::surface::MotionStyle::None;
-        }
+        let sec = self.sec;
+        let section = Self::navigation_rect(area, head, body);
+        self.each_shown(|b| b.prepare_dropdown(p));
+        let navigation_theme = self.navigation_style(theme);
         self.navigation.paint_background(p, section, (sec, self.one_group()), navigation_theme, background);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
         let navigation = self.navigation.begin_content(p, section);

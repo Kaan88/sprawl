@@ -591,6 +591,7 @@ struct Next {
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     theme_anim: mdshared_ui::anim::Animator,
     theme_redraw: theme_style::MotionRedraw,
+    navigation_releases: theme_style::NavigationReleases,
     last_tab: LastTab,
     pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     pending_map_reveal: Option<(Instant, rowmenu::MapTile)>,
@@ -1357,6 +1358,7 @@ impl Next {
             profile: !time && seconds.is_none(),
             theme_anim: mdshared_ui::anim::Animator::new(),
             theme_redraw: theme_style::MotionRedraw::default(),
+            navigation_releases: theme_style::NavigationReleases::default(),
             last_tab: LastTab::default(),
             pending_tree_reveal: None,
             pending_map_reveal: None,
@@ -5474,7 +5476,8 @@ impl Next {
     }
 
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        let event = self.theme_redraw.input(event);
+        let drawn_input = self.theme_redraw.input(event.clone());
+        if self.navigation_releases.filter(&event) { return; }
         let _theme = self.page.theme_style().scope();
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
@@ -5507,9 +5510,33 @@ impl Next {
         }
         // The file-operation sheet stays in front of Settings and help, and the wipe's Stop
         // remains available while using them.
-        if (self.settings_open.is_none() || self.page.deleting.wipe.is_some() || self.page.deleting.modal()) && self.delete_event(cx, &event) {
+        if (self.settings_open.is_none() || self.page.deleting.wipe.is_some() || self.page.deleting.modal()) && self.delete_event(cx, &drawn_input) {
             return;
         }
+        use theme_style::NavigationInput;
+        let navigation = if let Some(sp) = &mut self.settings_open {
+            sp.navigation_input(cx, &event, Rect::new(0.0, chrome::TITLE_H, w, h - chrome::TITLE_H), self.pointer)
+        } else {
+            self.page.navigation_input(&event, l.pane, self.pointer)
+        };
+        let event = match navigation {
+            NavigationInput::Pass => drawn_input,
+            NavigationInput::Ignore => return,
+            NavigationInput::ClearHover => {
+                if self.settings_open.is_none() { self.set_hover(cx, None); }
+                Event::PointerLeave
+            }
+            NavigationInput::Reveal { area, swallow } => {
+                self.theme_redraw.mark_issued(area);
+                cx.request_redraw(area);
+                if let Some(button) = swallow {
+                    self.navigation_releases.swallow(button);
+                    cx.forget_click();
+                    return;
+                }
+                drawn_input
+            }
+        };
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
             return;
@@ -6259,7 +6286,7 @@ impl App for Next {
                 let stamp = self.page.under_stamp(&view);
                 let affected = within(reach, damage);
                 if affected.w > 0.0 && affected.h > 0.0
-                    && (self.theme_redraw.intersects(reach) || self.under != Some(stamp))
+                    && (self.under_asked || self.theme_redraw.intersects(affected) || self.under != Some(stamp))
                 {
                     if holds(damage, reach) || self.under_asked {
                         self.page.under_changed();
@@ -6464,7 +6491,9 @@ impl Next {
 
     fn schedule_theme_frame(&mut self, cx: &mut Cx<'_, Msg>, damage: Rect) {
         self.theme_anim.end_frame();
-        if let Some(at) = self.theme_redraw.finish(&self.theme_anim, damage, cx.now()) {
+        let (w, h) = cx.size();
+        let window = Rect::new(0.0, 0.0, w, h);
+        if let Some(at) = self.theme_redraw.finish(&self.theme_anim, damage, window, cx.now()) {
             cx.timer_at("theme-motion", at);
         } else {
             cx.cancel_timer("theme-motion");

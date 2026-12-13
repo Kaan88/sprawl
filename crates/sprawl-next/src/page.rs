@@ -1769,6 +1769,19 @@ impl Page {
         self.paint_base_with_background(p, v, anim, |_| {});
     }
 
+    fn navigation_style(&self, mut style: theme_style::Style) -> theme_style::Style {
+        // Confirmations and Stop use the final layout on the first frame.
+        if self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running() || slot.shows_ai_proposals()) {
+            style.motion = mdshared_ui::controls::surface::MotionStyle::None;
+        }
+        style
+    }
+
+    pub(crate) fn navigation_input(&mut self, event: &mdshared_ui::host::Event, pane: Rect, pointer: (f32, f32)) -> theme_style::NavigationInput {
+        let style = self.navigation_style(self.theme_style());
+        self.navigation.input(event, pane, pointer, self.tab, style)
+    }
+
     pub fn paint_base_with_background(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>,
         background: impl FnOnce(&mut Painter),
     ) {
@@ -1779,11 +1792,7 @@ impl Page {
         let strip = if self.on_search() { self.strip_lines() } else { Vec::new() };
         self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
-        let mut navigation_style = style;
-        // Confirmations and Stop use the final layout on the first frame.
-        if self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running() || slot.shows_ai_proposals()) {
-            navigation_style.motion = mdshared_ui::controls::surface::MotionStyle::None;
-        }
+        let navigation_style = self.navigation_style(style);
         self.navigation.paint_background(p, l.pane, self.tab, navigation_style, background);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         if p.frost_key().is_none() { p.fill(window, pal.page); }
