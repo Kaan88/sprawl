@@ -64,7 +64,6 @@ pub struct Tones {
     pub alert: Rgb,
     pub fail: Rgb,
     pub privacy: Rgb,
-    pub sel: Rgb,
 }
 
 pub fn tones(pal: &Palette, ink: &Ink, high_contrast: bool) -> Tones {
@@ -82,11 +81,10 @@ pub fn tones(pal: &Palette, ink: &Ink, high_contrast: bool) -> Tones {
         alert: ink.alert,
         fail: ink.fail,
         privacy: rgb(0xB58CFF),
-        sel: pal.on,
     };
     if high_contrast {
         // the system's own colours: text for every mark, the page for the washes
-        t = Tones { rowopen: pal.pane, line: pal.text, edge: pal.text, t0: pal.text, t1: pal.text, t2: pal.text, t3: pal.text, link: pal.accent, good: pal.text, warn: pal.text, alert: pal.text, fail: pal.text, privacy: pal.text, sel: pal.on };
+        t = Tones { rowopen: pal.pane, line: pal.text, edge: pal.text, t0: pal.text, t1: pal.text, t2: pal.text, t3: pal.text, link: pal.accent, good: pal.text, warn: pal.text, alert: pal.text, fail: pal.text, privacy: pal.text };
     }
     t
 }
@@ -187,10 +185,7 @@ impl D<'_, '_> {
     fn button(&mut self, r: Rect, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, why_not: Option<&str>) {
         let look = self.look(&hit, why_not.is_some());
         let pal = self.pal;
-        match icon {
-            Some(g) => button::draw_with_icon(self.p, &pal, r, Some(g), label, kind, look),
-            None => button::draw(self.p, &pal, r, label, kind, look),
-        }
+        button::draw_icon_named(self.p, &pal, r, icon, label, kind, look, crate::theme_style::hit_id(&hit));
         self.hits.push((r, why_not.map_or(hit, |w| Hit::Why(w.to_string()))));
     }
 
@@ -281,7 +276,10 @@ impl D<'_, '_> {
         let r = Rect::new((cx - 8.5).round(), (cy - 8.5).round(), 17.0, 17.0);
         let pal = self.pal;
         let tick = if enabled { Tick::new(state == TickState::Checked) } else { Tick::disabled(state == TickState::Checked) };
-        check::draw_tick_state(self.p, &pal, r, state, tick);
+        let look = self.look(&hit, !enabled);
+        check::draw_named(self.p, &pal, r, state, tick, mdshared_ui::controls::ChoiceLook {
+            hovered: look.hovered, pressed: look.pressed, high_contrast: self.hc, ..Default::default()
+        }, crate::theme_style::hit_id(&hit));
         if enabled {
             self.hits.push((r.inset(-5.0), hit));
         }
@@ -299,14 +297,9 @@ impl D<'_, '_> {
 
     /// A row's ground: lit when picked or under the pointer.
     fn row_ground(&mut self, r: Rect, picked: bool, hit: &Hit) {
-        if picked {
-            let (sel, edge) = (self.t.sel, self.t.edge);
-            self.p.fill(r, sel);
-            self.p.outline(r, 0.0, edge);
-        } else if self.hover.as_ref() == Some(hit) {
-            let hover = self.pal.hover;
-            self.p.fill(r, hover);
-        }
+        let look = self.look(hit, false);
+        crate::theme_style::Style::current().table_row(self.p, &self.pal, r, crate::theme_style::hit_id(hit),
+            mdshared_ui::table::RowState { selected: picked, hovered: look.hovered, pressed: look.pressed, high_contrast: self.hc });
     }
 
     /// Wrapped text: the height it took.
@@ -1260,13 +1253,16 @@ fn side_draw(pg: &mut CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, caret_
     let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
     let sw = segments::bar_width_with(d.p, &segs);
     let sr = Rect::new(side.x + 12.0, head_cy - segments::SEGMENT_H / 2.0, sw, segments::SEGMENT_H);
-    let hovered = match d.hover {
+    let tab_of = |hit: &Option<Hit>| match hit {
         Some(Hit::PaneDetails) => Some(0),
         Some(Hit::PaneAsk) => Some(1),
         _ => None,
     };
+    let hovered = tab_of(&d.hover);
     let pal = d.pal;
-    let rects = segments::draw_selector_with(d.p, &pal, sr, &segs, Some(usize::from(pg.ask)), hovered);
+    let state = segments::UnderlineState { selected: Some(usize::from(pg.ask)), hovered,
+        pressed: tab_of(&d.held).filter(|held| Some(*held) == hovered), focused: None };
+    let rects = crate::theme_style::Style::current().draw_tabs(d.p, &pal, sr, &segs, state, mdshared_ui::anim::Id::new("Cleaners detail tabs"));
     if let (Some(a), Some(b)) = (rects.first(), rects.get(1)) {
         d.hits.push((*a, Hit::PaneDetails));
         d.hits.push((*b, Hit::PaneAsk));

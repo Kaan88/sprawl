@@ -229,6 +229,7 @@ struct Routed {
 
 pub struct SettingsPage {
     pub draft: Draft,
+    navigation: crate::theme_style::Navigation<(usize, Option<usize>)>,
     sec: usize,
     pub(crate) group: usize,
     built: Vec<Option<Built>>,
@@ -327,6 +328,7 @@ impl SettingsPage {
         find.set_escape_clears(true);
         SettingsPage {
             draft: Draft::new(settings, env, store),
+            navigation: crate::theme_style::Navigation::new("Settings content"),
             sec: sec.min(Sec::ALL.len() - 1),
             group: 0,
             built: Sec::ALL.iter().map(|_| None).collect(),
@@ -773,8 +775,8 @@ impl SettingsPage {
         let (pal, ink) = self.colors();
         let theme = crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced());
         let _theme = theme.scope();
+        let _motion = crate::theme_style::motion_scope(anim);
         let (rail, head, body, foot, main) = Self::lay(area);
-        if p.frost_key().is_none() { p.fill(area, pal.page); }
         self.geo = Geometry { area, body, ..Geometry::default() };
 
         // the groups first, so that the header and the rail know what is shown
@@ -812,10 +814,12 @@ impl SettingsPage {
         }
 
         // the main side: the header, the groups, the bar
+        self.navigation.begin(p, body, (sec, self.one_group()), mdshared_ui::anim::Edge::Bottom, theme);
+        if p.frost_key().is_none() { p.fill(area, pal.page); }
         self.draw_head(p, &pal, &ink, head);
         match self.shown {
-            Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, anim.map(|anim| (anim, mdshared_ui::anim::Id::new("Settings").with(sec)))),
-            Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, anim.map(|anim| (anim, mdshared_ui::anim::Id::new("Settings").with(sec).with(g)))),
+            Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec))),
+            Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec, g))),
             Shown::Theme(_) => {
                 let (icon_face, draft) = (self.icon_face, &self.draft);
                 let theme_hit = |h: Option<Hit>| match h {
@@ -828,6 +832,7 @@ impl SettingsPage {
                 }
             }
         }
+        self.navigation.apply(p, body);
         self.draw_foot(p, &pal, foot, main);
         // the rail over its own ground, after the groups: its popups hang over them
         if p.frost_key().is_none() { p.fill(rail, pal.page); }
@@ -835,7 +840,7 @@ impl SettingsPage {
         self.draw_rail(p, &pal, &ink, rail, caret_on);
         self.draw_results(p, &pal, &ink);
         // the Find box's edit menu (right-click, Shift+F10) over everything
-        self.input.draw_menu(p, &pal, area);
+        crate::theme_style::field_menus(p, &pal, &mut self.input, area, mdshared_ui::anim::Id::new("Find settings edit menu"));
         // the Put back question over all of it
         self.draw_ask(p, &pal, area);
         self.ime = if self.asking.is_some() { None } else { self.ime_place() };

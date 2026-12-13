@@ -398,7 +398,6 @@ impl MapView {
         self.hist_rects.clear();
         self.hist_panel = None;
         let Some((pos, n)) = self.hist_slider() else { return };
-        let pal = s.pal;
         let w = HIST_W.min(slot.w - 28.0);
         let inner = w - 34.0;
         let info_h = measure_paragraph(p, 12.0, inner, &self.hist_text.info);
@@ -406,8 +405,14 @@ impl MapView {
         let h = 13.0 + 24.0 + 4.0 + 24.0 + 4.0 + info_h + 4.0 + 4.0 + 26.0 + 4.0 + grew_h + 4.0 + 18.0 + 4.0 + 4.0 + 16.0 + 13.0;
         let r = Rect::new(slot.x + 14.0, slot.bottom() - 14.0 - h, w, h);
         self.hist_panel = Some(r);
-        p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
-        p.theme_frame(r, 10.0, pal.popup, s.line2());
+        crate::theme_style::panel(p, r.inset(-24.0), mdshared_ui::anim::Id::new("Map history panel"), |p| {
+            self.draw_hist(p, s, r, inner, info_h, pos, n);
+        });
+    }
+
+    fn draw_hist(&mut self, p: &mut Painter, s: &Skin, r: Rect, inner: f32, info_h: f32, pos: usize, n: usize) {
+        let pal = s.pal;
+        crate::theme_style::card(p, pal, r, 10.0, pal.popup, s.line2());
         let x = r.x + 17.0;
         let mut y = r.y + 13.0;
         let link_color = if s.high_contrast { s.ink.contrast_link.unwrap_or(pal.text) } else { s.ink.link };
@@ -542,7 +547,7 @@ impl MapView {
     /// Draws the bar's open menu, over everything else.
     pub fn paint_menu(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
         if let Some((_, menu)) = &mut self.menu {
-            menu.draw_in(p, pal, area);
+            crate::theme_style::cascade(p, pal, menu, area, mdshared_ui::anim::Id::new("Map menu"));
         }
     }
 

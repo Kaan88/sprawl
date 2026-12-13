@@ -274,7 +274,7 @@ impl ThemeUi {
     /// Draws the form that has a dropdown open, now that every card is down.
     fn draw_late(&mut self, p: &mut Painter, pal: &Palette, caret_on: bool) {
         if let Some((i, r)) = self.late.take() {
-            self.forms[i].draw(p, pal, r, caret_on);
+            self.forms[i].draw_animated(p, pal, r, caret_on, mdshared_ui::anim::Id::new(("Theme form", i)));
         }
     }
 
@@ -295,7 +295,7 @@ impl ThemeUi {
         if self.forms[i].form.popup_open() {
             self.late = Some((i, r));
         } else {
-            self.forms[i].draw(p, pal, r, caret_on);
+            self.forms[i].draw_animated(p, pal, r, caret_on, mdshared_ui::anim::Id::new(("Theme form", i)));
         }
         self.shown.push((i, Rect::new(r.x, r.y, r.w, h.min(r.h))));
         h
@@ -344,17 +344,7 @@ impl ThemeUi {
             let chip = Chip::new(label);
             let w = crate::theme_style::chip_width(p, &chip);
             let r = Rect::new(cx, y, w, chip::HEIGHT);
-            if crate::theme_style::choice_chip(p, pal, r, label, ChoiceLook::default(), on) {
-                cx = r.right() + 6.0;
-                continue;
-            }
-            if on {
-                p.rbox(r, r.h / 2.0, ink.wash);
-            }
-            chip::draw(p, pal, r, &chip, ChoiceLook::default());
-            if on {
-                p.outline(r, r.h / 2.0, pal.accent);
-            }
+            crate::theme_style::choice_chip(p, pal, r, &chip, ChoiceLook::default(), on, false, mdshared_ui::anim::Id::new(("Theme preview chip", label)));
             cx = r.right() + 6.0;
         }
         y += chip::HEIGHT + 9.0;

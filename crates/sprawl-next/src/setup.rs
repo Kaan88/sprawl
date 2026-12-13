@@ -287,7 +287,7 @@ impl Wizard {
             labels.push((Action::Next, next));
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
-        self.rows.draw(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none());
+        self.rows.draw_animated(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none(), mdshared_ui::anim::Id::new("Setup form"));
     }
 
     pub(crate) fn cancel_press(&mut self) {

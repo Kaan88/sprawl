@@ -629,6 +629,7 @@ pub struct Grid {
     /// The header's menu of columns, while it is open.
     pub col_menu: Option<Menu<ColumnChoice>>,
     pub hot: Option<Hot>,
+    pub pressed_row: Option<usize>,
     header_down: bool,
     /// The line the empty rows show.
     pub note: &'static str,
@@ -650,7 +651,7 @@ pub enum Headed {
 
 impl Grid {
     pub fn new(table: Table, key: &'static str) -> Grid {
-        Grid { table, key, scroll: 0.0, row_height: ROW_H, col_menu: None, hot: None, header_down: false, note: NOTHING }
+        Grid { table, key, scroll: 0.0, row_height: ROW_H, col_menu: None, hot: None, pressed_row: None, header_down: false, note: NOTHING }
     }
 
     /// A new scan replaced what the rows showed: back to the top, nothing lit (the lit row was
@@ -658,6 +659,7 @@ impl Grid {
     pub fn reset_for_scan(&mut self) {
         self.scroll = 0.0;
         self.hot = None;
+        self.pressed_row = None;
     }
 
     /// The message an empty list draws, centred in `rows`.
@@ -771,6 +773,7 @@ impl Grid {
     pub fn cancel(&mut self) {
         self.table.cancel();
         self.header_down = false;
+        self.pressed_row = None;
     }
 
     /// A row of the columns' menu was chosen.
@@ -819,8 +822,8 @@ impl Grid {
     /// The open menu of columns drawn over everything, in the host's window of `w` by `h`.
     pub fn draw_menu(&mut self, p: &mut Painter, skin: &Skin, w: f32, h: f32) {
         if let Some(menu) = &mut self.col_menu {
-            menu.set_high_contrast(skin.high_contrast);
-            menu.draw(p, &page::menu_pal(&skin.pal), w, h);
+            crate::theme_style::menu(p, &page::menu_pal(&skin.pal), menu, Rect::new(0.0, 0.0, w, h),
+                mdshared_ui::anim::Id::new(("Columns menu", self.key)));
         }
     }
 
@@ -883,12 +886,12 @@ pub fn draw_card(p: &mut Painter, skin: &Skin, card: Rect) {
 }
 
 /// One row's background: the stripe, the picked fill with its accent mark, the lit row.
-pub fn draw_row_bg(p: &mut Painter, skin: &Skin, r: Rect, i: usize, picked: bool, hovered: bool) {
+pub fn draw_row_bg(p: &mut Painter, skin: &Skin, r: Rect, i: usize, id: mdshared_ui::anim::Id, picked: bool, hovered: bool, pressed: bool) {
     if i % 2 == 1 {
         p.fill(r, skin.ink.stripe);
     }
     let style = crate::theme_style::Style::current();
-    style.table_row(p, &skin.pal, r, RowState { selected: picked, hovered, pressed: false, high_contrast: skin.high_contrast });
+    style.table_row(p, &skin.pal, r, id, RowState { selected: picked, hovered, pressed, high_contrast: skin.high_contrast });
 }
 
 /// The text colours of a row: its main text, a quiet one, and a faint one (the second and
@@ -946,12 +949,13 @@ pub struct Types {
     /// The type picked (its extension, as the scan names it), if any.
     pub selected: Option<String>,
     hot: Option<Hot>,
+    pressed_row: Option<String>,
     header_down: bool,
 }
 
 impl Types {
     pub fn new(scan: Option<&Scan>) -> Types {
-        let mut t = Types { row_height: ROW_H, table: types_table(0), mode: 0, scroll: 0.0, sort: DEFAULT_SORTS.exts, rows: Vec::new(), selected: None, hot: None, header_down: false };
+        let mut t = Types { row_height: ROW_H, table: types_table(0), mode: 0, scroll: 0.0, sort: DEFAULT_SORTS.exts, rows: Vec::new(), selected: None, hot: None, pressed_row: None, header_down: false };
         t.set_scan(scan);
         t
     }
@@ -962,6 +966,7 @@ impl Types {
         self.scroll = 0.0;
         // the lit row and a title in hand belonged to the old list
         self.hot = None;
+        self.pressed_row = None;
         self.header_down = false;
         self.table.cancel();
         self.sorted();
@@ -1028,7 +1033,9 @@ impl Types {
             let e = &self.rows[i];
             let r = rows.rect(g.rows, i);
             let picked = self.selected.as_deref() == Some(e.ext.as_str());
-            draw_row_bg(p, skin, r, i, picked, self.hot == Some(Hot::Row(i)));
+            let hovered = self.hot == Some(Hot::Row(i));
+            draw_row_bg(p, skin, r, i, mdshared_ui::anim::Id::new(("File type row", &e.ext)),
+                picked, hovered, hovered && self.pressed_row.as_ref() == Some(&e.ext));
             let (text, quiet, faint) = row_inks(skin, picked);
             if let (Some(c), Some(scan)) = (c_sw, scan) {
                 let cell = self.table.cell(r, c);
@@ -1094,6 +1101,7 @@ impl Types {
         if let Some(i) = self.row_rows(&g).row_at(g.rows, x, y) {
             let ext = self.rows[i].ext.clone();
             self.selected = rows_logic::next_extension(self.selected.as_deref(), &ext);
+            self.pressed_row = Some(ext);
         }
         true
     }
@@ -1102,7 +1110,7 @@ impl Types {
     /// (`next_sort`). True when anything changed.
     pub fn release(&mut self, card: Rect, x: f32, y: f32) -> bool {
         if !std::mem::take(&mut self.header_down) {
-            return false;
+            return self.pressed_row.take().is_some();
         }
         let g = geo(card);
         let k = match self.table.release_at(g.header, x, y) {
@@ -1117,6 +1125,12 @@ impl Types {
         self.sort = logic::next_sort(c, key, self.sort);
         self.sorted();
         true
+    }
+
+    pub fn cancel(&mut self) {
+        self.table.cancel();
+        self.header_down = false;
+        self.pressed_row = None;
     }
 
     pub fn wheel(&mut self, card: Rect, dy: f32) -> bool {

@@ -222,28 +222,26 @@ impl RowMenu {
     /// Draws the menu inside `w` by `h`, the icons on it, over everything else. `danger` is the
     /// error ink of the palette in use.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, w: f32, h: f32, high_contrast: bool, danger: Rgb) {
-        self.menu.set_high_contrast(high_contrast);
-        self.menu.draw(p, pal, w, h);
-        if !self.icon_face {
-            return;
-        }
-        let lit = self.menu.chosen();
-        let clip = p.clip(self.menu.rect());
-        for (i, &(cmd, enabled, code, red)) in self.icons.iter().enumerate() {
-            let r = self.menu.row_rect(i);
-            // under a contrast theme the lit row's icon reads on Highlight, as its words do
-            let ink = if high_contrast && enabled && lit == Some(cmd) {
-                pal.on_accent
-            } else if !enabled {
-                pal.faint
-            } else if red {
-                danger
-            } else {
-                pal.muted
-            };
-            p.system_icon(code, 14.0, Rect::new(r.x + menu::ONE_LEAD / 2.0 - 8.0, r.y, 16.0, r.h), ink);
-        }
-        p.restore(clip);
+        let id = mdshared_ui::anim::Id::new("Result context menu");
+        crate::theme_style::menu_with(p, pal, &mut self.menu, Rect::new(0.0, 0.0, w, h), id, |p, menu| {
+            if !self.icon_face { return; }
+            let lit = menu.chosen();
+            let clip = p.clip(menu.rect());
+            for (i, &(cmd, enabled, code, red)) in self.icons.iter().enumerate() {
+                let r = menu.row_rect(i);
+                let ink = if high_contrast && enabled && lit == Some(cmd) {
+                    pal.on_accent
+                } else if !enabled {
+                    pal.faint
+                } else if red {
+                    danger
+                } else {
+                    pal.muted
+                };
+                p.system_icon(code, 14.0, Rect::new(r.x + menu::ONE_LEAD / 2.0 - 8.0, r.y, 16.0, r.h), ink);
+            }
+            p.restore(clip);
+        });
     }
 }
 

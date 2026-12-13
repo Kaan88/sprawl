@@ -164,8 +164,15 @@ impl Card {
         let visible = height.min((window.h - 146.0).max(1.0)).min(720.0);
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + 98.0) / 2.0, width, visible + 98.0);
         body.p.fill_a_over_chrome(window, if pal.dark { mdshared_ui::gfx::rgb(0x000000) } else { mdshared_ui::gfx::rgb(0x18263C) }, 0.48);
-        body.p.shadow(card, 10.0, pal.dark);
-        body.p.theme_frame(card, 10.0, pal.popup, if high_contrast { pal.line } else { ink.link });
+        crate::theme_style::panel(body.p, card.inset(-24.0), mdshared_ui::anim::Id::new(("Help card", title)), |p| {
+            self.draw_card(p, card, title, pal, ink, high_contrast, height, visible);
+        });
+    }
+
+    fn draw_card(&mut self, p: &mut Painter, card: Rect, title: &str, pal: &Palette, ink: &Ink, high_contrast: bool, height: f32, visible: f32) {
+        let body_w = card.w - 44.0;
+        let mut body = CardBody { p, pal, ink, draw: false };
+        crate::theme_style::card(body.p, pal, card, 10.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + 22.0;
         body.p.theme_text(Face::Semibold, 17.0, x, card.y + 28.0, title, pal.text, body_w);
         let area = Rect::new(x, card.y + 49.0, body_w, visible);

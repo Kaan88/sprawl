@@ -547,7 +547,9 @@ impl TreeView {
                     let r = rows.rect(g.rows, i);
                     let row = &self.outline.visible()[i];
                     let picked = self.picks.is_picked(row.id);
-                    draw_row_bg(p, skin, r, i, picked, self.grid.hot == Some(Hot::Row(i)));
+                    let hovered = self.grid.hot == Some(Hot::Row(i));
+                    draw_row_bg(p, skin, r, i, mdshared_ui::anim::Id::new(("Tree row", &scan.tree.root_path, row.id)),
+                        picked, hovered, hovered && self.grid.pressed_row == Some(row.id));
                     self.draw_row(p, skin, &scan, r, i, picked, cols);
                 }
             }
@@ -687,6 +689,7 @@ impl TreeView {
             self.picks.menu_on(n);
             return Reaction { redraw: true, row_menu: Some((x, y)), ..Reaction::default() };
         }
+        self.grid.pressed_row = Some(n);
         let on_chevron = self.grid.table.index_of(C_NAME).map(|c| self.grid.table.cell(rows.rect(g.rows, k), c)).is_some_and(|cell| self.outline.visible()[k].has_children && x < cell.x + 8.0 + d as f32 * 16.0 + 20.0);
         let double = clicks >= 2;
         // Ctrl adds or takes away a row, Shift picks the run from the keyboard's row; neither on
@@ -705,6 +708,7 @@ impl TreeView {
             return Reaction::default();
         }
         let (_, right, g) = self.rows_geo(area);
+        let released_row = self.grid.pressed_row.take().is_some();
         if let Some((click, mut reaction)) = self.grid.release_header(&g, x, y) {
             if let Some(c) = click {
                 if self.sort_by_column(c) {
@@ -716,7 +720,7 @@ impl TreeView {
         if self.types.release(right, x, y) {
             return Reaction::redraw();
         }
-        Reaction::default()
+        Reaction { redraw: released_row, ..Reaction::default() }
     }
 
     /// The wheel at `(x, y)`, `dy` positive to scroll up: true when the view scrolled.
@@ -732,6 +736,7 @@ impl TreeView {
     /// Lets go of any press held (the window lost the keyboard).
     pub fn cancel(&mut self) {
         self.grid.cancel();
+        self.types.cancel();
     }
 
     /// Scrolls the keyboard's row into view.

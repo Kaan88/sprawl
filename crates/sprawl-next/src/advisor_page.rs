@@ -3082,9 +3082,11 @@ impl Body for AdvisorPage {
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
         let (pal, area) = (*f.pal, Rect::new(0.0, 0.0, w, h));
-        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.sort_dd, area);
-        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.show_dd, area);
-        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.more_dd, area);
+        use crate::theme_style::dropdown::draw_menu;
+        use mdshared_ui::anim::Id;
+        draw_menu(p, &pal, &mut self.sort_dd, area, Id::new("Advisor sort"));
+        draw_menu(p, &pal, &mut self.show_dd, area, Id::new("Advisor show"));
+        draw_menu(p, &pal, &mut self.more_dd, area, Id::new("Advisor more"));
         self.ai.input.draw_menu(p, &pal, area);
     }
 

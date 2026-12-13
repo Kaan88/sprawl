@@ -213,7 +213,6 @@ use tabs::{Done, Frame, Picture, Took, ViewCmd};
 /// of this front end's own: the WinUI front end's `window` holds another form.
 const PLACE_KEY: &str = "nextWindow";
 /// How long the tab row's line slides, with room to spare (the toolkit's move is 167 ms).
-const TAB_SLIDE: Duration = Duration::from_millis(400);
 /// How long the filter box waits after a keystroke before it filters.
 const FILTER_WAIT: Duration = Duration::from_millis(250);
 /// The Windows menu's switch as administrator, and its name (the WinUI front end's admin.rs).
@@ -590,7 +589,7 @@ struct Next {
     /// The one filter worker owns its input until it replies. The field holds the latest request.
     filter_job: Option<(String, Arc<Tree>)>,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
-    tab_moved: Option<Instant>,
+    theme_anim: mdshared_ui::anim::Animator,
     last_tab: LastTab,
     pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     pending_map_reveal: Option<(Instant, rowmenu::MapTile)>,
@@ -1352,7 +1351,7 @@ impl Next {
             place: Saver::new(),
             saves: !time && seconds.is_none(),
             profile: !time && seconds.is_none(),
-            tab_moved: None,
+            theme_anim: mdshared_ui::anim::Animator::new(),
             last_tab: LastTab::default(),
             pending_tree_reveal: None,
             pending_map_reveal: None,
@@ -2799,7 +2798,7 @@ impl Next {
     }
 
     /// [`show_tab`](Self::show_tab) at `now`.
-    fn show_tab_at(&mut self, now: Instant, i: usize) {
+    fn show_tab_at(&mut self, _now: Instant, i: usize) {
         if i <= page::ABOUT_TAB && i != self.page.tab {
             // a Delete's check before its question is for the picks of the tab left
             self.delete_cancel_check();
@@ -2831,7 +2830,6 @@ impl Next {
                 let table = self.page.slots.get(i).is_some_and(|s| s.is_built());
                 self.page.focus = if table { Focus::Rows } else { Focus::Field };
             }
-            self.tab_moved = Some(now);
         }
     }
 
@@ -5662,6 +5660,7 @@ impl Next {
                     }
                     Some(Hover::Header(_)) => self.press_header(&l, x, y),
                     Some(Hover::Row(i)) => {
+                        self.page.armed.press(Hover::Row(i));
                         let row = self.page.rows(l.rows).rect(l.rows, i);
                         if self.press_result(i, self.page.table.column_at(row, x) == Some(0), clicks) {
                             self.open_search_rows(cx);
@@ -6095,6 +6094,7 @@ impl App for Next {
         let active = cx.focused();
         let style = self.page.theme_style();
         let _theme = style.scope();
+        self.theme_anim.begin_frame(cx.now());
         let pal = self.page.pal;
         let material = mdshared_ui::theme::Palette { pane: pal.page, bar: pal.page, ..pal };
         cx.set_backdrop(style.backdrop, &material);
@@ -6118,19 +6118,22 @@ impl App for Next {
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
-            settings_host::paint(&self.page, sp, p, &view, Some(cx.anim()));
+            settings_host::paint(&self.page, sp, p, &view, Some(&mut self.theme_anim));
             let ime = sp.ime_rect();
-            let modal = self.page.paint_settings_file_operation(p, &view, cx.now());
+            let modal = {
+                let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
+                self.page.paint_settings_file_operation(p, &view, cx.now())
+            };
             cx.set_ime_focus(if modal { None } else { ime });
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
+            self.schedule_theme_frame(cx, &view);
             return;
         }
         // the map moved on and its 3D frame drawn, before the menus' copy is looked at: a new
         // frame of it under an open menu is a change of what is under the menu
         self.page.place_menus(p, &view);
         let map = self.map_frame(cx, p, &view);
-        let sliding = style.motion != mdshared_ui::controls::surface::MotionStyle::None && self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
         // menus are told first, and take a new copy. The copy is read from the frame, which
@@ -6141,7 +6144,7 @@ impl App for Next {
         match reach {
             Some(reach) => {
                 let stamp = self.page.under_stamp(&view);
-                if sliding || self.under != Some(stamp) {
+                if self.theme_anim.animating() || self.under != Some(stamp) {
                     if holds(damage, reach) || self.under_asked {
                         self.page.under_changed();
                         (self.under, self.under_asked) = (Some(stamp), false);
@@ -6154,20 +6157,18 @@ impl App for Next {
             None => (self.under, self.under_asked) = (None, false),
         }
         self.map_paint(cx, p, &view, map);
-        if cx.anim().animating() && style.tab_style() != mdshared_ui::segments::TabStyle::default() {
-            cx.animating(mdshared_ui::segments::styled_tabs_damage(l.tabs, style.tab_style()));
-            cx.animating(header::cards(l.cards).select.inset(-12.0));
-            if self.page.on_search() { cx.animating(l.rows); }
-            if let Some(reach) = reach { cx.animating(reach.inset(-20.0)); }
-        }
         self.publish_mcp();
-        if let Some(wizard) = &mut self.setup_wizard {
-            if !self.page.deleting.overwrite_report_pending() {
-                wizard.paint(p, &self.page, &view);
-            }
-        } else if !popup && self.settings_refused().is_none() {
-            if let Some(offer) = &mut self.setup_offer {
-                offer.paint(p, &self.page, &view);
+        let show_offer = self.setup_wizard.is_none() && !popup && self.settings_refused().is_none();
+        {
+            let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
+            if let Some(wizard) = &mut self.setup_wizard {
+                if !self.page.deleting.overwrite_report_pending() {
+                    wizard.paint(p, &self.page, &view);
+                }
+            } else if show_offer {
+                if let Some(offer) = &mut self.setup_offer {
+                    offer.paint(p, &self.page, &view);
+                }
             }
         }
         let ime_rect = match self.page.focus {
@@ -6199,16 +6200,7 @@ impl App for Next {
         if let Some(due) = self.page.activity.next_due() {
             cx.timer_at("activity", due);
         }
-        if sliding {
-            // the line under the tabs is on its way to the tab just picked; an open menu over
-            // it takes a new copy on each of those frames
-            cx.animating(l.tabs);
-            if let Some(reach) = reach {
-                cx.animating(reach);
-            }
-        } else {
-            self.tab_moved = None;
-        }
+        self.schedule_theme_frame(cx, &view);
         cx.set_ime_focus(self.main_ime_rect(&view, &l, body_box.is_some()));
         self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
@@ -6328,6 +6320,15 @@ impl Next {
             (&mut self.page.field, "search")
         };
         (None, field.field_mut().blink_caret(anim, name, self.blink, focused))
+    }
+
+    fn schedule_theme_frame(&mut self, cx: &mut Cx<'_, Msg>, view: &View) {
+        if let Some(deadline) = self.theme_anim.end_frame() {
+            // A moving face, shadow or popup can extend beyond its hit rectangle. Include
+            // the window in the host's next timed damage even if a caret is also blinking.
+            cx.animating(Rect::new(0.0, 0.0, view.w, view.h));
+            cx.anim().wake_at(deadline);
+        }
     }
 
     #[cfg(test)]

@@ -167,7 +167,7 @@ impl Next {
     /// Draws the frame: the page under the map, the map's 3D frame (the layer placed in the
     /// slot over the map's ground, or the read-back picture), then everything over it.
     pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
-        self.page.paint_base(p, view, Some(cx.anim()));
+        self.page.paint_base(p, view, Some(&mut self.theme_anim));
         // A Cleaners report can be replaced while its pane paints and close its file list.
         let current = self.page.map_slot(view);
         let map = if map.map(|(slot, _)| slot) == current {
@@ -193,7 +193,7 @@ impl Next {
         if map.is_some() && wake_map(cx.anim(), now, false, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
-        self.page.paint_over(p, view, Some(cx.anim()));
+        self.page.paint_over(p, view, Some(&mut self.theme_anim));
     }
 
     fn paint_map_surface(&mut self, p: &mut Painter, view: &View, map: Option<(Rect, bool)>, now: Instant, target: MapLayer, mut output: impl FnMut(SurfaceOp, &mut crate::map::MapView, &mut Painter) -> bool) {

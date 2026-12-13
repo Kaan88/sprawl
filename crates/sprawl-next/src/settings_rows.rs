@@ -901,14 +901,10 @@ impl Built {
         }
     }
 
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool) {
-        self.draw_animated(p, pal, r, caret_on, None);
-    }
-
-    pub fn draw_animated(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool, mut anim: Option<(&mut mdshared_ui::anim::Animator, mdshared_ui::anim::Id)>) {
+    pub fn draw_animated(&mut self, p: &mut Painter, pal: &Palette, r: Rect, caret_on: bool, id: mdshared_ui::anim::Id) {
         self.layout(p, pal, r);
-        self.form.draw(p, pal, r, caret_on);
         let style = crate::theme_style::Style::current();
+        style.draw_form(&mut self.form, p, pal, r, caret_on, id);
         if self.form.popup_open() { return; }
         let card = self.form_style.card_fill.unwrap_or(if pal.dark { pal.bar } else { pal.field });
         let clip = p.clip(r);
@@ -926,12 +922,12 @@ impl Built {
         }
         if style.filled_switches() {
             // The form keeps the switch's hit rectangle, focus and input.
-            self.draw_filled_switches(p, pal, r, card, anim.as_mut());
+            self.draw_filled_switches(p, pal, r, card, id);
         }
         p.restore(clip);
     }
 
-    fn draw_filled_switches(&self, p: &mut Painter, pal: &Palette, r: Rect, card: mdshared_ui::gfx::Rgb, mut anim: Option<&mut (&mut mdshared_ui::anim::Animator, mdshared_ui::anim::Id)>) {
+    fn draw_filled_switches(&self, p: &mut Painter, pal: &Palette, r: Rect, card: mdshared_ui::gfx::Rgb, base: mdshared_ui::anim::Id) {
         let style = crate::theme_style::Style::current();
         for (i, row) in self.form.rows().iter().enumerate() {
             let Row::Toggle { id, value, .. } = row else { continue };
@@ -939,8 +935,8 @@ impl Built {
             let control = self.form.control_rect(i);
             if control.w <= 0.0 || control.bottom() <= r.y || control.y >= r.bottom() { continue; }
             p.fill(control, card);
-            let anim = anim.as_mut().map(|(a, base)| (&mut **a, base.with(*id)));
-            style.draw_switch(p, pal, control, *value, mdshared_ui::toggle::Look::default(), anim);
+            crate::theme_style::with_anim(|anim| style.draw_switch(
+                p, pal, control, *value, mdshared_ui::toggle::Look::default(), anim.map(|a| (a, base.with(*id)))));
         }
     }
 

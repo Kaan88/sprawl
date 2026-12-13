@@ -711,7 +711,7 @@ impl Dialog {
                 high_contrast: hc, ..button::Look::default()
             });
         }
-        self.input.draw_menu(p, pal, window);
+        crate::theme_style::field_menus(p, pal, &mut self.input, window, mdshared_ui::anim::Id::new("Rename edit menu"));
     }
 
     fn path_thumb(&self) -> Option<(Rect, Rect)> {

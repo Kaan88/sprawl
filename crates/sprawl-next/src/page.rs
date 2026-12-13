@@ -12,21 +12,21 @@
 //! Deliberately not here: the map and the other tabs' pages (the port's later steps), and every
 //! command that deletes, renames or moves a file.
 
-use crate::theme_style::DrawTheme;
+use crate::theme_style::{self, DrawTheme};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mdshared_ui::anim::Animator;
+use mdshared_ui::anim::{Animator, Edge, Id};
 use crate::theme_style::check::{self, Tick};
 use mdshared_ui::chrome::{self, WinButton};
 use crate::theme_style::button::{self, Kind};
 use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::controls::chip::{self, Chip};
 use crate::theme_style::field::{self, FramedField};
-use mdshared_ui::controls::{icon_button, ChoiceLook};
+use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::menu::{Glass, Menu};
@@ -426,6 +426,7 @@ pub struct Page {
     pub strip: MenuStrip<Cmd>,
     /// The tab shown, and where each tab was drawn last (the tabs are measured by the painter).
     pub tab: usize,
+    navigation: theme_style::Navigation<usize>,
     pub welcome: crate::welcome::Welcome,
     pub tab_rects: Vec<Rect>,
     pub field: FramedField,
@@ -605,6 +606,7 @@ impl Page {
             icon_face,
             strip,
             tab: SEARCH_TAB,
+            navigation: theme_style::Navigation::new("main tab content"),
             welcome: crate::welcome::Welcome::default(),
             tab_rects: Vec::new(),
             field,
@@ -1403,16 +1405,21 @@ impl Page {
         }
         let shown = s.items.len().min(room_rows);
         let r = Rect::new(l.field.x, l.field.bottom() + 2.0, l.field.w.min(360.0), SUGGEST_ROW * shown as f32 + 8.0);
-        p.shadow_with(r, 6.0, pal.dark, 0.5);
-        p.theme_frame(r, 6.0, pal.popup, pal.popup_line);
-        for (i, (shown, _)) in s.items.iter().take(shown).enumerate() {
-            let row = Rect::new(r.x + 4.0, r.y + 4.0 + SUGGEST_ROW * i as f32, r.w - 8.0, SUGGEST_ROW);
-            if self.ui.highlight == Some(i) || self.hover == Some(Hover::Suggest(i)) {
-                p.rbox(row, 4.0, pal.hover);
+        theme_style::panel(p, r.inset(-24.0), Id::new("Search suggestions"), |p| {
+            p.shadow_with(r, 6.0, pal.dark, 0.5);
+            theme_style::card(p, &pal, r, 6.0, pal.popup, pal.popup_line);
+            for (i, (shown, _)) in s.items.iter().take(shown).enumerate() {
+                let row = Rect::new(r.x + 4.0, r.y + 4.0 + SUGGEST_ROW * i as f32, r.w - 8.0, SUGGEST_ROW);
+                let hit = Hover::Suggest(i);
+                theme_style::Style::current().table_row(p, &pal, row, Id::new(("Suggestion", shown)), RowState {
+                    selected: self.ui.highlight == Some(i), hovered: self.hover == Some(hit),
+                    pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), high_contrast: self.high_contrast,
+                });
+                let text = if self.high_contrast && self.ui.highlight == Some(i) { pal.on_accent } else { pal.text };
+                p.theme_text(Face::Mono, 12.0, row.x + 8.0, row.cy(), shown, text, row.w - 16.0);
+                self.ui.suggest_rows.push(row);
             }
-            p.theme_text(Face::Mono, 12.0, row.x + 8.0, row.cy(), shown, pal.text, row.w - 16.0);
-            self.ui.suggest_rows.push(row);
-        }
+        });
         let _ = ink;
     }
 
@@ -1519,30 +1526,29 @@ impl Page {
 
     /// A filter chip's pill: lit (the washed fill) when its words are in the box, the card's
     /// fill and edge otherwise, the quiet hover fill under the pointer or while its menu is open.
-    fn chip_pill(&self, p: &mut Painter, r: Rect, model: &Chip, lit: bool, hovered: bool, open: bool) {
-        let (pal, ink) = (self.pal, self.ink);
-        let choice = ChoiceLook { hovered: hovered || open, pressed: open, high_contrast: self.high_contrast, ..ChoiceLook::default() };
-        if crate::theme_style::choice_chip(p, &pal, r, model.label(), choice, lit) { return; }
-        let mut chip_pal = if lit && !self.high_contrast { Palette { field: ink.wash, popup_line: ink.wash, ..pal } } else { Palette { field: ink.card, popup_line: ink.edge, ..pal } };
-        if (hovered || open) && !lit {
-            chip_pal.field = pal.hover;
-        }
-        chip::draw(p, &chip_pal, r, model, ChoiceLook { hovered: hovered && lit, high_contrast: self.high_contrast, ..ChoiceLook::default() });
+    fn chip_pill(&self, p: &mut Painter, r: Rect, model: &Chip, lit: bool, hit: Hover, open: bool, arrow: bool, id: Id) {
+        let choice = ChoiceLook { hovered: self.hover == Some(hit) || open,
+            pressed: open || self.armed.shows_pressed(&hit, self.hover.as_ref()),
+            high_contrast: self.high_contrast, ..ChoiceLook::default() };
+        let pal = Palette { field: self.ink.card, popup_line: self.ink.edge, ..self.pal };
+        theme_style::choice_chip(p, &pal, r, model, choice, lit, arrow, id);
     }
 
     /// A button with Windows' icon and a word (the button's own drawing takes only the toolkit's
     /// icons: the box is drawn bare and the icon and the word are put in it as it would).
     fn icon_word(&self, p: &mut Painter, r: Rect, code: char, stock: &'static str, word: &str, look: button::Look) {
         let pal = self.pal;
+        let id = Id::new(("Search button", stock));
         if self.icon_face {
-            button::draw(p, &pal, r, "", Kind::Secondary, look);
+            let pose = button::draw_named(p, &pal, r, "", Kind::Secondary, look, id);
+            let r = pose.rect(r);
             let w = p.theme_measure(Face::Ui, 13.0, word);
             let x = r.x + (r.w - 16.0 - 7.0 - w) / 2.0;
             let ink = if look.disabled { pal.faint } else { pal.text };
             p.system_icon(code, 15.0, Rect::new(x, r.y, 16.0, r.h), ink);
             p.theme_text(Face::Ui, 13.0, x + 23.0, r.cy(), word, ink, w + 1.0);
         } else {
-            button::draw_with_icon(p, &pal, r, Some(stock), word, Kind::Secondary, look);
+            button::draw_icon_named(p, &pal, r, Some(stock), word, Kind::Secondary, look, id);
         }
     }
 
@@ -1754,10 +1760,12 @@ impl Page {
     pub fn paint_base(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let style = self.theme_style();
         let _theme = style.scope();
+        let _motion = theme_style::motion_scope(anim);
         let (pal, ink) = (self.pal, self.ink);
         let strip = if self.on_search() { self.strip_lines() } else { Vec::new() };
         self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
+        self.navigation.begin(p, l.pane, self.tab, Edge::Bottom, style);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         if p.frost_key().is_none() { p.fill(window, pal.page); }
 
@@ -1768,11 +1776,10 @@ impl Page {
         menu_strip::draw_bar(p, &pal, &self.strip);
 
         // the header cards; their bar runs on the animator while a scan reads
-        let mut anim = anim;
         if self.show_header {
             let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
             let look = header::Look { pal, ink, high_contrast: self.high_contrast, icon_face: self.icon_face, hover: self.hover, pressed, now: Instant::now() };
-            self.header.paint(p, l.cards, &look, anim.as_deref_mut(), self.logo.as_ref());
+            self.header.paint(p, l.cards, &look, self.logo.as_ref());
         }
 
         // the tab row, its count pills, and the filter box at its right end
@@ -1800,15 +1807,7 @@ impl Page {
         };
         let state = UnderlineState { selected: (self.tab < TABS.len()).then_some(self.tab), hovered: tab_of(self.hover), pressed: tab_of(self.armed.held().copied()).filter(|_| self.armed.held() == self.hover.as_ref()), focused: None };
         let row = Rect::new(l.tabs.x, l.tabs.y, (l.filter.x - 16.0 - l.tabs.x).max(0.0), l.tabs.h);
-        let tab_style = style.tab_style();
-        self.tab_rects = if tab_style != segments::TabStyle::default() {
-            segments::draw_tabs_styled(p, &pal, row, &tabs, state, tab_style, anim.as_deref_mut().map(|a| (a, mdshared_ui::anim::Id::new("tabs"))))
-        } else {
-            match anim.as_deref_mut() {
-                Some(anim) => segments::draw_segments_underline_animated(p, &pal, anim, "tabs", row, &tabs, state),
-                None => segments::draw_segments_underline(p, &pal, row, &tabs, state),
-            }
-        };
+        self.tab_rects = style.draw_tabs(p, &pal, row, &tabs, state, Id::new("main tabs"));
         // the activity pill between the tabs and the filter box, when something runs
         let tabs_right = self.tab_rects.iter().map(|r| r.right()).fold(l.tabs.x, f32::max);
         match crate::activity::Activity::pill_rect(l.filter, tabs_right) {
@@ -1832,14 +1831,13 @@ impl Page {
         let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
         let welcome = self.welcome_shown();
         if welcome || !own_cards {
-            p.shadow_with(l.pane, style.card_radius(8.0), pal.dark, 0.35);
             crate::theme_style::card(p, &pal, l.pane, 8.0, ink.card, pal.line);
         }
         if welcome {
             let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
             self.welcome.paint(p, l.pane, &pal, &ink, self.hover, pressed);
         } else if self.on_search() {
-            self.paint_search(p, v, &l, &strip, anim);
+            self.paint_search(p, v, &l, &strip);
         } else if self.tab == ABOUT_TAB {
             crate::help::about(p, l.pane, &pal, self.logo.as_ref(), &mut self.about_scroll);
         } else {
@@ -1855,6 +1853,7 @@ impl Page {
                 slot.paint(p, l.pane, &f);
             }
         }
+        self.navigation.apply(p, l.pane);
 
         // the map's bar and the map's line and ground
         let skin = crate::map_draw::Skin { pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face };
@@ -1868,9 +1867,10 @@ impl Page {
 
     /// Everything over the map's 3D frame: what the map draws over it (the names, the panels,
     /// the tooltip, its rounded corners), the footer and the popups.
-    pub fn paint_over(&mut self, p: &mut Painter, v: &View, mut anim: Option<&mut Animator>) {
+    pub fn paint_over(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let style = self.theme_style();
         let _theme = style.scope();
+        let _motion = theme_style::motion_scope(anim);
         let (pal, ink) = (self.pal, self.ink);
         let l = self.lay(v.w, v.h);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
@@ -1917,19 +1917,15 @@ impl Page {
         // the popups, over everything else: the boxes' edit menus, the picker's list, the
         // columns' menu, the row menu, the bar's
         let mpal = menu_pal(&pal);
-        self.input.draw_menu(p, &mpal, window);
-        self.filter_input.draw_menu(p, &mpal, window);
-        let (travel, opacity) = style.menu_travel(anim.as_deref_mut(), "Drive picker", self.header.drive.is_open());
-        self.header.draw_list(p, &mpal, window, travel, opacity);
+        theme_style::field_menus(p, &mpal, &mut self.input, window, Id::new("Search edit menu"));
+        theme_style::field_menus(p, &mpal, &mut self.filter_input, window, Id::new("Filter edit menu"));
+        self.header.draw_list(p, &mpal, window);
         if let Some(menu) = &mut self.col_menu {
-            menu.set_high_contrast(self.high_contrast);
-            menu.draw(p, &mpal, v.w, v.h);
+            theme_style::menu(p, &mpal, menu, window, Id::new("Search columns menu"));
         }
-        let (travel, opacity) = style.menu_travel(anim, "Search options menu", self.on_search() && self.ui.menu.is_some());
         if self.on_search() {
-            if let Some((_, menu)) = &mut self.ui.menu {
-                menu.set_high_contrast(self.high_contrast);
-                menu.draw_in_theme_motion(p, &mpal, window, travel, opacity);
+            if let Some((anchor, menu)) = &mut self.ui.menu {
+                theme_style::menu(p, &mpal, menu, window, Id::new("Search options menu").with(*anchor));
             }
         }
         let shown = self.shown_tree().cloned();
@@ -1948,7 +1944,7 @@ impl Page {
         // title and is joined to it as a tab (the strip's joined mode), and one too tall for
         // the room scrolls and never opens upwards over its own title.
         self.map.paint_menu(p, &mpal, window);
-        menu_strip::draw_menus(p, &mpal, &mut self.strip, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
+        theme_style::strip_menus(p, &mpal, &mut self.strip, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
         if let Some(card) = &mut self.help_card {
             card.paint(p, window, &pal, &ink, self.high_contrast);
         }
@@ -1975,7 +1971,7 @@ impl Page {
         modal
     }
     /// The Search page inside the pane.
-    fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay, strip: &[StripLine], mut anim: Option<&mut Animator>) {
+    fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay, strip: &[StripLine]) {
         let (pal, ink) = (self.pal, self.ink);
         // the search row; the box shows no caret while the menu bar has the keyboard
         let box_focused = self.focus == Focus::Field && v.active && !self.strip.is_active();
@@ -1997,12 +1993,8 @@ impl Page {
         let look = blook(self, Hover::Help, false, self.ui.help);
         button::draw(p, &pal, l.help, "?", Kind::Secondary, look);
         let look = blook(self, Hover::Recent, false, self.ui.menu.as_ref().is_some_and(|(f, _)| *f == search_ui::Anchor::Saved));
-        if self.icon_face {
-            button::draw(p, &pal, l.recent, "", Kind::Secondary, look);
-            p.system_icon(icon::RECENT, 15.0, l.recent, pal.muted);
-        } else {
-            icon_button::draw(p, &pal, l.recent, glyph::RECENT, look);
-        }
+        let pose = button::draw_named(p, &pal, l.recent, "", Kind::Secondary, look, Id::new("Search recent"));
+        self.icon(p, icon::RECENT, glyph::RECENT, 15.0 * pose.scale(), pose.rect(l.recent), pal.muted);
         let (count, bad) = self.count_line();
         // The full date-read status has its own line under the table.
         let count = match count.as_str() {
@@ -2044,12 +2036,8 @@ impl Page {
         for (k, ((chip_model, model, _), w)) in models.into_iter().zip(widths).enumerate() {
             let on = &lit[k];
             let r = Rect::new(x, l.chips.y, w, chip::HEIGHT);
-            let hovered = self.hover == Some(Hover::Chip(k));
             let open = self.ui.open_chip() == Some(k);
-            self.chip_pill(p, r, &chip_model, on.is_some(), hovered, open);
-            if !model {
-                p.icon(glyph::DOWN, 10.0, r.right() - 14.0, r.cy(), pal.muted);
-            }
+            self.chip_pill(p, r, &chip_model, on.is_some(), Hover::Chip(k), open, !model, Id::new(("Search chip", k)));
             self.ui.chips.push(r);
             x += w + 6.0;
         }
@@ -2059,7 +2047,7 @@ impl Page {
             let chip_model = Chip::new(format!("Filter: {pattern}")).removable();
             let w = crate::theme_style::chip_width(p, &chip_model).min(CHIP_MAX).min((l.scope.x - 8.0 - x).max(0.0));
             let r = Rect::new(x, l.chips.y, w, chip::HEIGHT);
-            self.chip_pill(p, r, &chip_model, true, self.hover == Some(Hover::FilterChip), false);
+            self.chip_pill(p, r, &chip_model, true, Hover::FilterChip, false, false, Id::new("Search filter chip"));
             self.ui.filter_chip = Some(r);
         }
         // "Search in": a button with what is searched, over the places' menu
@@ -2069,11 +2057,12 @@ impl Page {
         } else {
             search_ui::scope_label(&self.places, self.reading.len() + self.more.pending_reads())
         };
-        let hovered = self.hover == Some(Hover::Scope) || self.ui.menu.as_ref().is_some_and(|(f, _)| *f == search_ui::Anchor::Scope);
-        p.theme_frame(l.scope, 6.0, if hovered { pal.hover } else { ink.card }, ink.edge);
+        let open = self.ui.menu.as_ref().is_some_and(|(f, _)| *f == search_ui::Anchor::Scope);
+        let pose = button::draw_named(p, &pal, l.scope, "", Kind::Secondary, blook(self, Hover::Scope, false, open), Id::new("Search scope"));
+        let scope_rect = pose.rect(l.scope);
         let word = format!("Search in: {scope}");
-        p.theme_text(Face::Ui, 12.0, l.scope.x + 10.0, l.scope.cy(), &word, pal.muted, (l.scope.w - 34.0).max(0.0));
-        p.icon(glyph::DOWN, 10.0, l.scope.right() - 14.0, l.scope.cy(), pal.muted);
+        p.theme_text(Face::Ui, 12.0 * pose.scale(), scope_rect.x + 10.0, scope_rect.cy(), &word, pal.muted, (scope_rect.w - 34.0).max(0.0));
+        p.icon(glyph::DOWN, 10.0 * pose.scale(), scope_rect.right() - 14.0, scope_rect.cy(), pal.muted);
         let (hint, bad_hint) = parsed.hint.clone();
         p.theme_text(Face::Ui, 12.0, l.hint.x, l.hint.cy(), &hint, if bad_hint { pal.warn } else { pal.faint }, l.hint.w);
 
@@ -2095,7 +2084,9 @@ impl Page {
         };
         let any_rows = !self.hits.rows.is_empty();
         // the tick for every row takes a press only while the rows are the answer to act on
-        table::draw_header_check(p, &pal, self.table.cell(l.header, 0), all, Tick { on: all == TickState::Checked, enabled: any_rows && self.live(), focused: false });
+        check::draw_named(p, &pal, table::check_box(self.table.cell(l.header, 0)), all,
+            Tick { on: all == TickState::Checked, enabled: any_rows && self.live(), focused: false },
+            ChoiceLook::default(), Id::new("Search select all"));
 
         let rows = self.rows(l.rows);
         let clip = p.clip(l.rows);
@@ -2118,18 +2109,18 @@ impl Page {
                 p.fill(r, ink.stripe);
             }
             let at_cursor = self.cursor == Some(i) && rows_focused;
-            if picked && !at_cursor {
-                p.fill(r, pal.on);
-            }
-            let state = RowState { selected: at_cursor, hovered: self.hover == Some(Hover::Row(i)), pressed: false, high_contrast: self.high_contrast };
-            let style = crate::theme_style::Style::current();
-            style.table_row(p, &pal, r, state);
+            let hit = Hover::Row(i);
+            let row_id = Id::new(("Search result", self.hits.gen, k, id));
+            let hovered = self.hover == Some(hit);
+            let pressed = self.armed.shows_pressed(&hit, self.hover.as_ref());
+            let state = RowState { selected: picked || at_cursor, hovered, pressed, high_contrast: self.high_contrast };
+            theme_style::Style::current().table_row(p, &pal, r, row_id, state);
             let (_, on_sel) = mdshared_ui::tokens::selected(&pal, self.high_contrast);
-            let strong = if !self.high_contrast { ink.text0 } else if at_cursor { on_sel } else { pal.text };
-            let quiet = if at_cursor && self.high_contrast { on_sel } else { pal.muted };
+            let strong = if !self.high_contrast { ink.text0 } else if state.selected { on_sel } else { pal.text };
+            let quiet = if state.selected && self.high_contrast { on_sel } else { pal.muted };
             let tick_rect = table::check_box(self.table.cell(r, 0));
-            let tick_anim = anim.as_deref_mut().map(|a| (a, mdshared_ui::anim::Id::new("Search tick").with(self.hits.gen).with(i)));
-            check::draw_animated(p, &pal, tick_rect, Tick { on: picked, enabled: true, focused: false }, tick_anim);
+            check::draw_named(p, &pal, tick_rect, if picked { TickState::Checked } else { TickState::Unchecked },
+                Tick::new(picked), ChoiceLook { hovered, pressed, high_contrast: self.high_contrast, ..ChoiceLook::default() }, row_id.with("tick"));
             // the name: an icon, the stem, and the extension a step dimmer
             if let Some(c) = c_name {
                 let cell = self.table.cell(r, c);

@@ -802,13 +802,16 @@ fn side_head(pg: &AdvisorPage, k: &mut K, side: Rect, live: bool) {
     let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
     let sw = segments::bar_width_with(k.p, &segs);
     let sr = Rect::new(side.x + 12.0, head_cy - segments::SEGMENT_H / 2.0, sw, segments::SEGMENT_H);
-    let hovered = match k.hover {
+    let tab_of = |hit: &Option<Hit>| match hit {
         Some(Hit::PaneDetails) => Some(0),
         Some(Hit::PaneAsk) => Some(1),
         _ => None,
     };
+    let hovered = tab_of(&k.hover).filter(|_| live);
     let pal = k.pal;
-    let rects = segments::draw_selector_with(k.p, &pal, sr, &segs, Some(if pg.ask && live { 1 } else { 0 }), if live { hovered } else { None });
+    let state = segments::UnderlineState { selected: Some(usize::from(pg.ask && live)), hovered,
+        pressed: tab_of(&k.held).filter(|held| Some(*held) == hovered), focused: None };
+    let rects = crate::theme_style::Style::current().draw_tabs(k.p, &pal, sr, &segs, state, mdshared_ui::anim::Id::new("Advisor detail tabs"));
     if let (Some(a), Some(b), true) = (rects.first(), rects.get(1), live) {
         k.hits.push((*a, Hit::PaneDetails));
         k.hits.push((*b, Hit::PaneAsk));

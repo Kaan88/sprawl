@@ -53,7 +53,7 @@ impl Decision {
     }
 }
 
-pub fn buttons<H: Clone + PartialEq + From<Decision>>(k: &mut Kit<H>, view: Rect, y: f32, item: Item, disabled: bool) -> f32 {
+pub fn buttons<H: Clone + PartialEq + std::fmt::Debug + From<Decision>>(k: &mut Kit<H>, view: Rect, y: f32, item: Item, disabled: bool) -> f32 {
     let x = view.x + 12.0;
     let mut left = x;
     let approve = k.button_w("Approve", None, Kind::Secondary);

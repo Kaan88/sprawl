@@ -275,7 +275,9 @@ impl FileView {
                     let n = self.files[i];
                     let node = &scan.tree.nodes[n];
                     let picked = self.picks.is_picked(n);
-                    draw_row_bg(p, skin, r, i, picked, self.grid.hot == Some(Hot::Row(i)));
+                    let hovered = self.grid.hot == Some(Hot::Row(i));
+                    draw_row_bg(p, skin, r, i, mdshared_ui::anim::Id::new(("File row", &scan.tree.root_path, n)),
+                        picked, hovered, hovered && self.grid.pressed_row == Some(n));
                     let (text, quiet, _) = row_inks(skin, picked);
                     if let Some(c) = c_name {
                         let cell = self.grid.table.cell(r, c);
@@ -374,6 +376,7 @@ impl FileView {
             self.picks.menu_on(self.files[k]);
             return Reaction { redraw: true, row_menu: Some((x, y)), ..Reaction::default() };
         }
+        self.grid.pressed_row = Some(self.files[k]);
         // Ctrl adds or takes away a row, Shift picks the run from the keyboard's row; neither on
         // a double click, which picks the row alone (`row_tapped_inner`)
         let (ctrl, shift) = if clicks >= 2 { (false, false) } else { (mods.ctrl, mods.shift) };
@@ -387,6 +390,7 @@ impl FileView {
             return Reaction::default();
         }
         let (right, g) = self.geos(area);
+        let released_row = self.grid.pressed_row.take().is_some();
         if let Some((click, mut reaction)) = self.grid.release_header(&g, x, y) {
             if let Some(c) = click {
                 if self.sort_by_column(c) {
@@ -398,7 +402,7 @@ impl FileView {
         if self.types.release(right, x, y) {
             return Reaction::redraw();
         }
-        Reaction::default()
+        Reaction { redraw: released_row, ..Reaction::default() }
     }
 
     /// The wheel at `(x, y)`, `dy` positive to scroll up: true when the view scrolled.
@@ -413,6 +417,7 @@ impl FileView {
     /// Lets go of any press held (the window lost the keyboard).
     pub fn cancel(&mut self) {
         self.grid.cancel();
+        self.types.cancel();
     }
 
     /// The keyboard's row, or the first.

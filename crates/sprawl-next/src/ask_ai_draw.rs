@@ -8,13 +8,13 @@ use crate::kit::Kit;
 
 pub const REPLY_CHECK: &str = "Verify this AI reply before cleaning.";
 
-pub fn button<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, x: f32, y: f32, w: f32, label: &str, hit: Hit) {
+pub fn button<H: Clone + PartialEq + std::fmt::Debug + From<Hit>>(k: &mut Kit<H>, x: f32, y: f32, w: f32, label: &str, hit: Hit) {
     let width = k.button_w(label, None, Kind::Secondary).min(w);
     k.button(Rect::new(x, y, width, 26.0), label, None, Kind::Secondary, hit.into(), false);
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn pane<H: Clone + PartialEq + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y: f32, ai: &mut Pane,
+pub fn pane<H: Clone + PartialEq + std::fmt::Debug + From<Hit>>(k: &mut Kit<H>, view: Rect, mut y: f32, ai: &mut Pane,
     examples: &[&str], caret_on: bool, more: bool, available: bool, pending: (usize, usize), saved_more: Option<&str>) -> f32 {
     let x = view.x + 12.0;
     let w = (view.w - 26.0).max(1.0);

@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use mdshared_ui::anim::Animator;
+use mdshared_ui::anim::Id;
 use crate::theme_style::button::{self, Kind};
-use mdshared_ui::dropdown::{self, Dropdown};
+use crate::theme_style::{self, dropdown::{self, Dropdown}};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::slider::{draw_progress_indeterminate, draw_progress_indeterminate_at, draw_progress_with, ProgressLook};
@@ -291,25 +291,24 @@ impl Header {
 
     /// Draws the three cards in the header's row. The picker's open list is drawn apart, over
     /// everything, by [`draw_list`](Self::draw_list).
-    pub fn paint(&mut self, p: &mut Painter, row: Rect, look: &Look, anim: Option<&mut Animator>, logo: Option<&mdshared_text::image::Image>) {
+    pub fn paint(&mut self, p: &mut Painter, row: Rect, look: &Look, logo: Option<&mdshared_text::image::Image>) {
         let c = cards(row);
         let (pal, ink) = (look.pal, look.ink);
         for card in [c.select, c.facts, c.brand] {
-            p.shadow_with(card, 8.0, pal.dark, 0.35);
             crate::theme_style::card(p, &pal, card, 8.0, ink.card, pal.line);
         }
-        self.paint_select(p, c.select, look, anim);
+        self.paint_select(p, c.select, look);
         self.paint_facts(p, c.facts, look);
         paint_brand(p, c.brand, &pal, &ink, logo);
     }
 
     /// The picker's open list, over everything in `window`.
-    pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, window: Rect, travel: f32, opacity: f32) {
-        dropdown::draw_dropdown_menu_styled(p, pal, &mut self.drive, window, travel, opacity);
+    pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, window: Rect) {
+        dropdown::draw_menu(p, pal, &mut self.drive, window, Id::new("Drive picker"));
     }
 
     /// The picker card: Select:, the drive drop-down, Scan (or Stop), the status line and its bar.
-    fn paint_select(&mut self, p: &mut Painter, card: Rect, look: &Look, mut anim: Option<&mut Animator>) {
+    fn paint_select(&mut self, p: &mut Painter, card: Rect, look: &Look) {
         let pal = &look.pal;
         let content = content_of(card);
         let row = Rect::new(content.x, content.y, content.w, CTL_H);
@@ -320,25 +319,27 @@ impl Header {
         let pick_x = row.x + label_w + 8.0;
         self.picker_at = Rect::new(pick_x, row.y, (self.scan_at.x - 8.0 - pick_x).max(0.0), CTL_H);
         let dlook = dropdown::Look { hovered: look.hover == Some(Hover::Drive), focused: false, disabled: self.drives.is_empty() };
-        let style = crate::theme_style::Style::current();
-        dropdown::draw_dropdown_styled(p, &style.field_palette(*pal), self.picker_at, &self.drive, dlook, style.field(), look.high_contrast);
+        dropdown::draw(p, pal, self.picker_at, &self.drive, dlook, Id::new("Drive picker"));
         // Scan, or Stop while a scan runs: the WinUI front end's one button, its word and icon
         // changing (Stop is a plain button in the mockup)
         let scanning = self.job.is_some();
         let blook = button::Look { hovered: look.hover == Some(Hover::Scan), pressed: look.pressed == Some(Hover::Scan), high_contrast: look.high_contrast, ..button::Look::default() };
         let (word, code, stock) = if scanning { ("Stop", '\u{E71A}', glyph::CLOSE) } else { ("Scan", icon::SEARCH, glyph::SEARCH) };
         let kind = if scanning { Kind::Secondary } else { Kind::Primary };
+        let id = Id::new("scan button");
         if !look.icon_face {
-            button::draw_with_icon(p, pal, self.scan_at, Some(stock), word, kind, blook);
+            button::draw_icon_named(p, pal, self.scan_at, Some(stock), word, kind, blook, id);
         } else {
             // the button is drawn bare, and the system's icon and the word are put in it as
             // the button puts its own (13 px icon, 6 px apart, as the WinUI button's)
-            button::draw_live(p, pal, self.scan_at, "", kind, blook, anim.as_deref_mut().map(|a| (a, mdshared_ui::anim::Id::new("scan button"))));
-            let w = p.theme_measure(if scanning { Face::Ui } else { Face::Semibold }, 13.0, word);
+            let pose = button::draw_named(p, pal, self.scan_at, "", kind, blook, id);
+            let at = pose.rect(self.scan_at);
+            let size = 13.0 * pose.scale();
+            let w = p.theme_measure(if scanning { Face::Ui } else { Face::Semibold }, size, word);
             let fill = if scanning { pal.text } else { pal.on_accent };
-            let x = self.scan_at.x + (self.scan_at.w - 13.0 - 6.0 - w) / 2.0;
-            p.system_icon(code, 13.0, Rect::new(x, self.scan_at.y, 13.0, self.scan_at.h), fill);
-            p.theme_text(if scanning { Face::Ui } else { Face::Semibold }, 13.0, x + 19.0, self.scan_at.cy(), word, fill, w + 1.0);
+            let x = at.x + (at.w - size - 6.0 - w) / 2.0;
+            p.system_icon(code, size, Rect::new(x, at.y, size, at.h), fill);
+            p.theme_text(if scanning { Face::Ui } else { Face::Semibold }, size, x + size + 6.0, at.cy(), word, fill, w + 1.0);
         }
         // the status line 10 px under the row, and the 3 px bar 7 px under that
         let line = Rect::new(content.x, row.bottom() + 10.0, content.w, LINE_H);
@@ -346,10 +347,10 @@ impl Header {
         let bar = Rect::new(content.x, line.bottom() + 7.0, content.w, 3.0);
         let thin = bar_look(3.0, 3.0, pal, look.high_contrast);
         if scanning {
-            match anim {
+            theme_style::with_anim(|anim| match anim.filter(|_| theme_style::Style::current().motion != mdshared_ui::controls::surface::MotionStyle::None) {
                 Some(anim) => draw_progress_indeterminate(p, pal, anim, "scan", bar),
                 None => draw_progress_indeterminate_at(p, pal, bar, Some(0.4)),
-            }
+            });
         } else {
             draw_progress_with(p, pal, bar, if self.ended { 1.0 } else { 0.0 }, thin);
         }

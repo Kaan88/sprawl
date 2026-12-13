@@ -10,7 +10,7 @@
 use crate::theme_style::DrawTheme;
 use std::time::Instant;
 
-use mdshared_ui::flyout::{self, Flyout, Outcome, Side};
+use mdshared_ui::flyout::{Flyout, Outcome, Side};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
 use mdshared_ui::slider::draw_spinner_at;
 use mdshared_ui::submenu::RootAlign;
@@ -179,22 +179,26 @@ impl Activity {
         let mut card = Flyout::new(self.pill, (w, h)).side(Side::Below).align(RootAlign::Right);
         card.place_in(window);
         let inner = card.content_rect();
-        flyout::draw_card(p, pal, card.rect());
-        p.theme_text(Face::Ui, 12.0, inner.x + ROW_PAD, inner.y + TITLE_H / 2.0 - 2.0, "Running now", pal.faint, inner.w - 2.0 * ROW_PAD);
         self.rows.clear();
-        let mut y = inner.y + TITLE_H;
-        let lit = if high_contrast { pal.on } else { pal.hover };
-        for (i, j) in listed.iter().enumerate() {
-            let row = Rect::new(inner.x, y, inner.w, ROW_H);
-            if hovered == Some(i) || self.cursor == Some(i) {
-                p.rbox(row, 4.0, lit);
+        use crate::theme_style::{self, Style};
+        use mdshared_ui::anim::Id;
+        theme_style::panel(p, card.rect().inset(-24.0), Id::new("Activity panel"), |p| {
+            theme_style::card(p, pal, card.rect(), 8.0, pal.popup, pal.popup_line);
+            p.theme_text(Face::Ui, 12.0, inner.x + ROW_PAD, inner.y + TITLE_H / 2.0 - 2.0, "Running now", pal.faint, inner.w - 2.0 * ROW_PAD);
+            let mut y = inner.y + TITLE_H;
+            for (i, j) in listed.iter().enumerate() {
+                let row = Rect::new(inner.x, y, inner.w, ROW_H);
+                let selected = self.cursor == Some(i);
+                Style::current().table_row(p, pal, row, Id::new(("Activity row", j.key)),
+                    mdshared_ui::table::RowState { selected, hovered: hovered == Some(i), pressed: false, high_contrast });
+                let (primary, secondary) = if high_contrast && selected { (pal.on_accent, pal.on_accent) } else { (pal.text, pal.faint) };
+                let tab = tab_text(j);
+                let tab_w = p.theme_text_right(Face::Ui, 12.0, row.right() - ROW_PAD, row.cy(), &tab, secondary);
+                p.theme_text(Face::Ui, 12.0, row.x + ROW_PAD, row.cy(), &j.what, primary, (row.w - 2.0 * ROW_PAD - ROW_SPREAD - tab_w).max(0.0));
+                self.rows.push(row);
+                y += ROW_H + ROW_GAP;
             }
-            let tab = tab_text(j);
-            let tab_w = p.theme_text_right(Face::Ui, 12.0, row.right() - ROW_PAD, row.cy(), &tab, pal.faint);
-            p.theme_text(Face::Ui, 12.0, row.x + ROW_PAD, row.cy(), &j.what, pal.text, (row.w - 2.0 * ROW_PAD - ROW_SPREAD - tab_w).max(0.0));
-            self.rows.push(row);
-            y += ROW_H + ROW_GAP;
-        }
+        });
         self.card = Some(card);
     }
 

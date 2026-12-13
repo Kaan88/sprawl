@@ -1,9 +1,10 @@
 //! Resolve saved Theme picks into the toolkit's drawing styles.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use mdshared_app::backdrop::Backdrop;
-use mdshared_ui::anim::{Animator, Id};
+use mdshared_ui::anim::{Animator, Easing, Edge, Id, Motion, PageEffect, PageTransition};
 use mdshared_ui::check::{TickShape, TickStyle, TickWell};
 use mdshared_ui::controls::{ChoiceLook, surface::{Depth, Finish, MotionStyle, PressStyle, State, Surface}};
 use mdshared_ui::gfx::{Along, Face, Painter, Rect, Rgb, mix, rgb};
@@ -133,7 +134,7 @@ impl Default for Style {
             round_ticks: false,
             bars: Bars::Solid,
             selection: Selection::Fill,
-            press: PressStyle::None,
+            press: PressStyle::LiftAndSink,
             motion: MotionStyle::Subtle,
             finish: Finish::Flat,
             small_text: SmallText::Grey,
@@ -146,6 +147,82 @@ impl Default for Style {
 
 thread_local! {
     static DRAW_STYLE: Cell<Style> = Cell::new(Style::default());
+    static DRAW_ANIMATOR: RefCell<Option<Animator>> = const { RefCell::new(None) };
+}
+
+/// Shares the frame clock with nested painters, including bodies reached through the tab
+/// trait. Only leaf painters borrow it, and the window gets it back before ending the frame.
+pub(crate) struct DrawingMotion<'a> {
+    destination: Option<&'a mut Animator>,
+    previous: Option<Animator>,
+}
+
+impl Drop for DrawingMotion<'_> {
+    fn drop(&mut self) {
+        if let Some(destination) = self.destination.take() {
+            *destination = DRAW_ANIMATOR.replace(self.previous.take()).expect("drawing animator");
+        }
+    }
+}
+
+pub(crate) fn motion_scope(anim: Option<&mut Animator>) -> DrawingMotion<'_> {
+    let Some(destination) = anim else {
+        return DrawingMotion { destination: None, previous: None };
+    };
+    let previous = DRAW_ANIMATOR.replace(Some(std::mem::take(destination)));
+    DrawingMotion { destination: Some(destination), previous }
+}
+
+pub(crate) fn with_anim<R>(draw: impl FnOnce(Option<&mut Animator>) -> R) -> R {
+    DRAW_ANIMATOR.with_borrow_mut(|anim| draw(anim.as_mut()))
+}
+
+pub(crate) struct Navigation<K> {
+    id: &'static str,
+    shown: Option<K>,
+    transition: PageTransition,
+}
+
+impl<K: Copy + Eq> Navigation<K> {
+    pub fn new(id: &'static str) -> Self {
+        Self { id, shown: None, transition: PageTransition::new(id) }
+    }
+
+    /// Capture the last presented pixels before the new content is painted.
+    pub fn begin(&mut self, p: &Painter, r: Rect, shown: K, from: Edge, style: Style) {
+        let changed = self.shown.replace(shown).is_some_and(|old| old != shown);
+        with_anim(|anim| {
+            let Some(anim) = anim else { return };
+            if style.motion == MotionStyle::None || style.high_contrast {
+                self.transition.cancel(anim);
+            } else if changed {
+                let effect = match style.motion {
+                    MotionStyle::Lively => PageEffect::SlideFade { from, distance: 16.0 },
+                    _ => PageEffect::Crossfade,
+                };
+                self.transition = PageTransition::new(self.id).with_timing(style.duration(), Easing::EASE);
+                self.transition.begin(anim, p, r, effect);
+            }
+        });
+    }
+
+    pub fn apply(&mut self, p: &mut Painter, r: Rect) {
+        if !self.transition.running() { return; }
+        with_anim(|anim| {
+            let Some(anim) = anim else { return };
+            // PageTransition blends its entire snapshot, including outside the paint clip.
+            // If another producer damaged only part of it, request a full animation frame.
+            let clip = p.clip(r);
+            let covered = p.clip(r);
+            p.restore(clip);
+            if covered == p.dev_rect(r) {
+                self.transition.apply(anim, p, r);
+            } else {
+                anim.keep(self.id);
+                anim.wake_at(std::time::Instant::now());
+            }
+        });
+    }
 }
 
 /// Sprawl's painting helpers share the style of the window or Settings draft being drawn.
@@ -205,8 +282,7 @@ impl Style {
                 "pressin" => PressStyle::PressIn,
                 "fade" => PressStyle::ClearFade,
                 "faint" => PressStyle::Faint,
-                // Keep the port's current pointer feedback for the owner's default.
-                _ => PressStyle::None,
+                _ => PressStyle::LiftAndSink,
             },
             motion: if reduced_motion || picks.name("motion") == "none" {
                 None
@@ -265,40 +341,112 @@ impl Style {
     }
 
     pub fn tab_style(self) -> TabStyle {
-        if self.tabs == TabShape::Underline && self.corners == Corners::Default
-            && self.press == PressStyle::None && self.finish == Finish::Flat && self.motion == MotionStyle::Subtle
-        {
-            return TabStyle::default();
-        }
         TabStyle {
             shape: self.tabs,
             radius: self.corners.control(),
             press: self.styled_press(),
-            motion: self.motion,
+            motion: if self.high_contrast { MotionStyle::None } else { self.motion },
             finish: self.finish,
             high_contrast: self.high_contrast,
         }
     }
 
+    pub fn draw_tabs(self, p: &mut Painter, pal: &Palette, r: Rect, tabs: &[mdshared_ui::segments::Segment],
+        state: mdshared_ui::segments::UnderlineState, id: Id,
+    ) -> Vec<Rect> {
+        use mdshared_ui::segments::draw_tabs_styled;
+        let style = self.tab_style();
+        let fading = if style.shape == TabShape::Pills && style.motion != MotionStyle::None {
+            (0..tabs.len()).filter_map(|i| {
+                let selected = state.selected == Some(i);
+                let coverage = self.amount(id.with(("pill selection", i)), selected);
+                (coverage != f32::from(selected)).then_some((i, coverage))
+            }).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        with_anim(|mut anim| {
+            let mut base = state;
+            if fading.iter().any(|&(i, _)| state.selected == Some(i)) {
+                base.selected = None;
+            }
+            let rects = draw_tabs_styled(p, pal, r, tabs, base, style, anim.as_deref_mut().map(|a| (a, id)));
+            for (i, coverage) in fading {
+                let Some(rect) = rects.get(i).filter(|r| r.w > 0.0 && coverage > 0.0) else { continue };
+                let room = mdshared_ui::segments::styled_tabs_damage(*rect, style);
+                let clip = p.clip(room);
+                let under = p.snapshot(room);
+                draw_tabs_styled(p, pal, r, tabs, mdshared_ui::segments::UnderlineState { selected: Some(i), ..state },
+                    style, anim.as_deref_mut().map(|a| (a, id)));
+                p.fade(&under, coverage);
+                p.restore(clip);
+            }
+            rects
+        })
+    }
+
     fn styled_press(self) -> PressStyle {
         if self.high_contrast {
             PressStyle::None
-        } else if self.press == PressStyle::None {
-            PressStyle::LiftAndSink
         } else {
             self.press
         }
     }
 
-    fn pose(self, hovered: bool, pressed: bool, primary: bool, anim: Option<(&mut Animator, Id)>) -> Option<mdshared_ui::controls::surface::Pose> {
-        if self.high_contrast || (self.press == PressStyle::None && self.motion == MotionStyle::Subtle) {
+    fn pose(self, id: Id, hovered: bool, pressed: bool, primary: bool) -> Option<mdshared_ui::controls::surface::Pose> {
+        if self.high_contrast {
             return None;
         }
         let state = if pressed { State::Pressed } else if hovered { State::Hovered } else { State::Rest };
         let press = self.styled_press();
-        Some(match anim {
-            Some((anim, id)) => press.animate(anim, id, state, self.motion, primary),
+        Some(with_anim(|anim| match anim {
+            Some(anim) => press.animate(anim, id, state, self.motion, primary),
             None => press.pose(state, self.motion, primary),
+        }))
+    }
+
+    fn duration(self) -> Duration {
+        match self.motion {
+            MotionStyle::None => Duration::ZERO,
+            MotionStyle::Subtle => Duration::from_millis(160),
+            MotionStyle::Lively => Duration::from_millis(340),
+        }
+    }
+
+    fn fade(self) -> Motion {
+        if self.high_contrast { Motion::SNAP } else { self.motion.fade() }
+    }
+
+    fn pointer_wash(self, pal: &Palette, id: Id, hovered: bool, pressed: bool) -> (Rgb, f32) {
+        let hover = self.amount(id.with("hover"), hovered || pressed);
+        let down = self.amount(id.with("press"), pressed);
+        let strength = match self.press {
+            PressStyle::Faint => 0.38,
+            PressStyle::PressIn => 0.95,
+            PressStyle::ClearFade => 0.85,
+            _ => 0.72,
+        };
+        (mix(pal.hover, pal.press, down), hover * strength)
+    }
+
+    pub fn amount(self, id: Id, active: bool) -> f32 {
+        with_anim(|anim| anim.map_or(f32::from(active), |anim| anim.toggle(id, active, self.fade())))
+    }
+
+    pub fn entrance(self, id: Id, open: bool) -> (f32, f32) {
+        with_anim(|anim| {
+            let Some(anim) = anim else { return (1.0, 1.0) };
+            let travel = id.with("travel");
+            let opacity = id.with("opacity");
+            if !open || self.high_contrast || self.motion == MotionStyle::None {
+                anim.forget(travel);
+                anim.forget(opacity);
+                return (1.0, 1.0);
+            }
+            let travel = if self.motion == MotionStyle::Lively {
+                anim.value_from(travel, 0.0, 1.0, self.motion.transition())
+            } else { 1.0 };
+            (travel, anim.value_from(opacity, 0.0, 1.0, self.fade()))
         })
     }
 
@@ -336,6 +484,10 @@ impl Style {
         look.hover_radius = self.control_radius(look.hover_radius);
         look.text *= self.text_scale;
         look.row = (look.row * self.text_scale).ceil();
+        self.popup_finish(look)
+    }
+
+    fn popup_finish(self, mut look: mdshared_ui::menu::Look) -> mdshared_ui::menu::Look {
         if self.finish == Finish::SoftDepth {
             look.soft_shadow = true;
             look.shadow_strength = 1.0;
@@ -347,18 +499,6 @@ impl Style {
         if self.controls != Controls::Stock || self.high_contrast { return pal; }
         let standard = if pal.dark { mdshared_ui::theme::DARK } else { mdshared_ui::theme::LIGHT };
         Palette { field: standard.field, line: standard.line, hover: standard.hover, ..pal }
-    }
-
-    pub fn menu_travel(self, anim: Option<&mut Animator>, name: &'static str, open: bool) -> (f32, f32) {
-        let Some(anim) = anim else { return (1.0, 1.0) };
-        let id = Id::new(name);
-        if !open || self.motion != MotionStyle::Lively {
-            anim.forget(id.with("travel"));
-            anim.forget(id.with("opacity"));
-            return (1.0, 1.0);
-        }
-        (anim.value_from(id.with("travel"), 0.0, 1.0, self.motion.transition()),
-         anim.value_from(id.with("opacity"), 0.0, 1.0, self.motion.fade()))
     }
 
     pub fn filled_switches(self) -> bool {
@@ -373,13 +513,17 @@ impl Style {
         }, anim);
     }
 
+    pub fn draw_form(self, form: &mut mdshared_ui::settings::Form, p: &mut Painter, pal: &Palette, r: Rect, caret: bool, id: Id) {
+        form.set_high_contrast(self.high_contrast);
+        with_anim(|anim| match anim {
+            Some(anim) if self.motion != MotionStyle::None => form.draw_animated(p, pal, r, caret, anim, id),
+            _ => form.draw(p, pal, r, caret),
+        });
+    }
+
     fn tick(self, pressed: bool) -> TickStyle {
         let shape = if self.round_ticks {
             TickShape::Round
-        } else if self.corners == Corners::Default && self.controls != Controls::SoftFilled
-            && self.press == PressStyle::None && self.finish == Finish::Flat && self.motion == MotionStyle::Subtle
-        {
-            TickShape::Toolkit
         } else {
             TickShape::Square(self.corners.tick())
         };
@@ -394,15 +538,26 @@ impl Style {
         }
     }
 
-    pub fn table_row(self, p: &mut Painter, pal: &Palette, r: Rect, state: mdshared_ui::table::RowState) {
-        use mdshared_ui::table::{Selection as ToolkitSelection, draw_row_fill, draw_row_fill_rounded};
-        if self.high_contrast || state.high_contrast || self.selection == Selection::Fill {
+    pub fn table_row(self, p: &mut Painter, pal: &Palette, r: Rect, id: Id, state: mdshared_ui::table::RowState) {
+        use mdshared_ui::table::{Selection as ToolkitSelection, draw_row_fill_rounded};
+        if self.high_contrast || state.high_contrast {
             draw_row_fill_rounded(p, pal, r, state, ToolkitSelection::Marked, self.control_radius(0.0));
-        } else if state.selected {
-            if self.selection_fill() { p.rbox(r, self.control_radius(0.0), pal.on); }
-            self.selection_bar(p, pal, r, true);
-        } else {
-            draw_row_fill(p, pal, r, state, ToolkitSelection::Marked);
+            return;
+        }
+        let selected = self.amount(id.with("selection"), state.selected);
+        let radius = self.control_radius(0.0);
+        if self.selection_fill() && selected > 0.0 {
+            p.rbox_a(r, radius, pal.on, selected);
+        }
+        let (ink, opacity) = self.pointer_wash(pal, id, state.hovered, state.pressed);
+        let pose = self.pose(id.with("feedback"), state.hovered, state.pressed, false).unwrap_or_default();
+        if opacity > 0.0 {
+            // Keep text and hit targets stationary in a table. Only the pointer wash moves.
+            let wash = pose.rect(r).inset(1.0);
+            p.rbox_a(wash, radius, ink, opacity);
+        }
+        if selected > 0.0 && self.selection != Selection::Fill {
+            p.rbox_a(Rect::new(r.x + 1.0, r.y + 4.0, 3.0, (r.h - 8.0).max(0.0)), 1.5, pal.accent, selected);
         }
     }
 
@@ -463,13 +618,151 @@ impl Style {
     }
 }
 
+pub(crate) mod dropdown {
+    pub use mdshared_ui::dropdown::{Dropdown, Look};
+
+    use super::*;
+
+    pub fn draw<T>(p: &mut Painter, pal: &Palette, r: Rect, dropdown: &Dropdown<T>, look: Look, id: Id) {
+        let style = Style::current();
+        if style.high_contrast || look.disabled {
+            mdshared_ui::dropdown::draw_dropdown_styled(p, pal, r, dropdown, look, style.field(), style.high_contrast);
+            return;
+        }
+        let pal = style.field_palette(*pal);
+        let pressed = (look.hovered && dropdown.pressed()) || dropdown.is_open();
+        let feedback = style.pose(id, look.hovered, pressed, false).unwrap_or_default();
+        let posed = feedback.rect(r);
+        let (ink, opacity) = style.pointer_wash(&pal, id, look.hovered, pressed);
+        // The toolkit's styled field draws its own label, arrow and outline. Supply the
+        // sampled face colors and rectangle while keeping its hit box in the caller.
+        let fill = mix(pal.field, ink, opacity);
+        let colours = Palette { field: fill, hover: fill, press: fill, ..pal };
+        let radius = style.control_radius(6.0);
+        if style.finish == Finish::SoftDepth {
+            Surface { radius, fill: Some(fill), edge: None, finish: style.finish, depth: Depth::Control }
+                .draw(p, &pal, r, feedback);
+        }
+        mdshared_ui::dropdown::draw_dropdown_styled(p, &colours, posed, dropdown,
+            Look { hovered: false, ..look }, style.field(), false);
+        if style.finish == Finish::SoftDepth {
+            mdshared_ui::controls::surface::top_light(p, posed, radius, rgb(0xFFFFFF), if pal.dark { 0.28 } else { 0.60 });
+        }
+    }
+
+    pub fn draw_menu<T: Clone>(p: &mut Painter, pal: &Palette, dropdown: &mut Dropdown<T>, area: Rect, id: Id) {
+        let style = Style::current();
+        if let Some(menu) = dropdown.menu_mut() {
+            super::menu(p, pal, menu, area, id.with("menu"));
+        } else {
+            style.entrance(id.with("menu"), false);
+        }
+    }
+}
+
+/// Popup entrance and hover use the Theme curves. The toolkit still lays out and draws the
+/// menu, including rich rows, scrolling and keyboard highlights.
+pub(crate) fn menu<T: Clone>(p: &mut Painter, pal: &Palette, menu: &mut mdshared_ui::menu::Menu<T>, area: Rect, id: Id) {
+    menu_with(p, pal, menu, area, id, |_, _| {});
+}
+
+pub(crate) fn menu_with<T: Clone>(p: &mut Painter, pal: &Palette, menu: &mut mdshared_ui::menu::Menu<T>, area: Rect, id: Id,
+    extra: impl FnOnce(&mut Painter, &mdshared_ui::menu::Menu<T>),
+) {
+    let style = Style::current();
+    menu.set_look(style.popup_finish(menu.look()));
+    menu.set_high_contrast(style.high_contrast);
+    menu.place_in(p, area);
+    panel(p, menu.drawn_bounds(), id, |p| {
+        let hover = menu.hover;
+        let fading = if style.motion == MotionStyle::None || style.high_contrast {
+            Vec::new()
+        } else {
+            with_anim(|anim| {
+                let Some(anim) = anim else { return Vec::new() };
+                menu.items.iter().enumerate().filter_map(|(i, item)| {
+                    let on = item.enabled && hover == Some(i);
+                    let amount = anim.toggle(id.with(("item", i, &item.label)), on, style.fade());
+                    (amount != f32::from(on)).then_some((i, amount))
+                }).collect::<Vec<_>>()
+            })
+        };
+        if fading.is_empty() {
+            menu.draw_in(p, pal, area);
+        } else {
+            // Draw the settled rows in one pass. For the rows changing highlight, blend
+            // the actual highlighted toolkit row into its unhighlighted pixels in place.
+            if fading.iter().any(|(i, _)| Some(*i) == hover) {
+                menu.hover = None;
+            }
+            menu.draw_in(p, pal, area);
+            for (i, amount) in fading {
+                let row = menu.row_rect(i);
+                if amount <= 0.0 || row.h <= 0.0 { continue; }
+                let clip = p.clip(row);
+                let under = p.snapshot(row);
+                menu.hover = Some(i);
+                menu.draw_in(p, pal, area);
+                p.fade(&under, amount);
+                p.restore(clip);
+            }
+            menu.hover = hover;
+        }
+        extra(p, menu);
+        if style.finish == Finish::SoftDepth {
+            mdshared_ui::controls::surface::top_light(p, menu.rect(), menu.look().radius, rgb(0xFFFFFF), if pal.dark { 0.30 } else { 0.60 });
+        }
+    });
+}
+
+/// A panel with app-owned drawing and input. Keep its final layout throughout the reveal.
+pub(crate) fn panel(p: &mut Painter, bounds: Rect, id: Id, draw: impl FnOnce(&mut Painter)) {
+    let (travel, opacity) = Style::current().entrance(id, true);
+    if opacity >= 1.0 && travel == 1.0 {
+        draw(p);
+        return;
+    }
+    let shift = -6.0 * (1.0 - travel);
+    let under = p.snapshot(bounds.inset(-shift.abs()));
+    let offset = p.offset(0.0, shift);
+    draw(p);
+    p.restore_offset(offset);
+    p.fade(&under, opacity);
+}
+
+pub(crate) fn cascade<T: Clone>(p: &mut Painter, pal: &Palette, menu: &mut mdshared_ui::submenu::Cascade<T>, area: Rect, id: Id) {
+    menu.place_in(p, area);
+    panel(p, menu.presence_bounds(), id, |p| menu.draw_in(p, pal, area));
+}
+
+pub(crate) fn field_menus(p: &mut Painter, pal: &Palette, input: &mut mdshared_ui::textfield::FieldInput, area: Rect, id: Id) {
+    if let Some(menu) = input.menu_mut() {
+        cascade(p, pal, menu, area, id.with("context"));
+    }
+    if let Some(menu) = input.edit_menu_mut() {
+        cascade(p, pal, menu, area, id.with("edit"));
+    }
+}
+
+pub(crate) fn strip_menus<T: Clone>(p: &mut Painter, pal: &Palette, strip: &mut mdshared_ui::menu_strip::MenuStrip<T>, area: Rect) {
+    let Some(title) = strip.open() else { return };
+    let tab = strip.tab_rect(title);
+    let Some(cascade) = strip.cascade_mut() else { return };
+    cascade.place_in(p, area);
+    let r = cascade.presence_bounds();
+    let (x, y) = (r.x.min(tab.x), r.y.min(tab.y));
+    let bounds = Rect::new(x, y, r.right().max(tab.right()) - x, r.bottom().max(tab.bottom()) - y);
+    panel(p, bounds, Id::new(("Menu bar", title)), |p| mdshared_ui::menu_strip::draw_menus(p, pal, strip, area));
+}
+
 pub(crate) mod button {
     pub use mdshared_ui::controls::button::*;
 
     use super::*;
 
+    #[track_caller]
     pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, label: &str, kind: Kind, look: Look) {
-        draw_live(p, pal, r, label, kind, look, None);
+        draw_named(p, pal, r, label, kind, look, Id::new((std::panic::Location::caller(), label)));
     }
 
     fn label_face(kind: Kind) -> Face {
@@ -483,20 +776,23 @@ pub(crate) mod button {
         (p.theme_measure(label_face(kind), TEXT, label) + 2.0 * PAD).round()
     }
 
-    pub fn draw_live(p: &mut Painter, pal: &Palette, r: Rect, label: &str, kind: Kind, look: Look, anim: Option<(&mut Animator, Id)>) {
+    /// Draw the button and return the pose for any caller-drawn content (for example a system icon).
+    pub fn draw_named(p: &mut Painter, pal: &Palette, r: Rect, label: &str, kind: Kind, look: Look, id: Id) -> mdshared_ui::controls::surface::Pose {
         let style = Style::current();
-        let feedback = style.pose(look.hovered, look.pressed, kind == Kind::Primary, anim);
+        let state = look.surface_state();
+        let feedback = style.pose(id, state == State::Hovered, state == State::Pressed, kind == Kind::Primary);
         let appearance = SurfaceStyle { radius: style.corners.control(), finish: style.finish, feedback };
+        let pose = feedback.filter(|_| !look.disabled && !look.high_contrast).unwrap_or_default();
         if style.text_scale == 1.0 || label.is_empty() {
             draw_styled(p, pal, r, label, kind, look, appearance);
-            return;
+            return pose;
         }
         draw_styled(p, pal, r, "", kind, look, appearance);
-        let pose = feedback.filter(|_| !look.disabled).unwrap_or_default();
         let posed = pose.rect(r);
         let clip = p.clip(posed);
         p.theme_text_center(label_face(kind), TEXT * pose.scale(), posed.inset(PAD / 2.0), label, label_ink(pal, kind, look));
         p.restore(clip);
+        pose
     }
     fn label_ink(pal: &Palette, kind: Kind, look: Look) -> Rgb {
         if look.disabled { pal.faint }
@@ -508,16 +804,18 @@ pub(crate) mod button {
         else { pal.text }
     }
 
+    #[track_caller]
     pub fn draw_with_icon(p: &mut Painter, pal: &Palette, r: Rect, icon: Option<&str>, label: &str, kind: Kind, look: Look) {
+        draw_icon_named(p, pal, r, icon, label, kind, look, Id::new((std::panic::Location::caller(), label)));
+    }
+
+    pub fn draw_icon_named(p: &mut Painter, pal: &Palette, r: Rect, icon: Option<&str>, label: &str, kind: Kind, look: Look, id: Id) {
         let style = Style::current();
-        let feedback = style.pose(look.hovered, look.pressed, kind == Kind::Primary, None);
-        let appearance = SurfaceStyle { radius: style.corners.control(), finish: style.finish, feedback };
-        if (appearance == SurfaceStyle::default() && style.text_scale == 1.0) || style.high_contrast {
+        if style.high_contrast || look.high_contrast {
             return mdshared_ui::controls::button::draw_with_icon(p, pal, r, icon, label, kind, look);
         }
-        let Some(icon) = icon else { return draw(p, pal, r, label, kind, look) };
-        draw_styled(p, pal, r, "", kind, look, appearance);
-        let pose = feedback.filter(|_| !look.disabled).unwrap_or_default();
+        let Some(icon) = icon else { draw_named(p, pal, r, label, kind, look, id); return };
+        let pose = draw_named(p, pal, r, "", kind, look, id);
         let rect = pose.rect(r);
         let clip = p.clip(rect);
         let size = TEXT * pose.scale();
@@ -545,10 +843,18 @@ pub(crate) mod field {
 pub(crate) mod checkbox {
     pub use mdshared_ui::controls::checkbox::*;
 
-    use super::{ChoiceLook, Painter, Palette, Rect, Style};
+    use super::{ChoiceLook, Id, Painter, Palette, Rect, Style, with_anim};
 
+    #[track_caller]
     pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, label: &str, state: State, look: ChoiceLook) {
-        draw_styled(p, pal, r, label, state, look, Style::current().tick(look.pressed), None);
+        let id = Id::new((std::panic::Location::caller(), label));
+        let style = Style::current();
+        let feedback = style.pose(id, look.hovered && !look.disabled, look.pressed && !look.disabled, false).unwrap_or_default();
+        let posed = feedback.rect(r);
+        let (ink, opacity) = style.pointer_wash(pal, id, look.hovered && !look.disabled, look.pressed && !look.disabled);
+        if !style.high_contrast && opacity > 0.0 { p.rbox_a(posed, 5.0, ink, opacity); }
+        let look = if style.high_contrast { look } else { ChoiceLook { hovered: false, pressed: false, ..look } };
+        with_anim(|anim| draw_styled(p, pal, posed, label, state, look, style.tick(false), anim.map(|a| (a, id))));
     }
 }
 
@@ -557,44 +863,60 @@ pub(crate) mod check {
 
     use super::*;
 
-    pub fn draw_tick_state(p: &mut Painter, pal: &Palette, r: Rect, state: mdshared_ui::controls::checkbox::State, tick: Tick) {
-        draw_tick_styled(p, pal, r, state, tick, Style::current().tick(false), None);
-    }
-
-    pub fn draw_animated(p: &mut Painter, pal: &Palette, r: Rect, tick: Tick, anim: Option<(&mut Animator, Id)>) {
-        let state = if tick.on { mdshared_ui::controls::checkbox::State::Checked } else { mdshared_ui::controls::checkbox::State::Unchecked };
-        draw_tick_styled(p, pal, r, state, tick, Style::current().tick(false), anim);
+    pub fn draw_named(p: &mut Painter, pal: &Palette, r: Rect, state: mdshared_ui::controls::checkbox::State, tick: Tick, look: ChoiceLook, id: Id) {
+        let style = Style::current();
+        let posed = style.pose(id.with("pointer"), tick.enabled && look.hovered, tick.enabled && look.pressed, false)
+            .unwrap_or_default().rect(r);
+        if !style.high_contrast {
+            let (ink, opacity) = style.pointer_wash(pal, id, tick.enabled && look.hovered, tick.enabled && look.pressed);
+            if opacity > 0.0 { p.rbox_a(posed, style.control_radius(5.0), ink, opacity); }
+        }
+        with_anim(|anim| draw_tick_styled(p, pal, posed, state, tick, style.tick(false), anim.map(|a| (a, id))));
     }
 
 }
 
 pub(crate) fn chip_width(p: &mut Painter, chip: &mdshared_ui::controls::chip::Chip) -> f32 {
-    let style = Style::current();
-    let width = chip.width(p);
-    if style.chips == Chips::Rectangles && style.corners == Corners::Default && style.finish == Finish::Flat && style.press == PressStyle::None && style.motion == MotionStyle::Subtle {
-        width
-    } else {
-        width.max((p.measure(Face::Semibold, 13.0, chip.label()) + 21.0).ceil())
-    }
+    chip.width(p).max((p.theme_measure(Face::Semibold, 13.0, chip.label()) + 21.0).ceil())
 }
 
-/// Draws a choice chip, using the port's current face for the default picks.
+/// Draws the chip's face, label and affordance in the same animated rectangle.
 pub(crate) fn choice_chip(
-    p: &mut Painter, pal: &Palette, r: Rect, label: &str, look: ChoiceLook, selected: bool,
-) -> bool {
-    use mdshared_ui::controls::chip::{self, ChoiceStyle, Shape};
+    p: &mut Painter, pal: &Palette, r: Rect, chip: &mdshared_ui::controls::chip::Chip,
+    look: ChoiceLook, selected: bool, arrow: bool, id: Id,
+) {
     let style = Style::current();
-    let feedback = style.pose(look.hovered, look.pressed, false, None);
-    if style.chips == Chips::Rectangles && style.corners == Corners::Default && style.finish == Finish::Flat && feedback.is_none() {
-        return false;
-    }
-    let shape = match style.chips {
-        Chips::Pills => Shape::Pill,
-        Chips::SoftPills => Shape::SoftPill,
-        Chips::Rectangles => Shape::Rectangle(style.control_radius(6.0)),
+    let feedback = style.pose(id, look.hovered && !look.disabled, look.pressed && !look.disabled, false).unwrap_or_default();
+    let selection = style.amount(id.with("selected"), selected);
+    let radius = match style.chips {
+        Chips::Pills => r.h / 2.0,
+        Chips::SoftPills => 10.0,
+        Chips::Rectangles => style.control_radius(6.0),
     };
-    chip::draw_choice(p, pal, r, label, look, ChoiceStyle { shape, selected, finish: style.finish, feedback });
-    true
+    let wash = if style.high_contrast { pal.on } else { mix(pal.field, pal.accent, 0.23) };
+    let fill = if style.high_contrast && look.pressed { pal.press }
+        else if style.high_contrast && look.hovered { pal.hover }
+        else { mix(pal.field, wash, selection) };
+    let posed = Surface { radius, fill: Some(fill), edge: Some(mix(pal.popup_line, pal.accent, selection)),
+        finish: style.finish, depth: Depth::Control }.draw(p, pal, r, feedback);
+    let clip = p.clip(posed);
+    let remove = chip.remove_rect(posed);
+    let mark = if let Some(remove) = remove {
+        Some((mdshared_ui::glyph::CLOSE, remove.cx()))
+    } else if arrow {
+        Some((mdshared_ui::glyph::DOWN, posed.right() - 14.0))
+    } else { None };
+    let ink = if look.disabled { pal.faint } else if style.high_contrast && selected { pal.on_accent } else { pal.text };
+    let label = Rect::new(posed.x + 8.0, posed.y, (posed.w - if mark.is_some() { 29.0 } else { 16.0 }).max(0.0), posed.h);
+    p.theme_text_center(if selected { Face::Semibold } else { Face::Ui }, 13.0 * feedback.scale(), label, chip.label(), ink);
+    if let Some((icon, x)) = mark {
+        p.icon(icon, 10.0 * feedback.scale(), x, posed.cy(), ink);
+    }
+    p.restore(clip);
+}
+
+pub(crate) fn hit_id<H: std::fmt::Debug>(hit: &H) -> Id {
+    Id::new((std::any::type_name::<H>(), format_args!("{hit:?}").to_string()))
 }
 
 /// Shared typography and card drawing for Sprawl-owned surfaces.
@@ -663,6 +985,181 @@ pub(crate) fn card(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, fill: R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::anim::{Clock, ManualClock, Policy};
+    use mdshared_ui::gfx::Gfx;
+    use mdshared_ui::theme::LIGHT;
+
+    fn style(motion: &str, press: &str, finish: &str, reduced: bool) -> Style {
+        let mut picks = Picks::default();
+        assert!(picks.set("motion", motion));
+        assert!(picks.set("press", press));
+        assert!(picks.set("finish", finish));
+        Style::from_picks(&picks, false, reduced)
+    }
+
+    fn save_frame(name: &str, bitmap: &Bitmap) {
+        if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
+            bitmap.write_png(&std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+        }
+    }
+
+    #[test]
+    fn motion_choice_controls_duration_travel_and_idle_deadlines() {
+        for (choice, reduced, duration) in [
+            ("none", false, 0), ("subtle", false, 160), ("lively", false, 340), ("lively", true, 0),
+        ] {
+            let style = style(choice, "liftsink", "flat", reduced);
+            assert_eq!(style.duration(), Duration::from_millis(duration));
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            anim.set_policy(Policy::Always);
+            anim.set_max_step(Duration::from_secs(1));
+            let id = Id::new("menu open");
+            let mut frame = |ms| {
+                clock.set(Duration::from_millis(ms));
+                anim.begin_frame(clock.now());
+                let pose = {
+                    let _scope = motion_scope(Some(&mut anim));
+                    style.entrance(id, true)
+                };
+                (pose, anim.end_frame())
+            };
+            let (first, deadline) = frame(0);
+            if duration == 0 {
+                assert_eq!(first, (1.0, 1.0));
+                assert!(deadline.is_none());
+            } else {
+                assert_eq!(first, (if choice == "lively" { 0.0 } else { 1.0 }, 0.0));
+                assert!(deadline.is_some());
+                let ((travel, opacity), deadline) = frame(duration / 2);
+                assert!(opacity > 0.0 && opacity < 1.0);
+                assert_eq!(travel == 1.0, choice == "subtle");
+                assert!(deadline.is_some());
+                assert!(frame(duration - 1).1.is_some());
+                assert_eq!(frame(duration), ((1.0, 1.0), None));
+                assert_eq!(frame(duration + 100), ((1.0, 1.0), None));
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_press_styles_and_finish_have_distinct_pixels() {
+        let mut gfx = Gfx::new();
+        let mut pressed = Vec::new();
+        let mut resting = Vec::new();
+        let area = Rect::new(0.0, 0.0, 380.0, 124.0);
+        let button = Rect::new(40.0, 34.0, 135.0, 44.0);
+        let id = Id::new("specimen button");
+        for press in ["liftsink", "pressin", "fade", "faint"] {
+            let _style = style("lively", press, "soft", false).scope();
+            let mut bmp = Bitmap::new(380, 124);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.fill(area, LIGHT.page);
+            button::draw_named(&mut p, &LIGHT, button, "Pressed", button::Kind::Secondary,
+                button::Look { hovered: true, pressed: true, ..Default::default() }, id);
+            save_frame(&format!("press-{press}"), &bmp);
+            assert!(!pressed.iter().any(|pixels| *pixels == bmp.pixels), "{press}");
+            pressed.push(bmp.pixels);
+        }
+        for finish in ["flat", "soft"] {
+            let _style = style("none", "liftsink", finish, false).scope();
+            let mut bmp = Bitmap::new(380, 124);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.fill(area, LIGHT.page);
+            card(&mut p, &LIGHT, Rect::new(20.0, 14.0, 334.0, 90.0), 8.0, LIGHT.pane, LIGHT.line);
+            button::draw_named(&mut p, &LIGHT, button, "Scan", button::Kind::Primary, Default::default(), id);
+            save_frame(&format!("finish-{finish}"), &bmp);
+            resting.push(bmp.pixels);
+        }
+        assert_ne!(resting[0], resting[1]);
+    }
+
+    #[test]
+    fn offscreen_frames_show_controls_and_navigation_in_flight() {
+        use mdshared_ui::controls::checkbox::State as TickState;
+        use mdshared_ui::menu::{Item, Menu};
+        use mdshared_ui::segments::{Segment, UnderlineState};
+        use mdshared_ui::table::RowState;
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        anim.set_policy(Policy::Always);
+        anim.set_max_step(Duration::from_secs(1));
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(620, 330);
+        let pal = LIGHT;
+        let _style = style("lively", "liftsink", "soft", false).scope();
+        let id = Id::new("offscreen controls");
+        let mut nav = Navigation::new("offscreen navigation");
+        let mut menu = Menu::new(vec![Item::new(0, "File Name"), Item::new(1, "Modified"), Item::new(2, "Size")], 397.0, 129.0, false);
+        let window = Rect::new(0.0, 0.0, 620.0, 330.0);
+        let page = Rect::new(20.0, 173.0, 345.0, 128.0);
+        let mut draw = |ms, changed: bool, highlight| {
+            clock.set(Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            {
+                let _motion = motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let style = Style::current();
+                nav.begin(&p, page, changed, Edge::Bottom, style);
+                p.fill(window, pal.page);
+                style.draw_tabs(&mut p, &pal, Rect::new(24.0, 18.0, 355.0, 42.0),
+                    &[Segment::new("Tree View"), Segment::new("Search")],
+                    UnderlineState { selected: Some(usize::from(changed)), ..Default::default() }, id.with("tabs"));
+                button::draw_icon_named(&mut p, &pal, Rect::new(24.0, 71.0, 98.0, 32.0), Some(mdshared_ui::glyph::SEARCH),
+                    "Scan", button::Kind::Primary, button::Look { hovered: changed, ..Default::default() }, id.with("button"));
+                choice_chip(&mut p, &pal, Rect::new(144.0, 73.0, 100.0, 28.0), &mdshared_ui::controls::chip::Chip::new("Type"),
+                    ChoiceLook::default(), changed, true, id.with("chip"));
+                with_anim(|anim| style.draw_switch(&mut p, &pal, Rect::new(265.0, 76.0, 43.0, 22.0), changed,
+                    mdshared_ui::toggle::Look::default(), anim.map(|a| (a, id.with("switch")))));
+                let row = Rect::new(24.0, 120.0, 341.0, 34.0);
+                style.table_row(&mut p, &pal, row, id.with("row"), RowState { selected: changed, ..Default::default() });
+                check::draw_named(&mut p, &pal, Rect::new(33.0, 127.0, 18.0, 18.0),
+                    if changed { TickState::Checked } else { TickState::Unchecked }, check::Tick::new(changed), ChoiceLook::default(), id.with("tick"));
+                p.text(Face::Ui, 13.0, 62.0, row.cy(), "Downloads", pal.text, row.w);
+                card(&mut p, &pal, page, 8.0, if changed { pal.field } else { pal.on }, pal.line);
+                p.text(Face::Semibold, 21.0, 42.0, 214.0, if changed { "Search results" } else { "Tree View" }, pal.text, 300.0);
+                nav.apply(&mut p, page);
+                if changed {
+                    menu.hover = highlight;
+                    super::menu(&mut p, &pal, &mut menu, window, id.with("menu"));
+                }
+            }
+            let deadline = anim.end_frame();
+            (bmp.clone(), deadline)
+        };
+        let (before, idle) = draw(0, false, None);
+        assert!(idle.is_none());
+        assert!(draw(1, true, None).1.is_some());
+        let (mid, running) = draw(81, true, None);
+        let (after, idle) = draw(341, true, None);
+        assert!(running.is_some() && idle.is_none());
+        let pixels_in = |bmp: &Bitmap, (x, y, w, h): (usize, usize, usize, usize)| {
+            let stride = bmp.width as usize * 4;
+            (y..y + h).flat_map(|y| bmp.pixels[y * stride + x * 4..y * stride + (x + w) * 4].iter().copied()).collect::<Vec<_>>()
+        };
+        for (widget, rect) in [
+            ("tab underline", (38, 48, 160, 9)), ("chip selection", (144, 73, 100, 28)),
+            ("toggle", (264, 74, 46, 26)), ("tick box", (33, 127, 18, 18)),
+            ("row selection", (175, 120, 185, 32)), ("page", (40, 185, 250, 67)),
+            ("menu opening", (400, 130, 173, 102)),
+        ] {
+            let sampled = pixels_in(&mid, rect);
+            assert!(sampled != pixels_in(&before, rect) && sampled != pixels_in(&after, rect), "{widget}");
+        }
+        for (name, bmp) in [("controls-before", &before), ("controls-80ms", &mid), ("controls-settled", &after)] {
+            save_frame(name, bmp);
+        }
+        assert!(draw(350, true, Some(1)).1.is_some());
+        let (hover_mid, _) = draw(430, true, Some(1));
+        let (hover_end, idle) = draw(690, true, Some(1));
+        assert!(idle.is_none());
+        let menu_row = (400, 171, 173, 23);
+        let sampled = pixels_in(&hover_mid, menu_row);
+        assert!(sampled != pixels_in(&after, menu_row) && sampled != pixels_in(&hover_end, menu_row));
+        save_frame("menu-hover-80ms", &hover_mid);
+        save_frame("menu-hover-settled", &hover_end);
+    }
 
     #[test]
     fn small_text_uses_its_chosen_size_at_each_text_scale() {
