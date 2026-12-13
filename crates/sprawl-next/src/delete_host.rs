@@ -352,13 +352,14 @@ impl Next {
                 card.contains(*x, *y)
             }
             Event::Press { x, y, button: Button::Left, .. } if card.contains(*x, *y) => {
-                self.page.delete_card.press_stop(*x, *y);
+                self.page.delete_card.armed = self.page.delete_card.stop.contains(*x, *y);
                 cx.request_redraw_all();
                 true
             }
             Event::Press { x, y, .. } => card.contains(*x, *y),
             Event::Release { x, y, button: Button::Left } if self.page.delete_card.armed => {
-                if self.page.delete_card.release_stop(*x, *y) {
+                self.page.delete_card.armed = false;
+                if self.page.delete_card.stop.contains(*x, *y) {
                     self.page.deleting.stop();
                     self.delete_settle();
                 }
@@ -542,7 +543,6 @@ mod tests {
             ui.yes = mdshared_ui::gfx::Rect::new(300.0, 400.0, 120.0, 32.0);
             ui.no = mdshared_ui::gfx::Rect::new(430.0, 400.0, 74.0, 32.0);
             ui.opened = Some(now - std::time::Duration::from_secs(2));
-            ui.confirm = crate::theme_style::ConfirmArm::already_painted();
             (ui.yes.cx(), ui.yes.cy())
         };
         assert_eq!(n.delete_sheet_event(&Event::Press { x, y, button: Button::Left, clicks: 1 }, now, dc), None);

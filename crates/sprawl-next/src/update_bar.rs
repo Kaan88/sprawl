@@ -71,7 +71,6 @@ pub struct UpdateBar {
     /// until it is let go, wherever it goes.
     own_press: bool,
     foreign_press: bool,
-    confirm: crate::theme_style::ConfirmArm,
 }
 
 impl UpdateBar {
@@ -92,7 +91,6 @@ impl UpdateBar {
             hover: None,
             own_press: false,
             foreign_press: false,
-            confirm: Default::default(),
         }
     }
 
@@ -151,11 +149,6 @@ impl UpdateBar {
         if self.rect.w <= 0.0 {
             return Out::Unused;
         }
-        if let Event::Press { x, y, button: Button::Left, .. } = event {
-            if self.button_at(*x, *y) == Some(Btn::Now) && !self.confirm.allows(false) {
-                return Out::Used;
-            }
-        }
         let bars = (self.scrollbar(), None);
         let mut viewport = Viewport::new((0.0, f64::from(self.scroll.height())), (0.0, f64::from(self.scroll.visible())));
         viewport.offset.1 = f64::from(self.scroll.top());
@@ -184,7 +177,6 @@ impl UpdateBar {
                     return Out::Unused;
                 }
                 self.own_press = true;
-                self.armed.cancel();
                 if let Some(b) = self.button_at(*x, *y) {
                     self.armed.press(b);
                 }
@@ -202,7 +194,7 @@ impl UpdateBar {
                     Some(Btn::Later) => Out::Later,
                     Some(Btn::Skip) => Out::Skip,
                     Some(Btn::Now) => Out::Now,
-                    _ => Out::Used,
+                    None => Out::Used,
                 }
             }
             Event::Wheel { .. } if self.rect.contains(pointer.0, pointer.1) => {
@@ -229,7 +221,6 @@ impl UpdateBar {
         let height = fixed + visible;
         let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
         self.rect = card;
-        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Update offer"));
         p.shadow(card, 8.0, pal.dark);
         p.theme_frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + PAD_X;
@@ -265,69 +256,22 @@ impl UpdateBar {
             }, crate::theme_style::hit_id(&b));
             bx += w + 8.0;
         }
-        entrance.finish_confirm(p, card, &self.confirm);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme_style::{self, Style};
-    use mdshared_ui::anim::{Animator, Clock, ManualClock};
-    use mdshared_ui::gfx::Gfx;
-    use std::time::Duration;
 
     #[test]
-    fn restart_arms_only_after_an_opaque_paint_that_covers_the_offer() {
-        let window = Rect::new(0.0, 0.0, 900.0, 560.0);
-        let map_only = Rect::new(0.0, 0.0, 300.0, 200.0);
-        let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
-        for motion in ["lively", "none"] {
-            let mut picks = sprawl_shell::theme_options::Picks::default();
-            assert!(picks.set("motion", motion));
-            let style = Style::from_picks(&picks, false, false);
-            let _style = style.scope();
+    fn update_restart_offer_paints_instantly() {
+        crate::theme_style::tests::assert_instant_card("update-restart-first", (900, 560), |p, window| {
+            let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
             let mut bar = UpdateBar::new("2.1.1", "Sprawl 2.1.1 is ready".into(), "You have 2.1.0".into(), "Release notes".into(), String::new());
-            let mut anim = Animator::new();
-            style.apply_motion_policy(&mut anim);
-            anim.set_max_step(Duration::from_secs(1));
-            let clock = ManualClock::new();
-            let mut gfx = Gfx::new();
-            let mut bitmap = mdshared_text::Bitmap::new(900, 560);
-            let mut draw = |bar: &mut UpdateBar, ms, clip, name: Option<&str>| {
-                clock.set(Duration::from_millis(ms));
-                anim.begin_frame(clock.now());
-                {
-                    let _motion = theme_style::motion_scope(Some(&mut anim));
-                    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-                    p.clip(clip);
-                    p.fill(window, pal.page);
-                    bar.paint(&mut p, window, 40.0, 530.0, &pal, &ink, false);
-                }
-                let wake = anim.end_frame();
-                if let Some((dir, name)) = std::env::var_os("SPRAWL_THEME_FRAME_DIR").zip(name) {
-                    bitmap.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
-                }
-                wake
-            };
-            if motion == "lively" {
-                draw(&mut bar, 0, window, None);
-                draw(&mut bar, 80, window, Some("update-offer-80ms.png"));
-            }
-            assert!(draw(&mut bar, 341, map_only, None).is_some());
-            assert!(draw(&mut bar, 370, map_only, (motion == "lively").then_some("update-offer-partial-only.png")).is_some());
-            assert!(!bar.confirm.allows(false));
+            bar.paint(p, window, 40.0, 530.0, &pal, &ink, false);
             let now = bar.button(Btn::Now);
-            let pointer = (now.cx(), now.cy());
-            let press = Event::Press { x: pointer.0, y: pointer.1, button: Button::Left, clicks: 1 };
-            let release = Event::Release { x: pointer.0, y: pointer.1, button: Button::Left };
-            assert_eq!(bar.event(&press, pointer), Out::Used);
-            assert!(!bar.own_press && bar.armed.held().is_none());
-            assert!(draw(&mut bar, 371, window, Some(if motion == "lively" { "update-offer-settled.png" } else { "update-offer-motion-none.png" })).is_none());
-            assert!(bar.confirm.allows(false));
-            assert_ne!(bar.event(&release, pointer), Out::Now);
-            assert_eq!(bar.event(&press, pointer), Out::Used);
-            assert_eq!(bar.event(&release, pointer), Out::Now);
-        }
+            assert!(now.w > 0.0 && bar.rect().contains(now.cx(), now.cy()));
+            (bar.rect(), bar.buttons)
+        });
     }
 }

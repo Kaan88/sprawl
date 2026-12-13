@@ -884,12 +884,6 @@ impl CleanersPage {
         if !self.sheet_open() {
             return None;
         }
-        if let Event::Press { x, y, button: Button::Left, .. } = event {
-            let back = self.hit_at(*x, *y) == Some(Hit::Flow(FlowHit::Back));
-            if !self.flow.sheet_accepts_press(self.geo.sheet_gen, back) {
-                return Some(false);
-            }
-        }
         self.goal_focused = false;
         match event {
             Event::Wheel { dy, .. } => {
@@ -904,15 +898,13 @@ impl CleanersPage {
             }
             Event::Key(_) => Some(false),
             Event::Press { x, y, clicks, button: Button::Left } => {
-                let hit = self.hit_at(*x, *y);
-                let back = hit == Some(Hit::Flow(FlowHit::Back));
-                self.press_sheet = self.flow.sheet_press(*clicks, self.geo.sheet_gen, back);
+                self.press_sheet = self.flow.sheet_press(*clicks, self.geo.sheet_gen);
                 if self.press_sheet.is_none() {
                     self.let_go();
                     return Some(false);
                 }
                 // the sheet's thumb is dragged
-                if let (Some(Hit::Flow(FlowHit::SheetBar)), Some((_, thumb))) = (hit, self.geo.sheet_bar) {
+                if let (Some(Hit::Flow(FlowHit::SheetBar)), Some((_, thumb))) = (self.hit_at(*x, *y), self.geo.sheet_bar) {
                     let grab = if thumb.contains(*x, *y) { *y - thumb.y } else { thumb.h / 2.0 };
                     self.drag = Some((Hit::Flow(FlowHit::SheetBar), grab));
                     self.sheet_drag(*y);

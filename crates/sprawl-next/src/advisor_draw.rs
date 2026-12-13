@@ -164,7 +164,7 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
             let review = crate::clean_flow::review(&cl.cleanup, &a, &cl.memory, cl.recycle_on, cl.procs.as_ref().map(|(_, p)| p), std::time::SystemTime::now(), &cl.flow.privacy_shown);
             let shown = |s: &str| shown_text(pg, s);
             let scan_again = !cl.flow.file_op && pg.review_scan_root().is_some();
-            let sg = flow_draw::sheet(&mut k, pane, &review, &cl.cleanup, cl.recycle_on, cl.flow.sheet_scroll, cl.flow.free, &cl.flow.drive, cl.flow.said.as_deref(), &shown, scan_again, &cl.flow);
+            let sg = flow_draw::sheet(&mut k, pane, &review, &cl.cleanup, cl.recycle_on, cl.flow.sheet_scroll, cl.flow.free, &cl.flow.drive, cl.flow.said.as_deref(), &shown, scan_again);
             geo.sheet_list = sg.view;
             geo.sheet_content = sg.content;
             geo.sheet_bar = sg.bar;

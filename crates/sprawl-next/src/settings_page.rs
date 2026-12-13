@@ -169,7 +169,6 @@ struct Asking {
     /// The rest of the click sequence that opened it (a double-click's second press) is
     /// swallowed, until a single click.
     swallow: bool,
-    confirm: crate::theme_style::ConfirmArm,
 }
 
 /// Who has the keyboard.
@@ -868,8 +867,6 @@ impl SettingsPage {
         let text_h = p.paragraph_height(Face::Ui, 13.0, inner, &a.offer.question);
         let ch = DIALOG_PAD + title_h + 14.0 + text_h + DIALOG_PAD + DIALOG_FOOTER;
         let card = Rect::new((area.x + (area.w - cw) / 2.0).round(), (area.y + (area.h - ch) / 2.0).max(area.y).round(), cw.round(), ch.round());
-        let id = mdshared_ui::anim::Id::new(("Put back question", a.gen));
-        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
         let footer = draw_dialog_card(p, pal, card);
         let x = card.x + DIALOG_PAD;
         let mut y = card.y + DIALOG_PAD;
@@ -888,7 +885,6 @@ impl SettingsPage {
         self.geo.ask_card = card;
         self.geo.ask_yes = yes;
         self.geo.ask_no = no;
-        entrance.finish_confirm(p, card, &a.confirm);
     }
 
     /// Where the input method's window goes now.
@@ -1274,10 +1270,7 @@ impl SettingsPage {
             if g.ask_gen != Some(a.gen) {
                 return None;
             }
-            if g.ask_no.contains(x, y) {
-                return Some(Hit::AskNo);
-            }
-            return g.ask_yes.contains(x, y).then_some(Hit::AskYes);
+            return [(g.ask_yes, Hit::AskYes), (g.ask_no, Hit::AskNo)].into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
         }
         if self.focus == Focus::Find {
             if let Some(i) = g.results.iter().position(|r| r.contains(x, y)) {
@@ -1368,24 +1361,17 @@ impl SettingsPage {
     }
 
     fn press_in(&mut self, x: f32, y: f32, mods: Mods, clicks: u32, mut shaped: Option<Shaped<'_>>) -> Outcome {
-        if let Some(a) = self.asking.as_ref() {
+        if let Some(a) = self.asking.as_mut() {
             // the rest of the click sequence that opened the question is swallowed; a single
             // click ends it. A press on the card's buttons arms them, and nothing else is pressed
-            let hit = self.hit_at(x, y);
-            let ready = a.confirm.allows(false);
-            if self.geo.ask_gen != Some(a.gen) || !a.confirm.allows(hit == Some(Hit::AskNo)) {
-                return Outcome::None;
-            }
-            let a = self.asking.as_mut().unwrap();
             let swallowing = a.swallow;
-            if ready && clicks < 2 {
+            if clicks < 2 {
                 a.swallow = false;
             }
-            self.armed.cancel();
-            if clicks >= 2 && swallowing && hit != Some(Hit::AskNo) {
+            if clicks >= 2 && swallowing {
                 return Outcome::None;
             }
-            return match hit {
+            return match self.hit_at(x, y) {
                 Some(hit) => {
                     self.armed.press(hit);
                     Outcome::Redraw
@@ -1570,7 +1556,7 @@ impl SettingsPage {
         match reg_backups::offer(self.draft.env.backups.as_deref(), i, busy) {
             Ok(offer) => {
                 self.asked += 1;
-                self.asking = Some(Asking { offer, on_yes: false, gen: self.asked, swallow: true, confirm: Default::default() });
+                self.asking = Some(Asking { offer, on_yes: false, gen: self.asked, swallow: true });
                 self.hover = None;
                 self.armed.cancel();
                 self.focus = Focus::Page;
@@ -1778,9 +1764,6 @@ impl SettingsPage {
     /// Pass the window's pointer, key, text, wheel and focus events; call [`timer`](Self::timer)
     /// for the timers this asks for, and set the cursor with [`cursor`](Self::cursor).
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Outcome {
-        if let Event::PointerMove { x, y } | Event::Press { x, y, .. } = event {
-            self.pointer = (*x, *y);
-        }
         // the Find box has its own events while it has the keyboard, and a press on it (of any
         // button: the first right-click opens its edit menu) when it has not
         let asking = self.asking.is_some();
@@ -1802,24 +1785,24 @@ impl SettingsPage {
                 _ => return Outcome::Redraw,
             }
         }
-        if !asking && self.navigation.pending((self.sec, self.one_group()))
+        if !asking && matches!(event, Event::Press { x, y, .. }
+            if (self.geo.body.contains(*x, *y) || self.geo.reset.contains(*x, *y))
+                && !self.geo.results.iter().any(|r| r.contains(*x, *y)))
+            && self.navigation.pending((self.sec, self.one_group()))
             && self.theme_style().motion != mdshared_ui::controls::surface::MotionStyle::None
-            && matches!(event, Event::Press { .. })
-            && crate::theme_style::pointer_position(event, self.pointer).is_some_and(|(x, y)| {
-                (self.geo.body.contains(x, y) || self.geo.reset.contains(x, y))
-                    && !self.geo.results.iter().any(|r| r.contains(x, y))
-            })
         {
             return Outcome::None;
         }
         let (now, scale, mods) = (cx.now(), cx.scale(), cx.mods());
         let out = match event {
             Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
                 let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
                 self.pointer_move_in(*x, *y, mods, shaped)
             }
             Event::PointerLeave => self.pointer_leave(),
             Event::Press { x, y, clicks, button: Button::Left } => {
+                self.pointer = (*x, *y);
                 let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
                 self.press_in(*x, *y, mods, *clicks, shaped)
             }
@@ -4510,50 +4493,17 @@ mod tests {
     }
 
     #[test]
-    fn put_back_rejects_a_double_click_straddling_the_fade() {
-        use mdshared_ui::anim::{Animator, Clock, ManualClock};
-        use std::time::Duration;
-
+    fn put_back_paints_instantly() {
         let mut r = backups_rig(6, 1.0, true);
         r.page.ask_put_back(0, None);
-        let mut picks = sprawl_shell::theme_options::Picks::default();
-        assert!(picks.set("motion", "lively"));
-        let style = crate::theme_style::Style::from_picks(&picks, false, false);
-        let _style = style.scope();
-        let mut anim = Animator::new();
-        style.apply_motion_policy(&mut anim);
-        anim.set_max_step(Duration::from_secs(1));
-        let clock = ManualClock::new();
-        let mut bmp = mdshared_text::Bitmap::new(r.size.0 as u32, r.size.1 as u32);
-        let mut draw = |r: &mut Rig, ms, name| {
-            let area = r.area();
-            let (pal, _) = r.page.colors();
-            clock.set(Duration::from_millis(ms));
-            anim.begin_frame(clock.now());
-            {
-                let _motion = crate::theme_style::motion_scope(Some(&mut anim));
-                let mut p = Painter::new(&mut bmp, &mut r.gfx, r.scale);
-                p.fill(area, pal.page);
-                r.page.draw_ask(&mut p, &pal, area);
-            }
-            anim.end_frame();
-            if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
-                bmp.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
-            }
-        };
-        draw(&mut r, 0, "put-back-first.png");
-        draw(&mut r, 320, "put-back-before-arming.png");
-        let yes = r.page.geo.ask_yes;
-        r.page.armed.press(Hit::AskNo);
-        assert_eq!(r.page.press(yes.cx(), yes.cy(), Mods::default(), 1), Outcome::None);
-        assert_eq!(r.page.armed.held(), Some(&Hit::AskNo));
-        assert!(r.page.asking.as_ref().unwrap().swallow);
-        assert!(!r.page.asking.as_ref().unwrap().on_yes);
-        assert_eq!(r.page.release(yes.cx(), yes.cy()), Outcome::None);
-        draw(&mut r, 340, "put-back-settled.png");
-        assert_eq!(press_at(&mut r, yes, 2), Outcome::None);
-        assert!(r.page.asking.as_ref().unwrap().swallow);
-        assert!(matches!(press_at(&mut r, yes, 1), Outcome::PutBack(_)));
+        let area = r.area();
+        let (pal, _) = r.page.colors();
+        crate::theme_style::tests::assert_instant_card("put-back-first", (r.size.0 as u32, r.size.1 as u32), |p, _| {
+            r.page.draw_ask(p, &pal, area);
+            let g = &r.page.geo;
+            assert!(g.ask_yes.w > 0.0 && g.ask_card.contains(g.ask_yes.cx(), g.ask_yes.cy()));
+            (g.ask_card, g.ask_yes, g.ask_no)
+        });
     }
 
     /// The keys, as 1.0.16's question takes them: No has the keyboard, Enter on it and Esc say

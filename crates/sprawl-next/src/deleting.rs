@@ -125,7 +125,6 @@ pub enum Btn {
 pub struct SheetUi {
     /// When it was first drawn (None: not yet; no press acts on a sheet never drawn).
     pub opened: Option<Instant>,
-    pub confirm: crate::theme_style::ConfirmArm,
     /// The click sequence going on when it opened is swallowed, until a single click.
     pub swallow: bool,
     /// The keyboard is on Yes (it starts on No).
@@ -148,26 +147,21 @@ impl SheetUi {
     }
 
     /// A left press at `(x, y)`, `clicks` its click count, at `now`: the button it may arm.
-    /// No is available from the first paint. Yes also requires the full question to be
-    /// visible and a press outside the opening click sequence and double-click interval.
+    /// None for a press on a sheet not yet drawn, within the double-click time of its first
+    /// drawing (aimed at what was there before), or the rest of the click sequence that was
+    /// going on when it opened.
     pub fn press(&mut self, x: f32, y: f32, clicks: u32, now: Instant, double_click: Duration) -> Option<Btn> {
-        self.opened?;
-        let at = self.button_at(x, y);
-        let ready = self.confirm.allows(false) && self.settled(now, double_click);
-        if !ready && at != Some(Btn::No) {
-            return None;
-        }
         self.armed = None;
         let swallowing = self.swallow;
-        if ready && clicks < 2 {
+        if clicks < 2 {
             self.swallow = false;
         }
-        let at = at?;
-        if at == Btn::Yes && clicks >= 2 && swallowing {
+        if (clicks >= 2 && swallowing) || !self.settled(now, double_click) {
             return None;
         }
-        self.armed = Some(at);
-        Some(at)
+        let at = self.button_at(x, y);
+        self.armed = at;
+        at
     }
 
     /// The sheet has been drawn and up for the double-click time: a press or key now is aimed

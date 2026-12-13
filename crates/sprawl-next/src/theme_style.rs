@@ -1,7 +1,7 @@
 //! Resolve saved Theme picks into the toolkit's drawing styles.
 
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::anim::{Animator, Easing, Id, Motion, Snapshot};
@@ -825,21 +825,6 @@ pub(crate) struct PanelEntrance {
     opacity: f32,
 }
 
-/// One latch per confirmation. It is set only by a complete, opaque paint of the card.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ConfirmArm(Cell<Option<Instant>>);
-
-impl ConfirmArm {
-    pub fn allows(&self, cancel: bool) -> bool {
-        cancel || self.0.get().is_some()
-    }
-
-    #[cfg(test)]
-    pub fn already_painted() -> Self {
-        Self(Cell::new(Some(Instant::now())))
-    }
-}
-
 pub(crate) fn paint_covers(p: &mut Painter, rect: Rect) -> bool {
     let expected = p.dev_rect(rect);
     let old = p.clip(rect);
@@ -853,23 +838,6 @@ impl PanelEntrance {
         // Popups keep their drawn positions aligned with pointer and accessibility bounds.
         let opacity = Style::current().entrance(id, true);
         Self { under: (opacity < 1.0).then(|| p.snapshot(bounds)), opacity }
-    }
-
-    pub fn finish_confirm(self, p: &mut Painter, card: Rect, confirm: &ConfirmArm) {
-        if self.opacity >= 1.0 && !confirm.allows(false) {
-            if paint_covers(p, card) {
-                confirm.0.set(Some(Instant::now()));
-            } else {
-                let (x0, y0, x1, y1) = p.dev_rect(card);
-                if x0 >= 0 && y0 >= 0 && x1 <= p.bmp.width as i32 && y1 <= p.bmp.height as i32 {
-                    // The animation reached its end on a partial frame. Ask for a full paint.
-                    with_anim(|anim| {
-                        if let Some(anim) = anim { anim.wake_at(Instant::now()); }
-                    });
-                }
-            }
-        }
-        self.finish(p);
     }
 
     pub fn finish(self, p: &mut Painter) {
@@ -1132,7 +1100,7 @@ pub(crate) fn card(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, fill: R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mdshared_text::Bitmap;
     use mdshared_ui::anim::{Clock, ManualClock, Policy};
@@ -1151,6 +1119,36 @@ mod tests {
         if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
             bitmap.write_png(&std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
         }
+    }
+
+    /// A fresh animator on each paint makes this check sensitive to entrance travel and opacity.
+    pub(crate) fn assert_instant_card<G: std::fmt::Debug + PartialEq>(
+        name: &str, (w, h): (u32, u32), mut draw: impl FnMut(&mut Painter, Rect) -> G,
+    ) {
+        let mut gfx = Gfx::new();
+        let clock = ManualClock::new();
+        let mut frame = |motion| {
+            let style = style(motion, "liftsink", "flat", false);
+            let _style = style.scope();
+            let mut anim = Animator::new();
+            style.apply_motion_policy(&mut anim);
+            anim.begin_frame(clock.now());
+            let mut bitmap = Bitmap::new(w, h);
+            let geometry = {
+                let _motion = motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+                let window = Rect::new(0.0, 0.0, w as f32, h as f32);
+                p.fill(window, rgb(0x243346));
+                draw(&mut p, window)
+            };
+            (bitmap, geometry)
+        };
+        let (reference, final_geometry) = frame("none");
+        let (lively, first_geometry) = frame("lively");
+        assert_eq!(first_geometry, final_geometry, "{name} moved on its first frame");
+        assert!(lively.pixels == reference.pixels, "{name} differs from the instant paint");
+        assert!(lively.pixels.chunks_exact(4).any(|p| p[..3] != lively.pixels[..3]), "{name} painted no card");
+        save_frame(name, &lively);
     }
 
     #[test]

@@ -2226,15 +2226,11 @@ impl AdvisorPage {
                     return (true, None, true);
                 }
                 Event::Key(_) => return (false, None, true),
-                Event::Press { x, y, clicks, button: Button::Left } => {
+                Event::Press { clicks, button: Button::Left, .. } => {
                     // the click sequence that opened the review is swallowed (the second click of
                     // a double-click on Review), and so is a press before the sheet was drawn
                     let drawn = self.geo.sheet_gen;
-                    let back = self.hit_at(*x, *y) == Some(Hit::Flow(FlowHit::Back));
-                    if !self.cl.borrow().flow.sheet_accepts_press(drawn, back) {
-                        return (false, None, true);
-                    }
-                    self.press_sheet = self.cl.borrow_mut().flow.sheet_press(*clicks, drawn, back);
+                    self.press_sheet = self.cl.borrow_mut().flow.sheet_press(*clicks, drawn);
                     if self.press_sheet.is_none() {
                         self.armed.cancel();
                         return (false, None, true);

@@ -46,16 +46,6 @@ pub struct CardUi {
     pub armed: bool,
 }
 
-impl CardUi {
-    pub fn press_stop(&mut self, x: f32, y: f32) {
-        self.armed = self.stop.contains(x, y);
-    }
-
-    pub fn release_stop(&mut self, x: f32, y: f32) -> bool {
-        std::mem::take(&mut self.armed) && self.stop.contains(x, y)
-    }
-}
-
 /// Draws what the Delete has on screen: the card, then the sheet on top (over everything).
 #[allow(clippy::too_many_arguments)]
 pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast: bool, now: Instant) {
@@ -104,7 +94,7 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
     };
     let ui = m.ui();
     sheet(p, window, pal, ink, high_contrast, &title, &text, yes, danger, ui, bar);
-    // Record the first paint for the confirm button's double-click guard.
+    // the first drawing is when a press may begin to count (after the double-click time)
     ui.opened.get_or_insert(now);
 }
 
@@ -126,9 +116,6 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     let visible = height.min(BODY_MAX).min((window.h - 2.0 * SHEET_MARGIN - chrome).max(BODY_LINE));
     let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + chrome) / 2.0, width, visible + chrome);
     p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
-    let id = mdshared_ui::anim::Id::new("Delete sheet");
-    if ui.opened.is_none() { crate::theme_style::Style::current().entrance(id, false); }
-    let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
     p.shadow(card, 10.0, pal.dark);
     let edge = if high_contrast { pal.line } else if danger { ink.fail } else { ink.link };
     p.theme_frame(card, 10.0, pal.popup, edge);
@@ -178,7 +165,6 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
         }
     }
     ui.card = card;
-    entrance.finish_confirm(p, card, &ui.confirm);
 }
 
 /// The sheet's scroll bar, for its pointer: the bars and a viewport over the body as drawn.
@@ -196,9 +182,7 @@ mod tests {
     use crate::theme_style::{self, Style};
     use mdshared_ui::anim::{Animator, Clock, ManualClock};
     use mdshared_ui::gfx::Gfx;
-    use mdshared_ui::keys::KeyName;
     use sprawl_shell::theme_options::Picks;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     fn lively() -> Style {
@@ -214,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_stop_uses_its_final_top_edge_from_the_first_frame() {
+    fn overwrite_progress_fades_at_its_final_position() {
         let mut d = Deleting::default();
         d.pretend_running();
         d.run.as_mut().unwrap().verb = sprawl_shell::manual_delete::DeleteVerb::Overwrite;
@@ -239,65 +223,32 @@ mod tests {
             }
             anim.end_frame();
             save(file, &bitmap);
+            bitmap.pixels.clone()
         };
-        draw(&mut d, &mut ui, 0, "overwrite-stop-first.png");
+        let first = draw(&mut d, &mut ui, 0, "overwrite-stop-first.png");
         let stop = ui.stop;
-        let (x, y) = (stop.cx(), stop.y + 0.5);
-        assert!(!ui.release_stop(x, y));
-        ui.press_stop(x, y);
-        draw(&mut d, &mut ui, 48, "overwrite-stop-48ms.png");
+        assert!(stop.contains(stop.cx(), stop.y + 0.5));
+        let during = draw(&mut d, &mut ui, 48, "overwrite-stop-48ms.png");
         assert_eq!(stop, ui.stop);
-        assert!(ui.release_stop(x, y));
-        d.stop();
-        assert!(d.run.as_ref().unwrap().stop.load(Ordering::Relaxed));
+        assert!(first != during);
     }
 
     #[test]
-    fn delete_no_works_on_the_first_paint_but_yes_requires_a_new_press_when_opaque() {
-        let clock = ManualClock::new();
-        let mut anim = Animator::new();
-        lively().apply_motion_policy(&mut anim);
-        anim.set_max_step(Duration::from_secs(1));
-        let _style = lively().scope();
-        let mut gfx = Gfx::new();
-        let mut bitmap = mdshared_text::Bitmap::new(690, 370);
-        let window = Rect::new(0.0, 0.0, 690.0, 370.0);
-        let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
-        let mut ui = SheetUi::new();
-        let delay = Duration::from_millis(100);
-        let mut draw = |ui: &mut SheetUi, ms, file| {
-            clock.set(Duration::from_millis(ms));
-            anim.begin_frame(clock.now());
-            {
-                let _motion = theme_style::motion_scope(Some(&mut anim));
-                let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-                p.fill(window, pal.page);
-                sheet(&mut p, window, &pal, &ink, false, "Delete permanently?", "This file cannot be restored.",
-                    Some("Delete"), true, ui, &BarPointer::default());
-                ui.opened.get_or_insert(clock.now());
-            }
-            anim.end_frame();
-            save(file, &bitmap);
-            clock.now()
-        };
-        let first = draw(&mut ui, 0, "delete-confirm-first.png");
-        let (yes, no) = (ui.yes, ui.no);
-        assert_eq!(ui.release(yes.cx(), yes.cy()), None);
-        assert_eq!(ui.press(no.cx(), no.y + 0.5, 1, first, delay), Some(Btn::No));
-        assert_eq!(ui.release(no.cx(), no.y + 0.5), Some(Btn::No));
-        let during = draw(&mut ui, 125, "delete-confirm-125ms.png");
-        assert_eq!((yes, no), (ui.yes, ui.no));
-        assert!(ui.settled(during, delay));
-        assert_eq!(ui.key(&KeyName::Enter, false, true, during, delay), Some(Btn::No));
-        let before = draw(&mut ui, 320, "delete-confirm-before-arming.png");
-        assert_eq!(ui.press(yes.cx(), yes.cy(), 1, before, delay), None);
-        assert!(ui.swallow);
-        let opaque = draw(&mut ui, 341, "delete-confirm-settled.png");
-        assert_eq!(ui.release(yes.cx(), yes.cy()), None, "release on the now-visible button cannot arm it");
-        assert_eq!(ui.press(yes.cx(), yes.cy(), 2, opaque, delay), None);
-        assert_eq!(ui.release(yes.cx(), yes.cy()), None);
-        assert!(ui.swallow);
-        assert_eq!(ui.press(yes.cx(), yes.cy(), 1, opaque, delay), Some(Btn::Yes));
-        assert_eq!(ui.release(yes.cx(), yes.cy()), Some(Btn::Yes));
+    fn delete_overwrite_and_wipe_confirmations_paint_instantly() {
+        use crate::theme_style::tests::assert_instant_card;
+        for (name, title, message, yes, danger) in [
+            ("delete-confirm-first", "Delete permanently?", "This file cannot be restored.", "Delete", true),
+            ("recycle-confirm-first", "Send to the Recycle Bin?", "Move the selected file to the Recycle Bin?", "Delete", false),
+            ("overwrite-confirm-first", crate::overwriting::TITLE, "Overwrite this file before deleting it?", crate::overwriting::YES, true),
+            ("wipe-confirm-first", "Wipe free space on C:?", "This writes over unused space on the volume.", crate::wiping::BUTTON, true),
+        ] {
+            assert_instant_card(name, (690, 370), |p, window| {
+                let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
+                let mut ui = SheetUi::new();
+                sheet(p, window, &pal, &ink, false, title, message, Some(yes), danger, &mut ui, &BarPointer::default());
+                assert!(ui.yes.w > 0.0 && ui.card.contains(ui.yes.cx(), ui.yes.cy()));
+                (ui.card, ui.yes, ui.no)
+            });
+        }
     }
 }
