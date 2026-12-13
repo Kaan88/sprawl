@@ -3025,14 +3025,40 @@ impl Next {
         self.page.activity.poll(&running, now)
     }
 
-    fn poll_activity_damage(&mut self, now: Instant, l: &page::Lay) -> impl Iterator<Item = Rect> + use<> {
+    fn poll_activity_damage(&mut self, now: Instant, l: &page::Lay, active: bool) -> impl Iterator<Item = Rect> + use<> {
+        let was_open = self.page.activity.open;
         let old_pill = self.page.activity.pill;
         let old_list = self.page.activity.list_damage();
         if !self.activity_poll(now) {
-            return [None; 3].into_iter().flatten();
+            return [None; 5].into_iter().flatten();
         }
         let new_pill = self.page.activity_pill_rect(l).filter(|_| self.page.activity.shown());
-        [Some(old_pill).filter(|r| r.w > 0.0), new_pill.filter(|r| *r != old_pill), old_list].into_iter().flatten()
+        // With the last popup gone, the focused field can draw its caret again and the setup
+        // offer can reappear. A steady caret will not schedule a frame of its own.
+        let (field, offer) = if was_open && !self.popup_open() {
+            let field = if !active {
+                None
+            } else if self.typing_box() {
+                Some(self.main_box_rect(l))
+            } else {
+                self.body_box(false)
+            };
+            let offer = self.setup_offer.as_ref().filter(|_| self.settings_refused().is_none())
+                .map(|offer| offer.paint_bounds(l.title.w, l.foot.bottom()));
+            (field, offer)
+        } else {
+            (None, None)
+        };
+        [Some(old_pill).filter(|r| r.w > 0.0), new_pill.filter(|r| *r != old_pill), old_list, field, offer].into_iter().flatten()
+    }
+
+    fn clear_caption_hover(&mut self, event: &Event, w: f32) -> Option<Hover> {
+        let left_caption = match *event {
+            Event::Focus(false) | Event::PointerLeave => true,
+            Event::PointerMove { x, y } => !Rect::new(0.0, 0.0, w, chrome::TITLE_H).contains(x, y),
+            _ => false,
+        };
+        self.page.hover.take_if(|hover| left_caption && matches!(hover, Hover::Caption(_)))
     }
 
     fn set_hover(&mut self, cx: &mut Cx<'_, Msg>, hover: Option<Hover>) {
@@ -5457,6 +5483,10 @@ impl Next {
         if let Event::Modifiers(m) = &event {
             self.mods = *m;
         }
+        // Deactivation or a body taking the pointer can bypass the regular hover handler.
+        if let Some(before) = self.clear_caption_hover(&event, w) {
+            self.redraw_hover(cx, Some(before));
+        }
         // a press the window lost is let go of, everywhere, before anything else
         if press::is_lost(&event) {
             self.let_go(cx);
@@ -5466,12 +5496,6 @@ impl Next {
                 self.page.map.invalidate_picks();
             }
             return;
-        }
-        // A body or popup can take the pointer before the window's own hover handling.
-        if matches!(self.page.hover, Some(Hover::Caption(_)))
-            && (matches!(event, Event::PointerLeave) || matches!(event, Event::PointerMove { y, .. } if y >= chrome::TITLE_H))
-        {
-            self.set_hover(cx, None);
         }
         if self.search_window_event(&event, &l) {
             cx.request_redraw_all();
@@ -6063,7 +6087,7 @@ impl App for Next {
             // a job reached the age at which the pill lists it
             let (w, h) = cx.size();
             let l = self.page.lay(w, h);
-            for rect in self.poll_activity_damage(cx.now(), &l) {
+            for rect in self.poll_activity_damage(cx.now(), &l, cx.focused()) {
                 if self.settings_open.is_none() {
                     cx.request_redraw(rect);
                 }
@@ -6187,7 +6211,7 @@ impl App for Next {
         self.watch_delete_progress(cx);
         self.watch_sync();
         let l = self.page.lay(w, h);
-        let activity_damage = self.poll_activity_damage(cx.now(), &l);
+        let activity_damage = self.poll_activity_damage(cx.now(), &l, active);
         let popup = self.popup_open();
         let focused = self.typing_box() && active;
         let (body_box, caret_on) = self.frame_caret(cx.anim(), active);
@@ -6261,13 +6285,9 @@ impl App for Next {
                 offer.paint(p, &self.page, &view);
             }
         }
-        let ime_rect = match self.page.focus {
-            Focus::Filter => l.filter,
-            _ => l.field,
-        };
         if focused {
             // the caret's blink redraws its box only
-            cx.animating(ime_rect);
+            cx.animating(self.main_box_rect(&l));
         }
         if let Some(r) = self.page.rename.as_ref().and_then(search_rename::Dialog::ime_rect).filter(|_| active) {
             cx.animating(r);
@@ -6400,6 +6420,13 @@ impl Next {
             Focus::Field => self.page.on_search() && !popup,
             Focus::Filter => !popup,
             Focus::Rows => false,
+        }
+    }
+
+    fn main_box_rect(&self, l: &page::Lay) -> Rect {
+        match self.page.focus {
+            Focus::Filter => l.filter,
+            _ => l.field,
         }
     }
 

@@ -124,6 +124,7 @@ fn the_pill_shows_after_four_tenths_of_a_second_beside_the_tabs_and_the_filter_b
 #[test]
 fn a_pill_only_frame_repairs_an_open_flyout_after_jobs_finish() {
     let (mut n, now) = busy();
+    n.page.focus = Focus::Rows;
     draw(&mut n);
     n.fire_pill();
     draw(&mut n);
@@ -131,10 +132,10 @@ fn a_pill_only_frame_repairs_an_open_flyout_after_jobs_finish() {
     let pill = n.page.activity.pill;
     let list = n.page.activity.list_damage().unwrap();
     let l = n.page.lay(W, H);
-    assert_eq!(n.poll_activity_damage(now, &l).next(), None);
+    assert_eq!(n.poll_activity_damage(now, &l, true).next(), None);
 
     n.page.filtering = None;
-    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [pill, list]);
+    assert_eq!(n.poll_activity_damage(now, &l, true).collect::<Vec<_>>(), [pill, list]);
     assert!(n.page.activity.open, "other jobs are still listed");
     draw(&mut n);
     let shorter_list = n.page.activity.list_damage().unwrap();
@@ -142,10 +143,70 @@ fn a_pill_only_frame_repairs_an_open_flyout_after_jobs_finish() {
 
     n.page.header.job = None;
     n.page.reading.clear();
-    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [pill, shorter_list]);
+    assert_eq!(n.poll_activity_damage(now, &l, true).collect::<Vec<_>>(), [pill, shorter_list]);
     assert!(!n.page.activity.open);
     assert_eq!(n.page.activity.bounds(), None);
-    assert_eq!(n.poll_activity_damage(now, &l).next(), None);
+    assert_eq!(n.poll_activity_damage(now, &l, true).next(), None);
+}
+
+#[test]
+fn closing_activity_repaints_the_focused_field_with_a_steady_caret() {
+    for (tab, focus, active) in [
+        (page::TREE_TAB, Focus::Filter, true),
+        (page::SEARCH_TAB, Focus::Field, true),
+        (page::TREE_TAB, Focus::Filter, false),
+    ] {
+        let (mut n, now) = busy();
+        n.page.tab = tab;
+        n.page.focus = focus;
+        n.blink = Some(Duration::from_millis(500));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        anim.set_policy(mdshared_ui::anim::Policy::Never);
+        draw(&mut n);
+        n.fire_pill();
+        draw(&mut n);
+        assert!(!n.frame_caret(&mut anim, active).1, "the flyout hides the caret");
+
+        let l = n.page.lay(W, H);
+        let pill = n.page.activity.pill;
+        let list = n.page.activity.list_damage().unwrap();
+        let field = if focus == Focus::Filter { l.filter } else { l.field };
+        n.page.header.job = None;
+        n.page.filtering = None;
+        n.page.reading.clear();
+        let damage: Vec<_> = n.poll_activity_damage(now, &l, active).collect();
+        let expected: Vec<_> = [pill, list].into_iter().chain(active.then_some(field)).collect();
+        assert_eq!(damage, expected);
+        assert_eq!(n.frame_caret(&mut anim, active).1, active);
+    }
+}
+
+#[test]
+fn closing_activity_repaints_an_uncovered_body_field_and_setup_offer() {
+    struct Typing(Rect);
+    impl tabs::Body for Typing {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn typing(&self) -> Option<Rect> { Some(self.0) }
+    }
+
+    let (mut n, now) = busy();
+    n.page.tab = page::CLEANERS_TAB;
+    n.page.focus = Focus::Rows;
+    let l = n.page.lay(W, H);
+    let field = Rect::new(l.pane.x + 20.0, l.pane.y + 30.0, 120.0, 30.0);
+    n.page.slots[n.page.tab] = tabs::Slot::built(Typing(field));
+    let offer = setup::Offer::default();
+    let offer_damage = offer.paint_bounds(W, H);
+    n.setup_offer = Some(offer);
+    draw(&mut n);
+    n.fire_pill();
+    draw(&mut n);
+    let pill = n.page.activity.pill;
+    let list = n.page.activity.list_damage().unwrap();
+    n.page.header.job = None;
+    n.page.filtering = None;
+    n.page.reading.clear();
+    assert_eq!(n.poll_activity_damage(now, &l, true).collect::<Vec<_>>(), [pill, list, field, offer_damage]);
 }
 
 #[test]
@@ -162,9 +223,9 @@ fn pill_damage_covers_its_first_and_last_pixels_at_fractional_dpi() {
     n.page.paint(&mut p, &VIEW, None);
     let hidden = bmp.pixels.clone();
 
-    assert_eq!(n.poll_activity_damage(t0, &l).next(), None);
+    assert_eq!(n.poll_activity_damage(t0, &l, true).next(), None);
     let now = t0 + Duration::from_millis(400);
-    let damage = n.poll_activity_damage(now, &l).collect::<Vec<_>>();
+    let damage = n.poll_activity_damage(now, &l, true).collect::<Vec<_>>();
     assert_eq!(damage.len(), 1);
     let pill = damage[0];
     assert_eq!(Some(pill), n.page.activity_pill_rect(&l));
@@ -174,7 +235,7 @@ fn pill_damage_covers_its_first_and_last_pixels_at_fractional_dpi() {
     assert_ne!(bmp.pixels, hidden);
 
     n.page.filtering = None;
-    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [pill]);
+    assert_eq!(n.poll_activity_damage(now, &l, true).collect::<Vec<_>>(), [pill]);
     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
     p.clip(pill);
     n.page.paint(&mut p, &VIEW, None);
@@ -191,7 +252,7 @@ fn pill_shrinking_damages_the_old_rectangle_as_well() {
     let smaller = n.page.activity_pill_rect(&l).unwrap();
     assert!(smaller.w < old.w);
     n.page.filtering = None;
-    assert_eq!(n.poll_activity_damage(now, &l).collect::<Vec<_>>(), [old, smaller]);
+    assert_eq!(n.poll_activity_damage(now, &l, true).collect::<Vec<_>>(), [old, smaller]);
 }
 
 #[test]
@@ -208,6 +269,29 @@ fn caption_hover_damages_buttons_on_enter_switch_and_leave() {
             assert_eq!(caption_hover_damage(w, [before, after]), Some(expected));
         }
         assert_eq!(caption_hover_damage(w, [Some(Hover::Scan), max]), None);
+    }
+}
+
+#[test]
+fn caption_hover_clears_on_deactivation_and_when_the_pointer_leaves() {
+    let mut n = next();
+    for button in [WinButton::Close, WinButton::Min, WinButton::Max] {
+        let caption_hover = Some(Hover::Caption(button));
+        for event in [
+            Event::Focus(false),
+            Event::PointerLeave,
+            Event::PointerMove { x: W - 5.0, y: chrome::TITLE_H + 1.0 },
+            Event::PointerMove { x: W + 1.0, y: 10.0 },
+        ] {
+            n.page.hover = caption_hover;
+            let before = n.clear_caption_hover(&event, W);
+            assert_eq!(before, caption_hover);
+            assert_eq!(n.page.hover, None);
+            assert_eq!(caption_hover_damage(W, [before, n.page.hover]), Some([Some(caption(W, button)), None]));
+        }
+        n.page.hover = caption_hover;
+        assert_eq!(n.clear_caption_hover(&Event::Focus(true), W), None);
+        assert_eq!(n.page.hover, caption_hover);
     }
 }
 
