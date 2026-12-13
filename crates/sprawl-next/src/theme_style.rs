@@ -660,9 +660,55 @@ pub(crate) fn card(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, fill: R
     }
 }
 
+/// Draw the pane's shadow only where the opaque card will leave it visible.
+pub(crate) fn pane_shadow(p: &mut Painter, r: Rect, window: Rect, dark: bool) {
+    let style = Style::current();
+    let radius = style.card_radius(8.0);
+    // Allow for the antialiased corners and rounding to device pixels.
+    let inside = r.inset(radius + 2.0);
+    if style.finish != Finish::Flat || inside.w <= 0.0 || inside.h <= 0.0 {
+        p.shadow_with(r, radius, dark, 0.35);
+    } else {
+        for edge in [
+            Rect::new(window.x, window.y, window.w, inside.y - window.y),
+            Rect::new(window.x, inside.bottom(), window.w, window.bottom() - inside.bottom()),
+            Rect::new(window.x, inside.y, inside.x - window.x, inside.h),
+            Rect::new(inside.right(), inside.y, window.right() - inside.right(), inside.h),
+        ] {
+            let clip = p.clip(edge);
+            p.shadow_with(r, radius, dark, 0.35);
+            p.restore(clip);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_shadow_matches_a_full_shadow_behind_the_card() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = mdshared_ui::theme::DARK;
+        let _style = Style::from_picks(&Picks::default(), true, false).scope();
+        let window = Rect::new(0.0, 0.0, 240.0, 180.0);
+        let r = Rect::new(12.3, 24.6, 205.7, 139.0);
+        for scale in [1.0, 1.25, 2.0] {
+            let draw = |gfx: &mut mdshared_ui::gfx::Gfx, full| {
+                let mut bitmap = mdshared_text::Bitmap::new((window.w * scale) as u32, (window.h * scale) as u32);
+                let mut p = Painter::new(&mut bitmap, gfx, scale);
+                p.fill(window, pal.page);
+                if full {
+                    p.shadow_with(r, 8.0, pal.dark, 0.35);
+                } else {
+                    pane_shadow(&mut p, r, window, pal.dark);
+                }
+                card(&mut p, &pal, r, 8.0, pal.pane, pal.line);
+                bitmap.pixels
+            };
+            assert!(draw(&mut gfx, true) == draw(&mut gfx, false), "scale {scale}");
+        }
+    }
 
     #[test]
     fn small_text_uses_its_chosen_size_at_each_text_scale() {

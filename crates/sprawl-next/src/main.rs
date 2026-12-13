@@ -705,6 +705,9 @@ struct Next {
     map_layer_tried: bool,
     /// `--map-times`: the map's measuring run.
     bench: Option<Box<map_bench::Bench>>,
+    /// Worker wakes deliver results promptly, with their redraws paced separately.
+    prepared_draw_at: Instant,
+    progress_timer_armed: bool,
     /// The folder watcher behind Live Change Pulses: the folder, the scan it was started for, and
     /// the watcher. It only reads, and ends with the window (or when the scan is replaced).
     watching: Option<(PathBuf, u64, sprawl_shell::watch::Watcher)>,
@@ -1427,6 +1430,8 @@ impl Next {
             map_dt: Instant::now(),
             map_layer_tried: false,
             bench: None,
+            prepared_draw_at: Instant::now(),
+            progress_timer_armed: false,
             watching: None,
             changes: 0,
             changes_asked: Arc::new(AtomicBool::new(false)),
@@ -5910,6 +5915,10 @@ impl App for Next {
             cx.timer_at("changes", due);
             return;
         }
+        let prepared = matches!(message, Msg::Prepared);
+        if prepared {
+            views_body::begin_wake();
+        }
         let mut effects = Vec::new();
         let message = self.dispatch_search_message(&view_of(cx), message, |effect| effects.push(effect));
         for effect in effects {
@@ -5994,7 +6003,11 @@ impl App for Next {
         self.watch_search_reads(cx);
         self.watch_sync();
         self.publish_mcp();
-        cx.request_redraw_all();
+        if prepared {
+            cx.timer_at("prepared-draw", self.prepared_draw_at);
+        } else {
+            cx.request_redraw_all();
+        }
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
@@ -6030,6 +6043,24 @@ impl App for Next {
             return;
         }
         match name {
+            "prepared-draw" => {
+                self.prepared_draw_at = cx.now() + Duration::from_millis(33);
+                cx.request_redraw_all();
+                return;
+            }
+            "job-progress" => {
+                self.progress_timer_armed = false;
+                if self.settings_open.is_none() {
+                    if self.page.header.job.is_some() && self.page.show_header {
+                        let (w, h) = cx.size();
+                        cx.request_redraw(header::cards(self.page.lay(w, h).cards).select);
+                    }
+                    if self.page.activity.shown() {
+                        cx.request_redraw(self.page.activity.pill);
+                    }
+                }
+                return;
+            }
             "close" => return self.close_window(cx),
             search_rename::FIELD_TIMER => {
                 if let Some(rename) = &mut self.page.rename {
@@ -6186,15 +6217,13 @@ impl App for Next {
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
         self.update_tick(cx.now(), |at| cx.timer_at("update", at));
-        if self.page.header.job.is_some() && self.page.show_header {
-            // the bar runs and the count of items read goes up while a scan reads
-            cx.animating(header::cards(l.cards).select);
-        }
-        // the pill's spinner turns while it is shown, and a job not yet old enough to be listed
-        // wakes the window when it is
-        let pill = self.page.activity.pill;
-        if self.page.activity.shown() && pill.w > 0.0 {
-            cx.animating(pill);
+        // The scan status and activity pill repaint on their own cadence. Adding them to the
+        // map's animation damage joins the top and bottom of the window into one large redraw.
+        let scan_status = self.page.header.job.is_some() && self.page.show_header;
+        let activity_pill = self.page.activity.shown() && self.page.activity.pill.w > 0.0;
+        if (scan_status || activity_pill) && !self.progress_timer_armed {
+            self.progress_timer_armed = true;
+            cx.timer_at("job-progress", cx.now() + Duration::from_millis(67));
         }
         if let Some(due) = self.page.activity.next_due() {
             cx.timer_at("activity", due);

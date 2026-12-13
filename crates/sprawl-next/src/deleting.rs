@@ -90,6 +90,20 @@ enum RunMsg {
     Overwritten(ow::Finished),
 }
 
+/// Progress is a running total for the display. Completion has its own immediate wake.
+fn progress_sender<'a>(tx: &'a mpsc::Sender<RunMsg>, wake: &'a dyn Fn()) -> impl FnMut(u64) + 'a {
+    let mut next = Instant::now();
+    move |bytes| {
+        let now = Instant::now();
+        if now >= next {
+            next = now + Duration::from_millis(100);
+            if tx.send(RunMsg::Progress(bytes)).is_ok() {
+                wake();
+            }
+        }
+    }
+}
+
 struct WakeOnExit(Arc<dyn Fn() + Send + Sync>);
 
 impl Drop for WakeOnExit {
@@ -465,10 +479,7 @@ impl Deleting {
             let _wake_on_exit = WakeOnExit(wake.clone());
             // The channel must disconnect before the wake on either return or unwind.
             let tx = tx;
-            let finished = ow::run(queued, spare, skipped, &flag, fx.as_ref(), io.as_ref(), &mut |n| {
-                let _ = tx.send(RunMsg::Progress(n));
-                wake();
-            });
+            let finished = ow::run(queued, spare, skipped, &flag, fx.as_ref(), io.as_ref(), &mut progress_sender(&tx, wake.as_ref()));
             let _ = tx.send(RunMsg::Overwritten(finished));
         });
         if let Err(e) = started {
@@ -743,13 +754,8 @@ impl Deleting {
         let (flag, fx, wake) = (stop.clone(), self.fx.clone(), self.wake.clone());
         let checks = self.search_checks.clone();
         std::thread::spawn(move || {
-            let progress = tx.clone();
-            let wake_progress = wake.clone();
             let work = search_delete::Work { effects: fx.as_ref(), kept: confirmed, skipped: skipped_at_confirmation, stop: &flag, wake: wake.clone(), checks };
-            let (f, gone) = run(work, &mut |n| {
-                let _ = progress.send(RunMsg::Progress(n));
-                wake_progress();
-            });
+            let (f, gone) = run(work, &mut progress_sender(&tx, wake.as_ref()));
             let _ = tx.send(RunMsg::Done(f, gone));
             wake();
         });

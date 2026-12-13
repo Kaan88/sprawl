@@ -1832,7 +1832,7 @@ impl Page {
         let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
         let welcome = self.welcome_shown();
         if welcome || !own_cards {
-            p.shadow_with(l.pane, style.card_radius(8.0), pal.dark, 0.35);
+            crate::theme_style::pane_shadow(p, l.pane, window, pal.dark);
             crate::theme_style::card(p, &pal, l.pane, 8.0, ink.card, pal.line);
         }
         if welcome {

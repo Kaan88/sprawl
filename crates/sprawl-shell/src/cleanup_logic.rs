@@ -489,6 +489,7 @@ impl Cleanup {
     /// The user's pick of compression for the compress item at `k`.
     pub fn set_alg(&mut self, k: String, alg: String) {
         self.algs.insert(k, alg);
+        self.figures += 1;
     }
 
     /// Tick or untick "These are my own files and I want them gone".

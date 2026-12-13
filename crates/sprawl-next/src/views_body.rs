@@ -48,6 +48,7 @@ const MOST_PATHS: usize = 100_000;
 
 /// What the workers say when a scan is ready: the window's message (set once by the window).
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Gives the workers a way to wake the window when a scan they made is ready.
 pub fn wake_with(f: impl Fn() + Send + Sync + 'static) {
@@ -56,8 +57,15 @@ pub fn wake_with(f: impl Fn() + Send + Sync + 'static) {
 
 pub(crate) fn wake() {
     if let Some(f) = WAKE.get() {
-        f();
+        if !WAKE_PENDING.swap(true, Ordering::AcqRel) {
+            f();
+        }
     }
+}
+
+/// Clear before taking any results, so a worker publishing during the poll can wake us again.
+pub(crate) fn begin_wake() {
+    WAKE_PENDING.store(false, Ordering::Release);
 }
 
 type Arrivals = Arc<Mutex<Vec<(Arc<Tree>, Arc<Scan>)>>>;
