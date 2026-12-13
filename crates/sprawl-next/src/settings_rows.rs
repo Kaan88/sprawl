@@ -57,7 +57,7 @@ pub enum Act {
 pub fn unwired_reason(why: &str) -> &'static str {
     match why.split(':').next().unwrap_or(why) {
         "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
-        _ => crate::settings_data::RETURNS_IN_2_1,
+        _ => crate::settings_data::RETURNS_LATER,
     }
 }
 

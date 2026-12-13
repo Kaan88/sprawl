@@ -181,7 +181,7 @@ impl Default for AdminIo {
 }
 
 /// The message for deferred Settings actions.
-pub const RETURNS_IN_2_1: &str = "Returns in Sprawl 2.1.";
+pub const RETURNS_LATER: &str = "Returns in a later version.";
 
 /// Why a permission this build acts on is fixed when Sprawl is not elevated.
 pub const ADMIN_ONLY: &str = "Changed only while Sprawl runs as administrator";
@@ -608,7 +608,7 @@ pub(crate) fn setup_only(key: &str) -> bool {
 
 /// Why a setting is fixed, in the words its row gives.
 pub fn not_wired_reason(_key: &str) -> &'static str {
-    RETURNS_IN_2_1
+    RETURNS_LATER
 }
 
 impl Draft {
@@ -1858,7 +1858,7 @@ pub(crate) mod tests {
         }
         // every setting shown fixed says when it returns
         for p in PREFS.iter().filter(|p| not_wired(p.key)) {
-            assert!(not_wired_reason(p.key).contains("Sprawl 2.1"), "{}", p.key);
+            assert!(not_wired_reason(p.key).contains("a later version"), "{}", p.key);
         }
     }
 
