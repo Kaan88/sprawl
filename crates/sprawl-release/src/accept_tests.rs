@@ -6,7 +6,7 @@
 //! steps after it do is callable, though:
 //!
 //! - `sprawl_install::verify`, `setup::preflight`, `setup::swap_in` and `recovery::cleanup` are
-//!   1.0.16's own code: that crate's non-test source is the same as at `v1.0.16`
+//!   1.0.16's own code: the guard compares the installer items used here with `v1.0.16`
 //!   (`sprawl_install_is_1_0_16s_own_code`);
 //! - `sprawl_shell::update_logic::offer` is 1.0.16's `check` after its request to GitHub, and
 //!   `update_apply::stage` and `fetch_setup` are 1.0.16's `stage` and `fetch_setup`, with the
@@ -167,8 +167,9 @@ enum Step {
 /// What 1.0.16 does with the release in `out` (GitHub's answer `rel`), signed for `keys`:
 /// offers it to a copy of 1.0.16; a copy for all users downloads Setup and holds it checked; a
 /// per-user copy (in `dir\app`, holding 1.0.16's files) stages every file, checks the stage and
-/// swaps it in. Err: the step that refused (every step before it went through) and what 1.0.16
-/// would say. Elevated, only the offer runs.
+/// swaps it in. The release's startup then handles the recovery copy 1.0.16 would leave.
+/// Err: the step that refused (every step before it went through) and what 1.0.16 would say.
+/// Elevated, only the offer runs.
 fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) -> Result<Avail, (Step, String)> {
     let mut fetch = served(out);
     let avail = offer(rel, check::FLOOR, false, keys, &mut fetch).and_then(|a| a.ok_or("not offered: not newer than 1.0.16".into())).map_err(|e| (Step::Offer, e))?;
@@ -184,8 +185,9 @@ fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) 
     // a per-user copy of 1.0.16: its own files, then the update staged and swapped in
     let app = dir.join("app");
     std::fs::create_dir_all(&app).unwrap();
-    for name in FILES {
-        std::fs::write(app.join(name), format!("1.0.16's {name}")).unwrap();
+    let old_bundle = FILES.map(|name| (name, format!("{}'s {name}", check::FLOOR)));
+    for (name, bytes) in &old_bundle {
+        std::fs::write(app.join(name), bytes.as_bytes()).unwrap();
     }
     let staged = update_apply::stage(&avail, &app, &mut fetch, &|_| {}).map_err(|e| (Step::Staging, e))?;
     sprawl_install::setup::preflight(&app, &staged).map_err(|e| (Step::Preflight, e))?;
@@ -193,7 +195,20 @@ fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) 
     for (f, _) in &avail.files {
         assert_eq!(std::fs::read(app.join(&f.name)).unwrap(), std::fs::read(out.join(&f.name)).unwrap(), "{} swapped in", f.name);
     }
-    assert!(app.join(sprawl_install::recovery::DIRECTORY).join("sprawl.exe").exists(), "1.0.16's own copy kept for recovery");
+    let recovery = app.join(sprawl_install::recovery::DIRECTORY);
+    for (name, bytes) in &old_bundle {
+        assert_eq!(std::fs::read(recovery.join(name)).unwrap(), bytes.as_bytes(), "{name} kept for recovery");
+    }
+    let record_path = recovery.join("recovery.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    // The updater records its build's CARGO_PKG_VERSION. This test links the workspace build,
+    // so set that one field to the version the shipped updater would have written.
+    assert_eq!(record["old_version"], V, "the simulated swap records its build version");
+    assert_eq!(record["new_version"], avail.version.as_str());
+    record["old_version"] = json!(check::FLOOR);
+    std::fs::write(record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    update_apply::startup_cleanup(Some(&app), None);
+    assert!(!recovery.exists(), "the new release retires 1.0.16's recovery copy");
     Ok(avail)
 }
 
@@ -478,6 +493,7 @@ fn an_earlier_or_failed_build_leaves_nothing_to_publish() {
 #[test]
 #[ignore]
 fn the_built_release_is_taken_by_1_0_16s_updater() {
+    sprawl_install_is_1_0_16s_own_code();
     assert!(unelevated(), "run this unelevated: elevated, 1.0.16's staging, swap and Setup download refuse before they check anything");
     let out = root().join("dist").join(format!("v{V}"));
     assert!(out.join(MANIFEST).is_file(), "no release in {}: run `sprawl-release build` first", out.display());
@@ -569,56 +585,86 @@ fn now(path: &str) -> String {
     std::fs::read_to_string(root().join(path)).unwrap().replace("\r\n", "\n")
 }
 
-/// `src` without its trailing `#[cfg(test)] mod … { … }` block (the one that runs to the end of
-/// the file); anything else stays.
-fn without_trailing_tests(src: &str) -> String {
-    if let Some(at) = src.rfind("\n#[cfg(test)]\nmod ") {
-        let rest = &src[at + 1..];
-        if let Some(open) = rest.find('{') {
-            let mut depth = 0i32;
-            for (i, c) in rest[open..].char_indices() {
-                match c {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            if rest[open + i + 1..].trim().is_empty() {
-                                return src[..at + 1].to_string();
-                            }
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    src.to_string()
+/// Compare original item text, including signatures, attributes and string literals. Parsing
+/// identifies test modules anywhere among the items, even if strings or comments contain braces.
+fn installer_items(src: &str, omit: impl Fn(&syn::Item) -> bool) -> Vec<&str> {
+    use syn::spanned::Spanned;
+
+    let file = syn::parse_file(src).expect("parse installer source");
+    let inner_attrs = file.attrs.iter().map(|attr| &src[attr.span().byte_range()]);
+    let items = file.items.iter().filter(|item| {
+        let test_module = matches!(item, syn::Item::Mod(module) if module.attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg") && attr.parse_args::<syn::Ident>().is_ok_and(|arg| arg == "test")
+        }));
+        !test_module && !omit(item)
+    }).map(|item| &src[item.span().byte_range()]);
+    inner_attrs.chain(items).collect()
 }
 
 #[test]
-fn only_a_trailing_test_module_is_left_out() {
-    let src = "fn a() {}\n#[cfg(test)]\nfn helper() {}\nfn b() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = \"{x}\"; }\n}\n";
-    assert_eq!(without_trailing_tests(src), "fn a() {}\n#[cfg(test)]\nfn helper() {}\nfn b() {}\n");
-    // a test module with code after it is not trailing: nothing is cut
-    let mid = "#[cfg(test)]\nmod tests {\n}\nfn after() {}\n";
-    assert_eq!(without_trailing_tests(&format!("x\n{mid}")), format!("x\n{mid}"));
+fn test_modules_can_be_omitted_without_losing_runtime_items() {
+    let src = r#"#![allow(dead_code)]
+fn before() {}
+#[cfg(test)]
+mod update_tests {
+    fn t() { let _ = "}"; /* { */ }
+}
+#[cfg(test)]
+fn helper() {}
+fn after() { let _ = "é {"; }
+#[cfg(test)]
+mod tests {}
+"#;
+    assert_eq!(installer_items(src, |_| false), [
+        "#![allow(dead_code)]", "fn before() {}", "#[cfg(test)]\nfn helper() {}",
+        r#"fn after() { let _ = "é {"; }"#,
+    ]);
 }
 
-/// `verify`, `preflight`, `swap_in`, the recovery copy, the folder rules and the process stop
-/// used above are 1.0.16's own: the code of the files that hold them, all but a trailing test
-/// module, is the same as at the `v1.0.16` tag (line endings aside). `lib.rs` may only have
-/// gained `pub mod lifecycle;` (the start-up steps, shared since).
+/// The new peer-review entry points and their private lifetime bookkeeping. The acceptance
+/// harness calls `preflight` and `swap_in` directly and never invokes process enumeration or
+/// stops another process. Neither of those functions calls into `processes`.
+fn peer_review_item(item: &syn::Item) -> bool {
+    match item {
+        syn::Item::Struct(item) => item.ident == "FileTime" || item.ident == "UpdatePeer",
+        syn::Item::Fn(item) => ["creation_time", "review_update_peers", "stop_reviewed_update_peers"]
+            .iter().any(|name| item.sig.ident == *name),
+        _ => false,
+    }
+}
+
+/// Keep checking the legacy process helpers too. The old stop entry point now maps the same
+/// PIDs, in order, to `(pid, None)`, so it always skips the new creation-time check. Compare
+/// that exact wrapper and branch, and require the rest of the loop and its helpers to match.
+fn with_peer_review_branch(then: &str) -> String {
+    let stop = "fn stop_candidates(expected: &[u16], account: &str, current: u32, candidates: &[u32]) -> Result<usize, String> {";
+    let wrapper = format!("{stop}\n    stop_selected(expected, account, current, candidates.iter().map(|&pid| (pid, None)))\n}}\n\n\
+        fn stop_selected(expected: &[u16], account: &str, current: u32, candidates: impl IntoIterator<Item = (u32, Option<u64>)>) -> Result<usize, String> {{");
+    then.replacen("    fn TerminateProcess(", "    fn GetProcessTimes(process: isize, created: *mut FileTime, exited: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;\n    fn TerminateProcess(", 1)
+        .replacen(stop, &wrapper, 1)
+        .replacen("    for &pid in candidates {", "    for (pid, created) in candidates {", 1)
+        .replacen("        if unsafe { TerminateProcess", "        if let Some(created) = created {\n            if creation_time(&process)? != created { continue; }\n        }\n        if unsafe { TerminateProcess", 1)
+}
+
 #[test]
 fn sprawl_install_is_1_0_16s_own_code() {
     for file in ["manifest.rs", "setup.rs", "recovery.rs", "machine.rs", "processes.rs", "lib.rs"] {
         let path = format!("crates/sprawl-install/src/{file}");
-        let Some(then) = at_1_0_16(&path) else { return };
-        let mut now = without_trailing_tests(&now(&path));
-        if file == "lib.rs" {
-            now = now.replacen("pub mod lifecycle;\n", "", 1);
+        let then = at_1_0_16(&path).expect("fetch v1.0.16 to check the installer source");
+        let then = match file {
+            // Lifecycle is called by the front ends. The acceptance path calls the installer
+            // primitives and the shared offer, stage, Setup download and cleanup functions.
+            "lib.rs" => then.replacen("pub mod machine;\n", "pub mod machine;\npub mod lifecycle;\n", 1),
+            "processes.rs" => with_peer_review_branch(&then),
+            _ => then,
+        };
+        let current = now(&path);
+        let expected = installer_items(&then, |_| false);
+        let actual = installer_items(&current, |item| file == "processes.rs" && peer_review_item(item));
+        for (item, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+            assert_eq!(actual, expected, "{path} item {} changed since 1.0.16", item + 1);
         }
-        assert!(now == without_trailing_tests(&then), "{path} changed since 1.0.16: the acceptance test above no longer runs 1.0.16's own code");
+        assert_eq!(actual.len(), expected.len(), "{path} item count changed since 1.0.16");
     }
 }
 
