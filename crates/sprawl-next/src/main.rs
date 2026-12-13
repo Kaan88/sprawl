@@ -700,6 +700,7 @@ struct Next {
     settings_applied: std::collections::HashMap<&'static str, u64>,
     /// When the map last moved on (its animation's clock).
     map_dt: Instant,
+    static_scan_progress: Option<sprawl_core::ProgressSnapshot>,
     /// The map's composition layer was asked for (once).
     map_layer_tried: bool,
     /// `--map-times`: the map's measuring run.
@@ -1424,6 +1425,7 @@ impl Next {
             writer: None,
             settings_applied: Default::default(),
             map_dt: Instant::now(),
+            static_scan_progress: None,
             map_layer_tried: false,
             bench: None,
             watching: None,
@@ -5496,6 +5498,14 @@ impl Next {
         if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
+        // The incoming page moves as a visual layer. Keep its final input layout inactive
+        // during the transition, after giving fixed-position overlays their events.
+        if theme_style::pointer_position(&event, self.pointer).is_some_and(|(x, y)| l.pane.contains(x, y))
+            && self.page.pane_navigating()
+        {
+            if matches!(event, Event::Release { .. }) { self.let_go(cx); }
+            return;
+        }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
         // tab's page (a box would take Ctrl+Shift+C as its own Copy), but after a box's open
         // edit menu, which is a popup and takes the keys first
@@ -6022,6 +6032,17 @@ impl App for Next {
             cx.request_redraw_all();
             return;
         }
+        if name == "static-scan-progress" {
+            if self.static_scan_progress.is_some() && self.settings_open.is_none() && !self.theme_anim.animates() {
+                if let Some(job) = &self.page.header.job {
+                    if self.static_scan_progress.as_ref() != Some(&job.progress.snapshot()) {
+                        cx.request_redraw_all();
+                    }
+                    cx.timer_at(name, cx.now() + Duration::from_millis(100));
+                }
+            }
+            return;
+        }
         if let Some(redraw) = self.map_timer(&view_of(cx), cx.now(), name) {
             if redraw {
                 cx.request_redraw_all();
@@ -6108,6 +6129,14 @@ impl App for Next {
         self.activity_poll(cx.now());
         self.watch_sync();
         let l = self.page.lay(w, h);
+        if self.settings_open.is_none() && !self.theme_anim.animates() && (self.page.show_header || l.map.h > 0.0) {
+            self.static_scan_progress = self.page.header.job.as_ref().map(|job| job.progress.snapshot());
+            if self.static_scan_progress.is_some() {
+                cx.timer_at("static-scan-progress", cx.now() + Duration::from_millis(100));
+            }
+        } else {
+            self.static_scan_progress = None;
+        }
         let popup = self.popup_open();
         let focused = self.typing_box() && active;
         let (body_box, caret_on) = self.frame_caret(cx.anim(), active);
@@ -6185,10 +6214,6 @@ impl App for Next {
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
         self.update_tick(cx.now(), |at| cx.timer_at("update", at));
-        if self.page.header.job.is_some() && self.page.show_header {
-            // the bar runs and the count of items read goes up while a scan reads
-            cx.animating(header::cards(l.cards).select);
-        }
         // A job not yet old enough to be listed wakes the window when it is.
         if let Some(due) = self.page.activity.next_due() {
             cx.timer_at("activity", due);

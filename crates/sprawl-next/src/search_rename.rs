@@ -585,6 +585,7 @@ pub(crate) struct Dialog {
     entry: Rect,
     rename: Rect,
     cancel: Rect,
+    confirm_ready: bool,
 }
 
 impl Dialog {
@@ -606,6 +607,7 @@ impl Dialog {
             entry: Rect::default(),
             rename: Rect::default(),
             cancel: Rect::default(),
+            confirm_ready: false,
         };
         dialog.field.set_escape_clears(false);
         dialog.edit(name, String::new());
@@ -674,6 +676,7 @@ impl Dialog {
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - height / 2.0, width, height);
         p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Rename dialog"));
+        self.confirm_ready = entrance.opaque();
         p.shadow(card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, if hc { pal.line } else { pal.accent });
         let x = card.x + 22.0;
@@ -736,7 +739,7 @@ impl Dialog {
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Control> {
-        [(Control::Rename, self.rename), (Control::Cancel, self.cancel)].into_iter()
+        [(Control::Rename, if self.confirm_ready { self.rename } else { Rect::default() }), (Control::Cancel, self.cancel)].into_iter()
             .find_map(|(button, rect)| rect.contains(x, y).then_some(button))
     }
 

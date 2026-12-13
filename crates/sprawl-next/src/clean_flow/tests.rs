@@ -927,7 +927,75 @@ fn previewing(p: sprawl_advisor::clean::Preview) -> Fake {
 fn draw_sheet(b: &Bench) -> crate::flow_draw::SheetGeo {
     let a = b.active();
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
-    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false))
+    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false, 0))
+}
+
+#[test]
+fn review_back_works_on_the_first_frame_and_run_needs_a_fresh_press_after_the_fade() {
+    use crate::flow_draw::{FlowHit, sheet};
+    use crate::theme_style::{self, Style};
+    use mdshared_ui::anim::{Animator, Clock, ManualClock};
+    use mdshared_ui::gfx::{Gfx, Painter, Rect};
+    use mdshared_ui::press::Armed;
+
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    assert!(r.can_run);
+
+    let mut picks = sprawl_shell::theme_options::Picks::default();
+    assert!(picks.set("motion", "lively"));
+    let style = Style::from_picks(&picks, false, false);
+    let mut anim = Animator::new();
+    style.apply_motion_policy(&mut anim);
+    anim.set_max_step(std::time::Duration::from_secs(1));
+    let _style = style.scope();
+    let clock = ManualClock::new();
+    let mut gfx = Gfx::new();
+    let mut bitmap = mdshared_text::Bitmap::new(900, 560);
+    let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+    let t = crate::cleaners_draw::tones(&pal, &ink, false);
+    let mut draw = |ms, filename| {
+        clock.set(std::time::Duration::from_millis(ms));
+        anim.begin_frame(clock.now());
+        let (geo, hits) = {
+            let _motion = theme_style::motion_scope(Some(&mut anim));
+            let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            p.fill(Rect::new(0.0, 0.0, 900.0, 560.0), pal.page);
+            let mut k = crate::kit::Kit { p: &mut p, pal, t, hc: false, hits: Vec::<(Rect, FlowHit)>::new(), hover: None, held: None };
+            let geo = sheet(&mut k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &str::to_owned, false, 0);
+            (geo, k.hits)
+        };
+        anim.end_frame();
+        if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
+            bitmap.write_png(&PathBuf::from(dir).join(filename)).unwrap();
+        }
+        let run = hits.iter().rev().find(|(rect, _)| rect.contains(geo.run.cx(), geo.run.cy())).map(|(_, hit)| *hit);
+        let back = hits.iter().find(|(_, hit)| *hit == FlowHit::Back).map(|(rect, _)| *rect);
+        (geo.run, run, back)
+    };
+
+    let (run, first, back) = draw(0, "cleanup-review-first.png");
+    let (middle_run, middle, middle_back) = draw(80, "cleanup-review-80ms.png");
+    let (final_run, opaque, final_back) = draw(340, "cleanup-review-settled.png");
+    assert_eq!((middle_run, final_run), (run, run));
+    let back = back.expect("Back is interactive on the first frame");
+    assert_eq!((middle_back, final_back), (Some(back), Some(back)));
+    assert_eq!((first, middle, opaque), (Some(FlowHit::Card), Some(FlowHit::Card), Some(FlowHit::Run)));
+    let mut flow = FlowState::default();
+    flow.swallow = true;
+    let generation = Some(flow.sheet_gen);
+    assert_eq!(flow.sheet_press(2, None, true), None);
+    assert_eq!(flow.sheet_press(2, generation, false), None);
+    assert_eq!(flow.sheet_press(2, generation, true), generation);
+    let mut pointer = Armed::default();
+    pointer.press(FlowHit::Back);
+    assert_eq!(pointer.release(Some(&FlowHit::Back)), Some(FlowHit::Back));
+    pointer.press(middle.unwrap());
+    assert_eq!(pointer.release(opaque.as_ref()), None);
+    pointer.press(opaque.unwrap());
+    assert_eq!(pointer.release(opaque.as_ref()), Some(FlowHit::Run));
 }
 
 /// What a press would hold back, every gate passed (nothing starts).
@@ -1297,7 +1365,7 @@ fn picture_the_sheets_privacy_rows() {
                         let mut k: crate::kit::Kit<crate::flow_draw::FlowHit> = crate::kit::Kit { p: &mut p, pal, t, hc: false, hits: Vec::new(), hover: None, held: None };
                         let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
                         pane.h = h - 10.0 - pane.y;
-                        crate::flow_draw::sheet(&mut k, pane, &r, &b.c, true, scroll, Some((500 << 30, 120 << 30)), "C:", None, &|s: &str| s.to_string(), false)
+                        crate::flow_draw::sheet(&mut k, pane, &r, &b.c, true, scroll, Some((500 << 30, 120 << 30)), "C:", None, &|s: &str| s.to_string(), false, 0)
                     };
                     if let Some(out) = out {
                         bmp.write_png(out).unwrap();
@@ -1344,7 +1412,7 @@ fn small_sheet(findings: Vec<Finding>, privacy: Vec<Finding>, file: &str, said: 
     b.review_all_in(&Fake { preview: RefCell::new(Some(vec![(PathBuf::from(file), 4096)])), ..Fake::default() });
     let a = b.active();
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
-    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", said, &|s: &str| s.to_string(), false))
+    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", said, &|s: &str| s.to_string(), false, 0))
 }
 
 /// A name with no space in it, far wider than the sheet: a path, say.
@@ -1390,7 +1458,7 @@ fn a_kept_folder_on_the_review_wraps_and_is_never_cut_at_900_by_560() {
         let a = b.active();
         let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
         assert_eq!(r.kept.len(), 1);
-        on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false)).content
+        on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string(), false, 0)).content
     };
     let (short, long) = (kept("mine"), kept(&long_name("kept")));
     assert!(long >= short + 14.0, "{short} -> {long}");

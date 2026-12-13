@@ -346,7 +346,7 @@ impl MapView {
 
     /// The scan panel at the top right while a scan runs, fading in and out (1.0.16's Hud).
     fn paint_hud(&self, p: &mut Painter, s: &Skin, slot: Rect) {
-        let o = self.hud.opacity();
+        let o = self.hud_opacity;
         let Some(shown) = self.hud_shown.as_ref().filter(|_| o > 0.0) else { return };
         let pal = s.pal;
         let h = 12.0 + 16.0 + 8.0 + 76.0 + 8.0 + 2.0 * 39.0 + 6.0 + 8.0 + 134.0 + 12.0;

@@ -898,13 +898,15 @@ impl CleanersPage {
             }
             Event::Key(_) => Some(false),
             Event::Press { x, y, clicks, button: Button::Left } => {
-                self.press_sheet = self.flow.sheet_press(*clicks, self.geo.sheet_gen);
+                let hit = self.hit_at(*x, *y);
+                let back = hit == Some(Hit::Flow(FlowHit::Back));
+                self.press_sheet = self.flow.sheet_press(*clicks, self.geo.sheet_gen, back);
                 if self.press_sheet.is_none() {
                     self.let_go();
                     return Some(false);
                 }
                 // the sheet's thumb is dragged
-                if let (Some(Hit::Flow(FlowHit::SheetBar)), Some((_, thumb))) = (self.hit_at(*x, *y), self.geo.sheet_bar) {
+                if let (Some(Hit::Flow(FlowHit::SheetBar)), Some((_, thumb))) = (hit, self.geo.sheet_bar) {
                     let grab = if thumb.contains(*x, *y) { *y - thumb.y } else { thumb.h / 2.0 };
                     self.drag = Some((Hit::Flow(FlowHit::SheetBar), grab));
                     self.sheet_drag(*y);
@@ -3453,8 +3455,11 @@ impl Body for CleanersPage {
     }
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
-        self.goal_input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
-        self.ai.input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
+        use crate::theme_style::field_menus;
+        use mdshared_ui::anim::Id;
+        let area = Rect::new(0.0, 0.0, w, h);
+        field_menus(p, f.pal, &mut self.goal_input, area, Id::new("Cleaners goal edit menu"));
+        field_menus(p, f.pal, &mut self.ai.input, area, Id::new("Cleaners Ask the AI edit menu"));
     }
 
     fn typing(&self) -> Option<Rect> {

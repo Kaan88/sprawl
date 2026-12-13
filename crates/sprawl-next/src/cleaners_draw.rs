@@ -509,7 +509,7 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
                 let procs = pg.procs.as_ref().map(|(_, p)| p);
                 let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, procs, std::time::SystemTime::now(), &pg.flow.privacy_shown);
                 let shown = |s: &str| pg.shown_text(s);
-                let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown, false);
+                let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown, false, pg.flow.sheet_gen);
                 geo.sheet_list = sg.view;
                 geo.sheet_content = sg.content;
                 geo.sheet_bar = sg.bar;
@@ -1014,6 +1014,11 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             let picked = pg.sel == Some(Sel::Privacy(k.clone()));
             if picked {
                 d.sel_top = Some((y, lay.h));
+            }
+            if row_r.bottom() <= view.y || row_r.y >= view.bottom() {
+                d.subs.push((k, line));
+                y = row_r.bottom();
+                continue;
             }
             d.row_ground(row_r, picked, &hit);
             d.hits.push((row_r, hit));

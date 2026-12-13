@@ -29,6 +29,7 @@ struct Buttons {
     hover: Option<Action>,
     focus: Option<Action>,
     armed: Armed<Action>,
+    confirm_ready: bool,
 }
 
 impl Buttons {
@@ -39,13 +40,15 @@ impl Buttons {
             Event::PointerLeave => self.hover = None,
             Event::Press { x, y, button: Button::Left, .. } => {
                 self.focus = None;
-                if let Some(hit) = hit(x, y) {
+                self.armed.cancel();
+                if let Some(hit) = hit(x, y).filter(|hit| *hit != Action::Next || self.confirm_ready) {
                     self.armed.press(hit);
                     return (true, None);
                 }
             }
             Event::Release { x, y, button: Button::Left } if self.armed.held().is_some() => {
-                return (true, self.armed.release(hit(x, y).as_ref()));
+                let over = hit(x, y).filter(|hit| *hit != Action::Next || self.confirm_ready);
+                return (true, self.armed.release(over.as_ref()));
             }
             _ => {}
         }
@@ -265,6 +268,7 @@ impl Wizard {
         let card = Rect::new(window.cx() - w / 2.0, window.cy() - h / 2.0, w, h);
         p.fill_a_over_chrome(window, rgb(if page.dark { 0x000000 } else { 0x18263C }), 0.48);
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Setup wizard"));
+        self.buttons.confirm_ready = entrance.opaque();
         p.shadow(card, 10.0, page.dark);
         p.theme_frame(card, 10.0, page.pal.popup, page.pal.line);
         let inner = card.inset(20.0);
@@ -316,6 +320,7 @@ impl Offer {
         let card = Rect::new(view.w - 393.0, view.h - height - 43.0, 372.0, height);
         self.card = card;
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Setup offer"));
+        self.buttons.confirm_ready = entrance.opaque();
         p.shadow(card, 8.0, page.dark);
         p.theme_frame(card, 8.0, page.pal.popup, page.pal.line);
         let inner = card.inset(14.0);

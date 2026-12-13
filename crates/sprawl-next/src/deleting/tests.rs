@@ -98,6 +98,7 @@ fn drawn(d: &mut Deleting) -> &mut SheetUi {
     ui.yes = Rect::new(300.0, 400.0, 120.0, 32.0);
     ui.no = Rect::new(430.0, 400.0, 74.0, 32.0);
     ui.opened = Some(Instant::now() - Duration::from_secs(5));
+    ui.confirm_ready = true;
     ui
 }
 
@@ -170,7 +171,7 @@ fn only_a_fresh_single_press_on_the_drawn_yes_confirms() {
     assert_eq!(ui.press(x, y, 1, now + Duration::from_millis(100), dc), None);
     assert_eq!(ui.release(x, y), None);
     // the double-click's second press, after the time: still swallowed until a single click
-    let mut ui2 = SheetUi { opened: Some(now - Duration::from_secs(2)), swallow: true, yes: ui.yes, no: ui.no, ..SheetUi::default() };
+    let mut ui2 = SheetUi { opened: Some(now - Duration::from_secs(2)), confirm_ready: true, swallow: true, yes: ui.yes, no: ui.no, ..SheetUi::default() };
     assert_eq!(ui2.press(x, y, 2, now, dc), None);
     assert_eq!(ui2.release(x, y), None);
     assert_eq!(ui2.press(x, y, 1, now, dc), Some(Btn::Yes), "a single click ends the sequence");

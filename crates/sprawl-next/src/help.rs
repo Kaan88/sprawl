@@ -73,6 +73,7 @@ pub struct Card {
     /// The all-users offer's Install for all users, as drawn, its hover and press.
     install: Rect,
     install_hover: bool,
+    install_ready: bool,
     install_armed: Armed<()>,
     /// Install for all users was chosen (the card is then dismissed): the window installs.
     pub install_chosen: bool,
@@ -85,7 +86,7 @@ pub struct Card {
 
 impl Card {
     pub fn new(content: Content) -> Card {
-        Card { content, ok: Rect::default(), install: Rect::default(), install_hover: false, install_armed: Armed::new(), install_chosen: false, scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
+        Card { content, ok: Rect::default(), install: Rect::default(), install_hover: false, install_ready: false, install_armed: Armed::new(), install_chosen: false, scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
     }
 
     pub fn cancel_press(&mut self) {
@@ -125,7 +126,7 @@ impl Card {
             return false;
         }
         // only the all-users offer draws a second button (no other card sets its place)
-        let install = self.install.w > 0.0;
+        let install = self.install_ready && self.install.w > 0.0;
         match event {
             // the keys answer the default: OK, or the offer's No
             Event::Key(key) if !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Escape | KeyName::Space)) => return true,
@@ -164,9 +165,10 @@ impl Card {
         let visible = height.min((window.h - 146.0).max(1.0)).min(720.0);
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + 98.0) / 2.0, width, visible + 98.0);
         body.p.fill_a_over_chrome(window, if pal.dark { mdshared_ui::gfx::rgb(0x000000) } else { mdshared_ui::gfx::rgb(0x18263C) }, 0.48);
-        crate::theme_style::panel(body.p, card.inset(-24.0), mdshared_ui::anim::Id::new(("Help card", title)), |p| {
-            self.draw_card(p, card, title, pal, ink, high_contrast, height, visible);
-        });
+        let entrance = crate::theme_style::PanelEntrance::begin(body.p, card.inset(-24.0), mdshared_ui::anim::Id::new(("Help card", title)));
+        self.install_ready = entrance.opaque();
+        self.draw_card(body.p, card, title, pal, ink, high_contrast, height, visible);
+        entrance.finish(body.p);
     }
 
     fn draw_card(&mut self, p: &mut Painter, card: Rect, title: &str, pal: &Palette, ink: &Ink, high_contrast: bool, height: f32, visible: f32) {

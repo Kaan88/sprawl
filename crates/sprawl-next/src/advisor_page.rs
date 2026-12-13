@@ -2226,11 +2226,12 @@ impl AdvisorPage {
                     return (true, None, true);
                 }
                 Event::Key(_) => return (false, None, true),
-                Event::Press { clicks, button: Button::Left, .. } => {
+                Event::Press { x, y, clicks, button: Button::Left } => {
                     // the click sequence that opened the review is swallowed (the second click of
                     // a double-click on Review), and so is a press before the sheet was drawn
                     let drawn = self.geo.sheet_gen;
-                    self.press_sheet = self.cl.borrow_mut().flow.sheet_press(*clicks, drawn);
+                    let back = self.hit_at(*x, *y) == Some(Hit::Flow(FlowHit::Back));
+                    self.press_sheet = self.cl.borrow_mut().flow.sheet_press(*clicks, drawn, back);
                     if self.press_sheet.is_none() {
                         self.armed.cancel();
                         return (false, None, true);
@@ -3087,7 +3088,7 @@ impl Body for AdvisorPage {
         draw_menu(p, &pal, &mut self.sort_dd, area, Id::new("Advisor sort"));
         draw_menu(p, &pal, &mut self.show_dd, area, Id::new("Advisor show"));
         draw_menu(p, &pal, &mut self.more_dd, area, Id::new("Advisor more"));
-        self.ai.input.draw_menu(p, &pal, area);
+        crate::theme_style::field_menus(p, &pal, &mut self.ai.input, area, Id::new("Advisor Ask the AI edit menu"));
     }
 
     fn take_said(&mut self) -> Option<String> {

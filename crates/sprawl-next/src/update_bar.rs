@@ -71,6 +71,7 @@ pub struct UpdateBar {
     /// until it is let go, wherever it goes.
     own_press: bool,
     foreign_press: bool,
+    confirm_ready: bool,
 }
 
 impl UpdateBar {
@@ -91,6 +92,7 @@ impl UpdateBar {
             hover: None,
             own_press: false,
             foreign_press: false,
+            confirm_ready: false,
         }
     }
 
@@ -177,7 +179,8 @@ impl UpdateBar {
                     return Out::Unused;
                 }
                 self.own_press = true;
-                if let Some(b) = self.button_at(*x, *y) {
+                self.armed.cancel();
+                if let Some(b) = self.button_at(*x, *y).filter(|b| *b != Btn::Now || self.confirm_ready) {
                     self.armed.press(b);
                 }
                 Out::Used
@@ -193,8 +196,8 @@ impl UpdateBar {
                 match self.armed.release(over.as_ref()) {
                     Some(Btn::Later) => Out::Later,
                     Some(Btn::Skip) => Out::Skip,
-                    Some(Btn::Now) => Out::Now,
-                    None => Out::Used,
+                    Some(Btn::Now) if self.confirm_ready => Out::Now,
+                    _ => Out::Used,
                 }
             }
             Event::Wheel { .. } if self.rect.contains(pointer.0, pointer.1) => {
@@ -222,6 +225,7 @@ impl UpdateBar {
         let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
         self.rect = card;
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Update offer"));
+        self.confirm_ready = entrance.opaque();
         p.shadow(card, 8.0, pal.dark);
         p.theme_frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + PAD_X;

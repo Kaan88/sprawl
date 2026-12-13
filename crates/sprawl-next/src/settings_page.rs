@@ -213,6 +213,7 @@ struct Geometry {
     foot_lines: (usize, usize),
     /// The Put back question as drawn: its generation, its card and its buttons.
     ask_gen: Option<u64>,
+    ask_confirm_ready: bool,
     ask_card: Rect,
     ask_yes: Rect,
     ask_no: Rect,
@@ -820,9 +821,10 @@ impl SettingsPage {
         }
 
         // the main side: the header, the groups, the bar
-        self.navigation.paint_background(p, body, (sec, self.one_group()), mdshared_ui::anim::Edge::Bottom, theme, background);
+        self.navigation.paint_background(p, body, (sec, self.one_group()), theme, background);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
         self.draw_head(p, &pal, &ink, head);
+        let navigation = self.navigation.begin_content(p, body);
         match self.shown {
             Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec))),
             Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec, g))),
@@ -838,7 +840,7 @@ impl SettingsPage {
                 }
             }
         }
-        self.navigation.apply(p, body);
+        self.navigation.finish_content(p, navigation);
         self.draw_foot(p, &pal, foot, main);
         // the rail over its own ground, after the groups: its popups hang over them
         if p.frost_key().is_none() { p.fill(rail, pal.page); }
@@ -867,6 +869,7 @@ impl SettingsPage {
         let card = Rect::new((area.x + (area.w - cw) / 2.0).round(), (area.y + (area.h - ch) / 2.0).max(area.y).round(), cw.round(), ch.round());
         let id = mdshared_ui::anim::Id::new(("Put back question", a.gen));
         let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
+        self.geo.ask_confirm_ready = entrance.opaque();
         let footer = draw_dialog_card(p, pal, card);
         let x = card.x + DIALOG_PAD;
         let mut y = card.y + DIALOG_PAD;
@@ -1163,12 +1166,14 @@ impl SettingsPage {
                 let row = Rect::new(card.x + 4.0, card.y + 4.0 + 30.0 * i as f32, card.w - 8.0, 30.0);
                 let target = Hit::Result(i);
                 let selected = i == self.pick;
+                let clip = p.clip(row);
                 style.table_row(p, pal, row, id.with((hit.0, hit.1, hit.2)), mdshared_ui::table::RowState {
                     selected, hovered: self.hover == Some(target), pressed: self.armed.shows_pressed(&target, self.hover.as_ref()),
                     high_contrast: self.high_contrast,
                 });
                 let text = if self.high_contrast && selected { pal.on_accent } else { ink.text0 };
                 p.theme_text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, text, row.w - 20.0);
+                p.restore(clip);
                 self.geo.results.push(row);
             }
         });
@@ -1269,7 +1274,10 @@ impl SettingsPage {
             if g.ask_gen != Some(a.gen) {
                 return None;
             }
-            return [(g.ask_yes, Hit::AskYes), (g.ask_no, Hit::AskNo)].into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
+            if g.ask_no.contains(x, y) {
+                return Some(Hit::AskNo);
+            }
+            return (g.ask_confirm_ready && g.ask_yes.contains(x, y)).then_some(Hit::AskYes);
         }
         if self.focus == Focus::Find {
             if let Some(i) = g.results.iter().position(|r| r.contains(x, y)) {
@@ -1367,10 +1375,12 @@ impl SettingsPage {
             if clicks < 2 {
                 a.swallow = false;
             }
-            if clicks >= 2 && swallowing {
+            let hit = self.hit_at(x, y);
+            self.armed.cancel();
+            if clicks >= 2 && swallowing && hit != Some(Hit::AskNo) {
                 return Outcome::None;
             }
-            return match self.hit_at(x, y) {
+            return match hit {
                 Some(hit) => {
                     self.armed.press(hit);
                     Outcome::Redraw
@@ -1783,6 +1793,14 @@ impl SettingsPage {
                 }
                 _ => return Outcome::Redraw,
             }
+        }
+        if !asking && self.navigation.pending((self.sec, self.one_group()))
+            && self.theme_style().motion != mdshared_ui::controls::surface::MotionStyle::None
+            && crate::theme_style::pointer_position(event, self.pointer).is_some_and(|(x, y)| {
+                self.geo.body.contains(x, y) && !self.geo.results.iter().any(|r| r.contains(x, y))
+            })
+        {
+            return if matches!(event, Event::Release { .. }) { self.cancel_press() } else { Outcome::None };
         }
         let (now, scale, mods) = (cx.now(), cx.scale(), cx.mods());
         let out = match event {

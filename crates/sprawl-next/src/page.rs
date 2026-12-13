@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mdshared_ui::anim::{Animator, Edge, Id};
+use mdshared_ui::anim::{Animator, Id};
 use crate::theme_style::check::{self, Tick};
 use mdshared_ui::chrome::{self, WinButton};
 use crate::theme_style::button::{self, Kind};
@@ -1764,6 +1764,12 @@ impl Page {
         self.paint_base_with_background(p, v, anim, |_| {});
     }
 
+    pub(crate) fn pane_navigating(&self) -> bool {
+        self.navigation.pending(self.tab)
+            && self.theme_style().motion != mdshared_ui::controls::surface::MotionStyle::None
+            && !self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running())
+    }
+
     pub fn paint_base_with_background(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>,
         background: impl FnOnce(&mut Painter),
     ) {
@@ -1774,7 +1780,11 @@ impl Page {
         let strip = if self.on_search() { self.strip_lines() } else { Vec::new() };
         self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
-        self.navigation.paint_background(p, l.pane, self.tab, Edge::Bottom, style, background);
+        let mut navigation_style = style;
+        if self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running()) {
+            navigation_style.motion = mdshared_ui::controls::surface::MotionStyle::None;
+        }
+        self.navigation.paint_background(p, l.pane, self.tab, navigation_style, background);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         if p.frost_key().is_none() { p.fill(window, pal.page); }
 
@@ -1842,6 +1852,7 @@ impl Page {
         if welcome || !own_cards {
             crate::theme_style::card(p, &pal, l.pane, 8.0, ink.card, pal.line);
         }
+        let navigation = self.navigation.begin_content(p, l.pane);
         if welcome {
             let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
             self.welcome.paint(p, l.pane, &pal, &ink, self.hover, pressed);
@@ -1862,7 +1873,7 @@ impl Page {
                 slot.paint(p, l.pane, &f);
             }
         }
-        self.navigation.apply(p, l.pane);
+        self.navigation.finish_content(p, navigation);
 
         // the map's bar and the map's line and ground
         let skin = crate::map_draw::Skin { pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face };

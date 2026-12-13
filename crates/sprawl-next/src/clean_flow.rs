@@ -931,7 +931,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
         }
         FlowHit::OwnOk => c.toggle_own_ok(),
         FlowHit::PrivacyOk => c.toggle_privacy_ok(),
-        FlowHit::CheckAgain => *h.procs = Some((Instant::now(), world.procs())),
+        FlowHit::CheckAgain | FlowHit::CheckPrivacyAgain => *h.procs = Some((Instant::now(), world.procs())),
         FlowHit::Run => {
             if !c.is_reviewing() {
                 return out;
@@ -1278,13 +1278,14 @@ impl FlowState {
     /// A left press on the open sheet, `clicks` its click count, `drawn` the sheet's generation
     /// as last drawn: the generation it may arm for, or None when it is swallowed (the rest of
     /// the click sequence that opened the review, a press before the sheet was drawn).
-    pub fn sheet_press(&mut self, clicks: u32, drawn: Option<u64>) -> Option<u64> {
+    /// Back can arm as soon as this sheet has been drawn.
+    pub fn sheet_press(&mut self, clicks: u32, drawn: Option<u64>, back: bool) -> Option<u64> {
         let swallowing = self.swallow;
         // a single click ends the sequence that opened it
         if clicks < 2 {
             self.swallow = false;
         }
-        if (clicks >= 2 && swallowing) || drawn != Some(self.sheet_gen) {
+        if (clicks >= 2 && swallowing && !back) || drawn != Some(self.sheet_gen) {
             return None;
         }
         Some(self.sheet_gen)

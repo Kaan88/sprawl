@@ -177,6 +177,7 @@ pub struct MapView {
     advice_rev: u64,
     /// The scan panel's model, and what it showed last (its picture of the block map).
     pub hud: Hud,
+    pub hud_opacity: f32,
     scan_space: Option<mpsc::Receiver<Option<(u64, u64)>>>,
     pub hud_shown: Option<HudShown>,
     pub hud_pic: Option<Vec<u8>>,
@@ -292,6 +293,7 @@ impl MapView {
             advice_rev: 0,
             live: None,
             hud: Hud::default(),
+            hud_opacity: 0.0,
             scan_space: None,
             hud_shown: None,
             hud_pic: None,
@@ -441,7 +443,7 @@ impl MapView {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.frames, self.shown, &self.path_line, self.tip.map(|t| (t.0, t.1.to_bits(), t.2.to_bits())), self.tip_text.as_ref().map(|t| t.0.clone())).hash(&mut h);
         (self.hover, self.armed.held().copied(), &self.hist_text.when, &self.hist_text.info, &self.hist_text.grew, self.hist.as_ref().map(|h| (h.position(), h.is_playing()))).hash(&mut h);
-        (self.hud.opacity().to_bits(), self.hud_shown.as_ref().map(|s| (s.files.clone(), s.pct.clone())), self.scene.mode as u8, self.views.kind, self.views.paint, self.views.waffle_only).hash(&mut h);
+        (self.hud_opacity.to_bits(), self.hud_shown.as_ref().map(|s| (s.files.clone(), s.pct.clone())), self.scene.mode as u8, self.views.kind, self.views.paint, self.views.waffle_only).hash(&mut h);
         h.finish()
     }
 
@@ -498,6 +500,7 @@ impl MapView {
     pub fn scan_started(&mut self, drive: Option<&Path>, known: Option<(u64, u64)>, query: impl FnOnce(&Path) -> Option<(u64, u64)> + Send + 'static) {
         self.live = None;
         self.hud.reset(known.map_or(0, |(total, free)| total.saturating_sub(free)));
+        self.hud_opacity = 0.0;
         self.scan_space = drive.filter(|_| known.is_none()).and_then(|drive| {
             let drive = drive.to_path_buf();
             let (tx, rx) = mpsc::channel();
@@ -819,17 +822,19 @@ impl MapView {
         self.views.frame_paced(kind, f)
     }
 
-    /// The scan panel moves on by a frame: true while it shows (fading in, on, or out).
-    pub fn hud_step(&mut self, job: Option<&crate::header::Job>, dt: f32) -> bool {
-        let live = job.map(|j| Live::of(&j.progress));
-        let (fade, shown) = self.hud.step(dt, live.as_ref(), &|_| HUD_W - 28.0);
-        if let Some(s) = shown {
+    /// Draw-time scan data, with presence and pulse sampled by the window theme animator.
+    pub fn hud_step(&mut self, job: Option<&crate::header::Job>, dt: f32, opacity: f32, pulse: Option<f32>) {
+        self.hud_opacity = opacity;
+        if let Some(job) = job {
+            let s = self.hud.sample(dt, &Live::of(&job.progress), &|_| HUD_W - 28.0, pulse);
             if s.bitmap.is_some() {
                 self.hud_pic = s.bitmap;
             }
             self.hud_shown = Some(HudShown { pct: s.pct, files: s.files, folders: s.folders, bytes: s.bytes, rate: s.rate, method: s.method, lanes: s.lanes });
+        } else if opacity <= 0.0 {
+            self.hud_pic = None;
+            self.hud_shown = None;
         }
-        fade || self.hud.opacity() > 0.0
     }
 
     // ------------------------------------------------------------------ the renderer
@@ -1641,14 +1646,14 @@ mod tests {
         let (old_result, old_rx) = mpsc::channel();
         map.scan_space = Some(old_rx);
         map.sync(None, Some(&old), None, None);
-        map.hud_step(Some(&old), 0.1);
+        map.hud_step(Some(&old), 0.1, 0.5, Some(0.5));
 
         let current = drive_job();
         map.scan_started(Some(&current.subject), Some((100, 20)), |_| panic!("space is already known"));
         assert!(old_result.send(Some((100, 50))).is_err());
         map.sync(None, Some(&current), None, None);
         assert_eq!(map.hud.expected_bytes, 80);
-        assert_eq!(map.hud.opacity(), 0.0);
+        assert_eq!(map.hud_opacity, 0.0);
         assert!(map.scan_space.is_none());
     }
 
@@ -1659,12 +1664,12 @@ mod tests {
         let (result, rx) = mpsc::channel();
         map.scan_space = Some(rx);
         map.sync(None, Some(&job), None, None);
-        map.hud_step(Some(&job), 0.1);
-        let opacity = map.hud.opacity();
+        map.hud_step(Some(&job), 0.1, 0.5, Some(0.5));
+        let opacity = map.hud_opacity;
         result.send(Some((150, 30))).unwrap();
         map.sync(None, Some(&job), None, None);
         assert_eq!(map.hud.expected_bytes, 120);
-        assert_eq!(map.hud.opacity(), opacity);
+        assert_eq!(map.hud_opacity, opacity);
     }
 
     #[test]
