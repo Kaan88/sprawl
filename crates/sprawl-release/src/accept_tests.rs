@@ -167,8 +167,9 @@ enum Step {
 /// What 1.0.16 does with the release in `out` (GitHub's answer `rel`), signed for `keys`:
 /// offers it to a copy of 1.0.16; a copy for all users downloads Setup and holds it checked; a
 /// per-user copy (in `dir\app`, holding 1.0.16's files) stages every file, checks the stage and
-/// swaps it in. Err: the step that refused (every step before it went through) and what 1.0.16
-/// would say. Elevated, only the offer runs.
+/// swaps it in. The release's startup then handles the recovery copy 1.0.16 would leave.
+/// Err: the step that refused (every step before it went through) and what 1.0.16 would say.
+/// Elevated, only the offer runs.
 fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) -> Result<Avail, (Step, String)> {
     let mut fetch = served(out);
     let avail = offer(rel, check::FLOOR, false, keys, &mut fetch).and_then(|a| a.ok_or("not offered: not newer than 1.0.16".into())).map_err(|e| (Step::Offer, e))?;
@@ -184,8 +185,9 @@ fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) 
     // a per-user copy of 1.0.16: its own files, then the update staged and swapped in
     let app = dir.join("app");
     std::fs::create_dir_all(&app).unwrap();
-    for name in FILES {
-        std::fs::write(app.join(name), format!("1.0.16's {name}")).unwrap();
+    let old_bundle = FILES.map(|name| (name, format!("{}'s {name}", check::FLOOR)));
+    for (name, bytes) in &old_bundle {
+        std::fs::write(app.join(name), bytes.as_bytes()).unwrap();
     }
     let staged = update_apply::stage(&avail, &app, &mut fetch, &|_| {}).map_err(|e| (Step::Staging, e))?;
     sprawl_install::setup::preflight(&app, &staged).map_err(|e| (Step::Preflight, e))?;
@@ -193,7 +195,20 @@ fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) 
     for (f, _) in &avail.files {
         assert_eq!(std::fs::read(app.join(&f.name)).unwrap(), std::fs::read(out.join(&f.name)).unwrap(), "{} swapped in", f.name);
     }
-    assert!(app.join(sprawl_install::recovery::DIRECTORY).join("sprawl.exe").exists(), "1.0.16's own copy kept for recovery");
+    let recovery = app.join(sprawl_install::recovery::DIRECTORY);
+    for (name, bytes) in &old_bundle {
+        assert_eq!(std::fs::read(recovery.join(name)).unwrap(), bytes.as_bytes(), "{name} kept for recovery");
+    }
+    let record_path = recovery.join("recovery.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    // The updater records its build's CARGO_PKG_VERSION. This test links the workspace build,
+    // so set that one field to the version the shipped updater would have written.
+    assert_eq!(record["old_version"], V, "the simulated swap records its build version");
+    assert_eq!(record["new_version"], avail.version.as_str());
+    record["old_version"] = json!(check::FLOOR);
+    std::fs::write(record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    update_apply::startup_cleanup(Some(&app), None);
+    assert!(!recovery.exists(), "the new release retires 1.0.16's recovery copy");
     Ok(avail)
 }
 
@@ -478,6 +493,7 @@ fn an_earlier_or_failed_build_leaves_nothing_to_publish() {
 #[test]
 #[ignore]
 fn the_built_release_is_taken_by_1_0_16s_updater() {
+    sprawl_install_is_1_0_16s_own_code();
     assert!(unelevated(), "run this unelevated: elevated, 1.0.16's staging, swap and Setup download refuse before they check anything");
     let out = root().join("dist").join(format!("v{V}"));
     assert!(out.join(MANIFEST).is_file(), "no release in {}: run `sprawl-release build` first", out.display());
