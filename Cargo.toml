@@ -8,7 +8,7 @@ default-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl
 
 [workspace.package]
 edition = "2021"
-version = "2.1.0"
+version = "2.1.1"
 license = "MIT"
 
 [profile.release]
