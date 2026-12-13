@@ -3025,6 +3025,17 @@ impl Next {
         self.page.activity.poll(&running, now)
     }
 
+    fn poll_activity_damage(&mut self, now: Instant, damage: Rect, window: Rect) -> Option<Rect> {
+        let was_open = self.page.activity.open;
+        if !self.activity_poll(now) {
+            return None;
+        }
+        // The old card (including its shadow) needs erasing even if poll closed it. A
+        // remaining card may have a new size, so draw the window when its jobs change.
+        let needed = if was_open || self.page.activity.pill.w <= 0.0 { window } else { self.page.activity.pill };
+        (!holds(damage, needed)).then_some(needed)
+    }
+
     /// Starts, restarts or ends the folder watcher so it matches the window: Live Change Pulses
     /// is on, a scan of a folder (not a CSV) is on screen and none is running. The watcher only
     /// reads the folder's changes, and it ends when it is dropped (the scan replaced, the switch
@@ -6061,6 +6072,14 @@ impl App for Next {
                 }
                 return;
             }
+            deleting::PROGRESS_TIMER => {
+                if self.page.deleting.poll_progress(cx.now()) {
+                    self.delete_settle();
+                    cx.request_redraw_all();
+                }
+                self.watch_delete_progress(cx);
+                return;
+            }
             "close" => return self.close_window(cx),
             search_rename::FIELD_TIMER => {
                 if let Some(rename) = &mut self.page.rename {
@@ -6134,12 +6153,15 @@ impl App for Next {
         } else {
             mdshared_ui::anim::Policy::System
         });
+        let window = Rect::new(0.0, 0.0, w, h);
         if cx.frosted() {
-            let window = Rect::new(0.0, 0.0, w, h);
             p.fill(window, self.page.pal.page);
             cx.frost(p, window);
         }
-        self.activity_poll(cx.now());
+        if let Some(needed) = self.poll_activity_damage(cx.now(), damage, window) {
+            cx.request_redraw(needed);
+        }
+        self.watch_delete_progress(cx);
         self.watch_sync();
         let l = self.page.lay(w, h);
         let popup = self.popup_open();

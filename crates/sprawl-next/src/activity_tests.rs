@@ -122,6 +122,29 @@ fn the_pill_shows_after_four_tenths_of_a_second_beside_the_tabs_and_the_filter_b
 }
 
 #[test]
+fn a_pill_only_frame_repairs_an_open_flyout_after_jobs_finish() {
+    let (mut n, now) = busy();
+    draw(&mut n);
+    n.fire_pill();
+    draw(&mut n);
+    assert!(n.page.activity.bounds().is_some());
+    let pill = n.page.activity.pill;
+    let window = Rect::new(0.0, 0.0, W, H);
+    assert_eq!(n.poll_activity_damage(now, pill, window), None);
+
+    n.page.filtering = None;
+    assert_eq!(n.poll_activity_damage(now, pill, window), Some(window));
+    assert!(n.page.activity.open, "other jobs are still listed");
+
+    n.page.header.job = None;
+    n.page.reading.clear();
+    assert_eq!(n.poll_activity_damage(now, pill, window), Some(window));
+    assert!(!n.page.activity.open);
+    assert_eq!(n.page.activity.bounds(), None);
+    assert_eq!(n.poll_activity_damage(now, pill, window), None);
+}
+
+#[test]
 fn the_list_opens_on_the_pill_and_a_row_opens_its_tab_and_nothing_else() {
     let (mut n, _) = busy();
     draw(&mut n);
