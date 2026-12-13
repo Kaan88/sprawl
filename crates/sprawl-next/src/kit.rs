@@ -174,15 +174,12 @@ impl<H: Clone + PartialEq + std::fmt::Debug> Kit<'_, '_, H> {
         self.p.rbox(r, 6.0, ground);
     }
 
-    /// The toolkit's spinner on a quiet ring: the busy mark of a running item (the mockup's
-    /// `.ring`), turning by the clock while it is drawn.
-    pub fn ring(&mut self, cx: f32, cy: f32) {
-        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let phase = ((ms % 1000) as f32 / 1000.0, (ms % 1600) as f32 / 1600.0);
+    /// The toolkit's busy mark on a quiet ring.
+    pub fn ring(&mut self, cx: f32, cy: f32, id: mdshared_ui::anim::Id) {
         let line = self.t.line;
         self.p.ring(cx, cy, 6.5, 2.0, line, 1.0);
         let pal = self.pal;
-        mdshared_ui::slider::draw_spinner_at(self.p, &pal, cx, cy, 6.5, Some(phase));
+        theme_style::busy_spinner(self.p, &pal, cx, cy, 6.5, id);
     }
 }
 

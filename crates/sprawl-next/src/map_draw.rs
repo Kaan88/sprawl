@@ -165,39 +165,36 @@ impl MapView {
         let lit = self.lit(item);
         let hovered = self.hover == Some(MapHover::Bar(item));
         let pressed = self.armed.shows_pressed(&MapHover::Bar(item), self.hover.as_ref());
-        let fill = if lit {
-            if pressed {
-                mix(pal.accent, pal.on_accent, 0.12)
-            } else if hovered {
-                mix(pal.accent, pal.on_accent, 0.06)
-            } else {
-                pal.accent
-            }
-        } else if pressed {
-            mix(s.item(), pal.text, 0.12)
-        } else if hovered {
-            mix(s.item(), pal.text, 0.06)
+        let style = crate::theme_style::Style::current();
+        let id = mdshared_ui::anim::Id::new(("Map toolbar", item));
+        let selected = style.amount(id.with("selected"), lit);
+        let (fill, pose) = if s.high_contrast {
+            let fill = if lit { pal.accent } else if pressed { pal.press } else if hovered { pal.hover } else { s.item() };
+            (fill, Default::default())
         } else {
-            s.item()
+            (mix(s.item(), pal.accent, selected), style.pose(id, hovered, pressed, false).unwrap_or_default())
         };
-        p.rbox(b, 4.0, fill);
-        if s.high_contrast {
-            p.outline(b, 4.0, pal.line);
-        }
-        let ink = if lit {
+        let b = mdshared_ui::controls::surface::Surface {
+            radius: style.control_radius(4.0), fill: Some(fill), edge: s.high_contrast.then_some(pal.line), ..Default::default()
+        }.draw(p, pal, b, pose);
+        let on_accent = if s.high_contrast { lit } else {
+            mdshared_ui::cover::contrast(fill, pal.on_accent) > mdshared_ui::cover::contrast(fill, pal.text)
+        };
+        let ink = if on_accent {
             pal.on_accent
         } else {
             pal.text
         };
-        let mut x = b.x + if drop { 10.0 } else { 9.0 };
+        let scale = pose.scale();
+        let mut x = b.x + if drop { 10.0 * scale } else { 9.0 * scale };
         if code != '\0' {
-            s.icon(p, code, stock, 12.0, Rect::new(x, b.y, 12.0, b.h), ink);
-            x += 12.0 + 6.0;
+            s.icon(p, code, stock, 12.0 * scale, Rect::new(x, b.y, 12.0 * scale, b.h), ink);
+            x += 18.0 * scale;
         }
-        let tw = p.theme_measure(Face::Ui, 12.0, label);
-        p.theme_text(Face::Ui, 12.0, x, b.cy(), label, ink, tw + 1.0);
+        let tw = p.theme_measure(Face::Ui, 12.0 * scale, label);
+        p.theme_text(Face::Ui, 12.0 * scale, x, b.cy(), label, ink, tw + 1.0);
         if drop {
-            s.icon(p, icon::CHEVRON, glyph::DOWN, 8.0, Rect::new(b.right() - 4.0 - 12.0, b.y, 12.0, b.h), ink);
+            s.icon(p, icon::CHEVRON, glyph::DOWN, 8.0 * scale, Rect::new(b.right() - 16.0 * scale, b.y, 12.0 * scale, b.h), ink);
         }
     }
 
@@ -536,12 +533,15 @@ impl MapView {
             y = (slot.y + at.1 - 12.0 - h).max(slot.y + 8.0);
         }
         let r = Rect::new(x, y, w, h);
-        p.soft_shadow(r, 6.0, &Shade::POPUP, 1.0);
-        p.theme_frame(r, 6.0, pal.popup, pal.popup_line);
-        p.theme_text(Face::Semibold, 12.5, r.x + 10.0, r.y + 14.0, &title, pal.text, r.w - 20.0);
-        if !detail.is_empty() {
-            p.theme_text(Face::Ui, 12.0, r.x + 10.0, r.y + 32.0, &detail, pal.muted, r.w - 20.0);
-        }
+        let id = mdshared_ui::anim::Id::new(("Map tooltip", &title));
+        crate::theme_style::panel(p, r.inset(-28.0), id, |p| {
+            p.soft_shadow(r, 6.0, &Shade::POPUP, 1.0);
+            p.theme_frame(r, 6.0, pal.popup, pal.popup_line);
+            p.theme_text(Face::Semibold, 12.5, r.x + 10.0, r.y + 14.0, &title, pal.text, r.w - 20.0);
+            if !detail.is_empty() {
+                p.theme_text(Face::Ui, 12.0, r.x + 10.0, r.y + 32.0, &detail, pal.muted, r.w - 20.0);
+            }
+        });
     }
 
     /// Draws the bar's open menu, over everything else.

@@ -427,7 +427,7 @@ impl ThemeUi {
         let look = |h: ThemeHit| button::Look { hovered: pointer.hover == Some(h), pressed: pointer.pressed == Some(h) && pointer.hover == Some(h), ..button::Look::default() };
         for (label, h) in [("Copy theme", ThemeHit::Copy), ("Paste theme", ThemeHit::Paste)] {
             let r = Rect::new(x, y, button::width(p, label, Kind::Secondary), 28.0);
-            button::draw(p, pal, r, label, Kind::Secondary, look(h));
+            button::draw_named(p, pal, r, label, Kind::Secondary, look(h), crate::theme_style::hit_id(&h));
             self.hits.push((r, h));
             x = r.right() + 6.0;
         }
@@ -441,7 +441,8 @@ impl ThemeUi {
             None => "Choose custom colour\u{2026}".to_string(),
         };
         let r = Rect::new(x, y, button::width(p, &caption, Kind::Secondary).min(room), 28.0);
-        button::draw(p, pal, r, &caption, Kind::Secondary, look(ThemeHit::Colour));
+        let colour = ThemeHit::Colour;
+        button::draw_named(p, pal, r, &caption, Kind::Secondary, look(colour), crate::theme_style::hit_id(&colour));
         self.hits.push((r, ThemeHit::Colour));
         HEADING_H + card.h
     }

@@ -575,9 +575,8 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart], held: b
         };
         d.p.theme_text(Face::Ui, 15.0, x, cy, &msg, t.t2, lx - x - 12.0);
         if reading.is_some() {
-            let phase = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1600) as f32 / 1600.0;
             let pal = d.pal;
-            mdshared_ui::slider::draw_progress_indeterminate_at(d.p, &pal, Rect::new(x, r.y + 48.0, right - x, 6.0), Some(phase));
+            crate::theme_style::busy_bar(d.p, &pal, Rect::new(x, r.y + 48.0, right - x, 6.0), mdshared_ui::anim::Id::new("Cleaners read"));
         }
         return;
     };
@@ -821,7 +820,6 @@ fn empty_line(d: &mut D, view: Rect, y: f32, text: &str) -> f32 {
 }
 
 fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
-    let t = d.t;
     let Some(r) = pg.report() else {
         let text = if pg.reading().is_some() { "The applications and their parts show here when the read is done." } else { "Nothing read yet." };
         return empty_line(d, view, y, text);
@@ -848,31 +846,9 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         // the application's row: its chevron, tick, name, parts and size
         let row = Rect::new(x, y, w, APP_H);
         let open = pg.open.contains(&c.id);
-        let hit = Hit::App(c.id.clone());
-        d.row_ground(row, false, &hit);
-        d.hits.push((row, hit));
-        let cy = row.cy();
-        d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, x + 21.0, cy, t.t3);
-        if let Some(state) = pg.app_state(c) {
-            d.tick_unless_running(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), pg.frozen());
+        if row.bottom() > view.y && row.y < view.bottom() {
+            app_row(pg, d, row, c, open);
         }
-        let bytes = pg.app_bytes(c);
-        let size_text = match bytes {
-            0 => String::new(),
-            b if pg.app_estimate(c) => format!("up to {}", size(b)),
-            b => size(b),
-        };
-        let sx = row.right() - 12.0;
-        let szw = d.p.theme_measure(Face::Ui, 13.0, &size_text);
-        d.p.theme_text_right(Face::Ui, 13.0, sx, cy, &size_text, t.t1);
-        let sub = pg.app_sub(c);
-        let size_room = szw.max(56.0);
-        let name_room = d.p.theme_measure(Face::Ui, 13.0, &c.name).clamp(80.0, 140.0);
-        let sub_x = (sx - size_room - 10.0 - 150.0).max(x + 66.0 + name_room + 10.0);
-        d.p.theme_text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - size_room - 10.0 - sub_x).max(0.0));
-        let name_c = if bytes > 0 { t.t0 } else { t.t2 };
-        d.p.theme_text(Face::Ui, 13.0, x + 66.0, cy, &c.name, name_c, (sub_x - 10.0 - x - 66.0).max(0.0));
-        d.hline(x, row.bottom() - 1.0, w);
         y = row.bottom();
         if open {
             for part in &c.parts {
@@ -883,16 +859,39 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     y
 }
 
+fn app_row(pg: &CleanersPage, d: &mut D, row: Rect, c: &sprawl_shell::cleaners_rows::ClRow, open: bool) {
+    let t = d.t;
+    let x = row.x;
+    let hit = Hit::App(c.id.clone());
+    d.row_ground(row, false, &hit);
+    d.hits.push((row, hit));
+    let cy = row.cy();
+    d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, x + 21.0, cy, t.t3);
+    if let Some(state) = pg.app_state(c) {
+        d.tick_unless_running(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), pg.frozen());
+    }
+    let bytes = pg.app_bytes(c);
+    let size_text = match bytes {
+        0 => String::new(),
+        b if pg.app_estimate(c) => format!("up to {}", size(b)),
+        b => size(b),
+    };
+    let sx = row.right() - 12.0;
+    let szw = d.p.theme_measure(Face::Ui, 13.0, &size_text);
+    d.p.theme_text_right(Face::Ui, 13.0, sx, cy, &size_text, t.t1);
+    let sub = pg.app_sub(c);
+    let size_room = szw.max(56.0);
+    let name_room = d.p.theme_measure(Face::Ui, 13.0, &c.name).clamp(80.0, 140.0);
+    let sub_x = (sx - size_room - 10.0 - 150.0).max(x + 66.0 + name_room + 10.0);
+    d.p.theme_text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - size_room - 10.0 - sub_x).max(0.0));
+    let name_c = if bytes > 0 { t.t0 } else { t.t2 };
+    d.p.theme_text(Face::Ui, 13.0, x + 66.0, cy, &c.name, name_c, (sub_x - 10.0 - x - 66.0).max(0.0));
+    d.hline(x, row.bottom() - 1.0, row.w);
+}
+
 fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Report, view: Rect, y: f32, c: &sprawl_shell::cleaners_rows::ClRow, p: &sprawl_shell::cleaners_rows::PartRow) -> f32 {
     let t = d.t;
     let x = view.x;
-    let bytes = p.bytes(r);
-    let (true_bytes, counted) = pg.part_true(p);
-    let size_text = match (bytes, counted) {
-        (0, _) => "-".into(),
-        (_, false) => format!("up to {}", size(true_bytes)),
-        (_, true) => size(true_bytes),
-    };
     let title_x = x + 91.0;
     let tw = d.p.theme_measure(Face::Ui, 13.0, &p.title).min(150.0);
     let sx = view.right() - 12.0;
@@ -905,6 +904,18 @@ fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Repo
     if picked {
         d.sel_top = Some((y, lay.h));
     }
+    if row.bottom() <= view.y || row.y >= view.bottom() {
+        // Keep the laid-out description available when its row is scrolled away.
+        d.subs.push((p.key.clone(), line));
+        return row.bottom();
+    }
+    let bytes = p.bytes(r);
+    let (true_bytes, counted) = pg.part_true(p);
+    let size_text = match (bytes, counted) {
+        (0, _) => "-".into(),
+        (_, false) => format!("up to {}", size(true_bytes)),
+        (_, true) => size(true_bytes),
+    };
     d.row_ground(row, picked, &hit);
     d.hits.push((row, hit));
     let cy = row.y + lay.cy;
@@ -1251,7 +1262,7 @@ fn side_draw(pg: &mut CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, caret_
     // The pane's head: Details and Ask the AI.
     let head_cy = side.y + HEAD_H / 2.0;
     let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
-    let sw = segments::bar_width_with(d.p, &segs);
+    let sw = segments::underline_width(d.p, &segs);
     let sr = Rect::new(side.x + 12.0, head_cy - segments::SEGMENT_H / 2.0, sw, segments::SEGMENT_H);
     let tab_of = |hit: &Option<Hit>| match hit {
         Some(Hit::PaneDetails) => Some(0),

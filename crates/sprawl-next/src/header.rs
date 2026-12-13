@@ -23,7 +23,7 @@ use crate::theme_style::button::{self, Kind};
 use crate::theme_style::{self, dropdown::{self, Dropdown}};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
-use mdshared_ui::slider::{draw_progress_indeterminate, draw_progress_indeterminate_at, draw_progress_with, ProgressLook};
+use mdshared_ui::slider::{draw_progress_with, ProgressLook};
 use mdshared_ui::theme::Palette;
 use sprawl_core::{Progress, ScanMethod, Tree, MULTIPLE, ROOT};
 use sprawl_shell::commands_logic::{drive_label, method_label};
@@ -347,10 +347,7 @@ impl Header {
         let bar = Rect::new(content.x, line.bottom() + 7.0, content.w, 3.0);
         let thin = bar_look(3.0, 3.0, pal, look.high_contrast);
         if scanning {
-            theme_style::with_anim(|anim| match anim.filter(|_| theme_style::Style::current().motion != mdshared_ui::controls::surface::MotionStyle::None) {
-                Some(anim) => draw_progress_indeterminate(p, pal, anim, "scan", bar),
-                None => draw_progress_indeterminate_at(p, pal, bar, Some(0.4)),
-            });
+            theme_style::busy_bar(p, pal, bar, Id::new("Scan progress"));
         } else {
             draw_progress_with(p, pal, bar, if self.ended { 1.0 } else { 0.0 }, thin);
         }

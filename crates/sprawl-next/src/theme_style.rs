@@ -188,8 +188,10 @@ impl<K: Copy + Eq> Navigation<K> {
         Self { id, shown: None, transition: PageTransition::new(id) }
     }
 
-    /// Capture the last presented pixels before the new content is painted.
-    pub fn begin(&mut self, p: &Painter, r: Rect, shown: K, from: Edge, style: Style) {
+    /// Capture the outgoing pixels before clearing or painting the new background.
+    pub fn paint_background(&mut self, p: &mut Painter, r: Rect, shown: K, from: Edge, style: Style,
+        background: impl FnOnce(&mut Painter),
+    ) {
         let changed = self.shown.replace(shown).is_some_and(|old| old != shown);
         with_anim(|anim| {
             let Some(anim) = anim else { return };
@@ -204,6 +206,7 @@ impl<K: Copy + Eq> Navigation<K> {
                 self.transition.begin(anim, p, r, effect);
             }
         });
+        background(p);
     }
 
     pub fn apply(&mut self, p: &mut Painter, r: Rect) {
@@ -393,7 +396,7 @@ impl Style {
         }
     }
 
-    fn pose(self, id: Id, hovered: bool, pressed: bool, primary: bool) -> Option<mdshared_ui::controls::surface::Pose> {
+    pub(crate) fn pose(self, id: Id, hovered: bool, pressed: bool, primary: bool) -> Option<mdshared_ui::controls::surface::Pose> {
         if self.high_contrast {
             return None;
         }
@@ -403,6 +406,18 @@ impl Style {
             Some(anim) => press.animate(anim, id, state, self.motion, primary),
             None => press.pose(state, self.motion, primary),
         }))
+    }
+
+    /// The resolved style already accounts for Windows Animation effects. The animator
+    /// policy also snaps an existing track whose target has stayed the same.
+    pub(crate) fn apply_motion_policy(self, anim: &mut Animator) {
+        use mdshared_ui::anim::Policy;
+        if self.motion == MotionStyle::None {
+            anim.set_policy(Policy::Never);
+            anim.finish_all();
+        } else {
+            anim.set_policy(Policy::Always);
+        }
     }
 
     fn duration(self) -> Duration {
@@ -438,9 +453,14 @@ impl Style {
             let Some(anim) = anim else { return (1.0, 1.0) };
             let travel = id.with("travel");
             let opacity = id.with("opacity");
-            if !open || self.high_contrast || self.motion == MotionStyle::None {
+            if !open {
                 anim.forget(travel);
                 anim.forget(opacity);
+                return (1.0, 1.0);
+            }
+            if self.high_contrast || self.motion == MotionStyle::None || !anim.animates() {
+                anim.set(travel, 1.0);
+                anim.set(opacity, 1.0);
                 return (1.0, 1.0);
             }
             let travel = if self.motion == MotionStyle::Lively {
@@ -618,6 +638,26 @@ impl Style {
     }
 }
 
+/// A functional busy mark shares the frame clock with the controls. The toolkit's
+/// static marks communicate busy state without registering any redraw under reduced motion.
+pub(crate) fn busy_bar(p: &mut Painter, pal: &Palette, r: Rect, id: Id) {
+    with_anim(|anim| match anim {
+        Some(anim) if Style::current().motion != MotionStyle::None => {
+            mdshared_ui::slider::draw_progress_indeterminate(p, pal, anim, id, r);
+        }
+        _ => mdshared_ui::slider::draw_progress_indeterminate_at(p, pal, r, None),
+    });
+}
+
+pub(crate) fn busy_spinner(p: &mut Painter, pal: &Palette, cx: f32, cy: f32, r: f32, id: Id) {
+    with_anim(|anim| match anim {
+        Some(anim) if Style::current().motion != MotionStyle::None => {
+            mdshared_ui::slider::draw_spinner(p, pal, anim, id, cx, cy, r);
+        }
+        _ => mdshared_ui::slider::draw_spinner_at(p, pal, cx, cy, r, None),
+    });
+}
+
 pub(crate) mod dropdown {
     pub use mdshared_ui::dropdown::{Dropdown, Look};
 
@@ -717,17 +757,32 @@ pub(crate) fn menu_with<T: Clone>(p: &mut Painter, pal: &Palette, menu: &mut mds
 
 /// A panel with app-owned drawing and input. Keep its final layout throughout the reveal.
 pub(crate) fn panel(p: &mut Painter, bounds: Rect, id: Id, draw: impl FnOnce(&mut Painter)) {
-    let (travel, opacity) = Style::current().entrance(id, true);
-    if opacity >= 1.0 && travel == 1.0 {
-        draw(p);
-        return;
-    }
-    let shift = -6.0 * (1.0 - travel);
-    let under = p.snapshot(bounds.inset(-shift.abs()));
-    let offset = p.offset(0.0, shift);
+    let entrance = PanelEntrance::begin(p, bounds, id);
     draw(p);
-    p.restore_offset(offset);
-    p.fade(&under, opacity);
+    entrance.finish(p);
+}
+
+/// Also usable when the painter belongs to a drawing kit taken by several helpers.
+pub(crate) struct PanelEntrance(Option<(mdshared_ui::anim::Snapshot, (i32, i32), f32)>);
+
+impl PanelEntrance {
+    pub fn begin(p: &mut Painter, bounds: Rect, id: Id) -> Self {
+        let (travel, opacity) = Style::current().entrance(id, true);
+        if opacity >= 1.0 && travel == 1.0 {
+            return Self(None);
+        }
+        let shift = -6.0 * (1.0 - travel);
+        let under = p.snapshot(bounds.inset(-shift.abs()));
+        let offset = p.offset(0.0, shift);
+        Self(Some((under, offset, opacity)))
+    }
+
+    pub fn finish(self, p: &mut Painter) {
+        if let Some((under, offset, opacity)) = self.0 {
+            p.restore_offset(offset);
+            p.fade(&under, opacity);
+        }
+    }
 }
 
 pub(crate) fn cascade<T: Clone>(p: &mut Painter, pal: &Palette, menu: &mut mdshared_ui::submenu::Cascade<T>, area: Rect, id: Id) {
@@ -1044,24 +1099,141 @@ mod tests {
     }
 
     #[test]
+    fn disabling_motion_midflight_settles_the_same_target_and_stops_busy_marks() {
+        let animated = style("lively", "liftsink", "flat", false);
+        for instant in [style("none", "liftsink", "flat", false), style("lively", "liftsink", "flat", true)] {
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            let mut gfx = Gfx::new();
+            let mut bmp = Bitmap::new(180, 48);
+            let selected = Id::new("select a row");
+            let popup = Id::new("keep this popup open");
+            let mut draw = |at, style: Style, active| {
+                clock.set(Duration::from_millis(at));
+                style.apply_motion_policy(&mut anim);
+                anim.begin_frame(clock.now());
+                let (amount, entrance) = {
+                    let _style = style.scope();
+                    let _motion = motion_scope(Some(&mut anim));
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    p.fill(Rect::new(0.0, 0.0, 180.0, 48.0), LIGHT.page);
+                    busy_bar(&mut p, &LIGHT, Rect::new(34.0, 20.0, 120.0, 6.0), Id::new("busy bar"));
+                    busy_spinner(&mut p, &LIGHT, 16.0, 23.0, 6.5, Id::new("busy spinner"));
+                    (style.amount(selected, active), style.entrance(popup, active))
+                };
+                (amount, anim.end_frame(), bmp.pixels.clone(), entrance)
+            };
+            assert_eq!(draw(0, animated, false).0, 0.0);
+            assert_eq!(draw(1, animated, true).0, 0.0);
+            let (amount, deadline, _, (_, opacity)) = draw(41, animated, true);
+            assert!(amount > 0.0 && amount < 1.0 && deadline.is_some());
+            assert!(opacity > 0.0 && opacity < 1.0);
+            let (amount, deadline, still, entrance) = draw(42, instant, true);
+            assert_eq!((amount, deadline), (1.0, None));
+            assert_eq!(entrance, (1.0, 1.0));
+            assert_eq!(draw(92, instant, true), (1.0, None, still, (1.0, 1.0)));
+            let (amount, _, _, entrance) = draw(93, animated, true);
+            assert_eq!((amount, entrance), (1.0, (1.0, 1.0)));
+        }
+    }
+
+    #[test]
+    fn acrylic_switch_keeps_the_outgoing_frame_before_the_background_clear() {
+        use mdshared_ui::frost::{Key, mark};
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        anim.set_policy(Policy::Always);
+        anim.set_max_step(Duration::from_secs(1));
+        let mut nav = Navigation::new("Acrylic page");
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(320, 128);
+        let style = style("subtle", "liftsink", "flat", false);
+        let window = Rect::new(0.0, 0.0, 320.0, 128.0);
+        let area = window.inset(12.0);
+        let mut draw = |at, changed| {
+            clock.set(Duration::from_millis(at));
+            anim.begin_frame(clock.now());
+            {
+                let _motion = motion_scope(Some(&mut anim));
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.set_frost_key(Some(Key::new(LIGHT.page, 64)));
+                nav.paint_background(&mut p, area, changed, Edge::Bottom, style, |p| {
+                    p.fill(window, LIGHT.page);
+                    let rect = p.dev_rect(window);
+                    mark(p.bmp, rect);
+                });
+                let (fill, label) = if changed { (LIGHT.field, "New page") } else { (LIGHT.on, "Outgoing page") };
+                p.rbox(area, 9.0, fill);
+                p.text(Face::Semibold, 18.0, 36.0, 56.0, label, LIGHT.text, 250.0);
+                nav.apply(&mut p, area);
+            }
+            let _ = anim.end_frame();
+            bmp.clone()
+        };
+        let before = draw(0, false);
+        let first = draw(1, true);
+        let middle = draw(41, true);
+        let settled = draw(161, true);
+        assert_eq!(first.pixels, before.pixels);
+        assert!(middle.pixels != before.pixels && middle.pixels != settled.pixels);
+        save_frame("acrylic-before", &before);
+        save_frame("acrylic-40ms", &middle);
+        save_frame("acrylic-settled", &settled);
+    }
+
+    #[test]
     fn offscreen_press_styles_and_finish_have_distinct_pixels() {
         let mut gfx = Gfx::new();
         let mut pressed = Vec::new();
-        let mut resting = Vec::new();
         let area = Rect::new(0.0, 0.0, 380.0, 124.0);
         let button = Rect::new(40.0, 34.0, 135.0, 44.0);
         let id = Id::new("specimen button");
         for press in ["liftsink", "pressin", "fade", "faint"] {
-            let _style = style("lively", press, "soft", false).scope();
-            let mut bmp = Bitmap::new(380, 124);
-            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-            p.fill(area, LIGHT.page);
-            button::draw_named(&mut p, &LIGHT, button, "Pressed", button::Kind::Secondary,
-                button::Look { hovered: true, pressed: true, ..Default::default() }, id);
-            save_frame(&format!("press-{press}"), &bmp);
-            assert!(!pressed.iter().any(|pixels| *pixels == bmp.pixels), "{press}");
-            pressed.push(bmp.pixels);
+            let style = style("lively", press, "soft", false);
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            style.apply_motion_policy(&mut anim);
+            anim.set_max_step(Duration::from_secs(1));
+            let mut draw = |at, hovered, down| {
+                clock.set(Duration::from_millis(at));
+                anim.begin_frame(clock.now());
+                let mut bmp = Bitmap::new(380, 124);
+                {
+                    let _style = style.scope();
+                    let _motion = motion_scope(Some(&mut anim));
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    p.fill(area, LIGHT.page);
+                    button::draw_named(&mut p, &LIGHT, button, "Press feedback", button::Kind::Secondary,
+                        button::Look { hovered, pressed: down, ..Default::default() }, id);
+                }
+                (bmp, anim.end_frame())
+            };
+            let (rest, _) = draw(0, false, false);
+            let _ = draw(1, true, false);
+            let (hover_mid, hovering) = draw(37, true, false);
+            let (hover, _) = draw(350, true, false);
+            let _ = draw(351, true, true);
+            let (press_mid, pressing) = draw(387, true, true);
+            let (end, idle) = draw(700, true, true);
+            assert!(idle.is_none());
+            assert!(rest.pixels != hover.pixels && hover.pixels != end.pixels, "{press}");
+            if press == "faint" {
+                // Faint is the immediate wash specified in v1.0.16.
+                assert!(hovering.is_none() && pressing.is_none());
+                assert_eq!(hover_mid.pixels, hover.pixels);
+                assert_eq!(press_mid.pixels, end.pixels);
+            } else {
+                assert!(hovering.is_some() && pressing.is_some());
+                assert!(hover_mid.pixels != rest.pixels && hover_mid.pixels != hover.pixels, "{press} hover");
+                assert!(press_mid.pixels != hover.pixels && press_mid.pixels != end.pixels, "{press} press");
+            }
+            save_frame(&format!("press-{press}-hover-36ms"), &hover_mid);
+            save_frame(&format!("press-{press}-down-36ms"), &press_mid);
+            save_frame(&format!("press-{press}"), &end);
+            assert!(!pressed.iter().any(|pixels| *pixels == end.pixels), "{press}");
+            pressed.push(end.pixels);
         }
+        let mut resting = Vec::new();
         for finish in ["flat", "soft"] {
             let _style = style("none", "liftsink", finish, false).scope();
             let mut bmp = Bitmap::new(380, 124);
@@ -1101,8 +1273,7 @@ mod tests {
                 let _motion = motion_scope(Some(&mut anim));
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                 let style = Style::current();
-                nav.begin(&p, page, changed, Edge::Bottom, style);
-                p.fill(window, pal.page);
+                nav.paint_background(&mut p, page, changed, Edge::Bottom, style, |p| p.fill(window, pal.page));
                 style.draw_tabs(&mut p, &pal, Rect::new(24.0, 18.0, 355.0, 42.0),
                     &[Segment::new("Tree View"), Segment::new("Search")],
                     UnderlineState { selected: Some(usize::from(changed)), ..Default::default() }, id.with("tabs"));
@@ -1140,6 +1311,7 @@ mod tests {
         };
         for (widget, rect) in [
             ("tab underline", (38, 48, 160, 9)), ("chip selection", (144, 73, 100, 28)),
+            ("Scan hover", (20, 66, 108, 44)),
             ("toggle", (264, 74, 46, 26)), ("tick box", (33, 127, 18, 18)),
             ("row selection", (175, 120, 185, 32)), ("page", (40, 185, 250, 67)),
             ("menu opening", (400, 130, 173, 102)),

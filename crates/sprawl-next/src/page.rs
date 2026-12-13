@@ -1411,7 +1411,7 @@ impl Page {
             for (i, (shown, _)) in s.items.iter().take(shown).enumerate() {
                 let row = Rect::new(r.x + 4.0, r.y + 4.0 + SUGGEST_ROW * i as f32, r.w - 8.0, SUGGEST_ROW);
                 let hit = Hover::Suggest(i);
-                theme_style::Style::current().table_row(p, &pal, row, Id::new(("Suggestion", shown)), RowState {
+                theme_style::Style::current().table_row(p, &pal, row, Id::new(("Suggestion", i, shown)), RowState {
                     selected: self.ui.highlight == Some(i), hovered: self.hover == Some(hit),
                     pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), high_contrast: self.high_contrast,
                 });
@@ -1490,10 +1490,13 @@ impl Page {
                 let at = Rect::new(x, r.y, w, r.h);
                 let i = self.ui.strip_buttons.len();
                 self.ui.strip_buttons.push((at, drive.clone()));
-                button::draw(p, &pal, at, word, Kind::Secondary, button::Look {
-                    hovered: self.hover == Some(Hover::StripButton(i)),
+                let hit = Hover::StripButton(i);
+                button::draw_named(p, &pal, at, word, Kind::Secondary, button::Look {
+                    hovered: self.hover == Some(hit),
+                    pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()),
+                    high_contrast: self.high_contrast,
                     ..button::Look::default()
-                });
+                }, Id::new(("Search strip button", drive, word)));
                 text_w = (x - r.x - 8.0).max(0.0);
             }
             p.theme_text(Face::Ui, 12.0, r.x, r.cy(), &line.text, if line.warning { pal.warn } else { pal.faint }, text_w);
@@ -1758,6 +1761,12 @@ impl Page {
     /// Everything under the map's 3D frame: the window up to the pane's body, the map's bar and
     /// the map's line and ground.
     pub fn paint_base(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
+        self.paint_base_with_background(p, v, anim, |_| {});
+    }
+
+    pub fn paint_base_with_background(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>,
+        background: impl FnOnce(&mut Painter),
+    ) {
         let style = self.theme_style();
         let _theme = style.scope();
         let _motion = theme_style::motion_scope(anim);
@@ -1765,7 +1774,7 @@ impl Page {
         let strip = if self.on_search() { self.strip_lines() } else { Vec::new() };
         self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
-        self.navigation.begin(p, l.pane, self.tab, Edge::Bottom, style);
+        self.navigation.paint_background(p, l.pane, self.tab, Edge::Bottom, style, background);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         if p.frost_key().is_none() { p.fill(window, pal.page); }
 
@@ -1813,7 +1822,7 @@ impl Page {
         match crate::activity::Activity::pill_rect(l.filter, tabs_right) {
             Some(r) => {
                 let (hovered, pressed) = (self.hover == Some(Hover::Activity), self.armed.shows_pressed(&Hover::Activity, self.hover.as_ref()));
-                self.activity.paint_pill(p, &pal, &ink, self.high_contrast, r, hovered, pressed, Instant::now());
+                self.activity.paint_pill(p, &pal, &ink, self.high_contrast, r, hovered, pressed);
             }
             None => self.activity.pill = Rect::default(),
         }
@@ -2203,6 +2212,36 @@ mod tests {
 
     fn page() -> Page {
         Page::new(true, false, &Settings::default(), false)
+    }
+
+    #[test]
+    fn search_strip_animates_same_label_buttons_independently() {
+        use mdshared_ui::anim::{Clock, ManualClock, Policy};
+        let mut page = page();
+        let _style = theme_style::Style::from_picks(&page.looks, false, false).scope();
+        let mut layout = page.lay(1000.0, 730.0);
+        layout.note = Rect::new(0.0, 0.0, 700.0, 100.0);
+        let lines = [
+            StripLine { text: "Q:".into(), warning: false, button: Some(("Refresh", r"Q:\".into())) },
+            StripLine { text: "R:".into(), warning: false, button: Some(("Refresh", r"R:\".into())) },
+            StripLine::text("Show both drives".into()),
+        ];
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(700, 110);
+        let clock = ManualClock::new();
+        let mut anim = Animator::new();
+        anim.set_policy(Policy::Always);
+        for hover in [None, Some(Hover::StripButton(0)), Some(Hover::StripButton(1))] {
+            page.hover = hover;
+            anim.begin_frame(clock.now());
+            {
+                let _motion = theme_style::motion_scope(Some(&mut anim));
+                page.paint_strip(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &layout, &lines);
+            }
+            assert_eq!(page.ui.strip_buttons.len(), 2);
+            anim.end_frame();
+            clock.advance_ms(30);
+        }
     }
 
     #[test]

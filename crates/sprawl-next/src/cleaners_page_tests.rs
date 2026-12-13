@@ -1275,6 +1275,52 @@ fn at_900_by_560_a_parts_line_has_room_and_its_warnings_show_whole() {
 }
 
 #[test]
+fn scrolled_out_app_and_part_rows_lose_their_animation_tracks() {
+    use crate::theme_style::{hit_id, motion_scope};
+    use mdshared_ui::anim::{Animator, Clock, ManualClock, Policy};
+
+    let mut pg = page();
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    let clock = ManualClock::new();
+    let mut anim = Animator::new();
+    anim.set_policy(Policy::Always);
+    let draw = |anim: &mut Animator, pg: &mut CleanersPage| {
+        anim.begin_frame(clock.now());
+        let geo = {
+            let _motion = motion_scope(Some(anim));
+            drawn(pg, 900.0, 560.0, true).1
+        };
+        anim.end_frame();
+        let rows = geo.hits.into_iter().filter_map(|(_, hit)| {
+            matches!(hit, Hit::App(_) | Hit::Part(_)).then_some(hit)
+        }).collect::<Vec<_>>();
+        (geo.list_content, geo.list.h, rows)
+    };
+    let (height, view, top_rows) = draw(&mut anim, &mut pg);
+    assert!(height > view);
+    for hit in &top_rows {
+        assert!(anim.get::<f32>(hit_id(hit).with("selection")).is_some());
+    }
+    pg.list_scroll = height - view;
+    clock.advance_ms(16);
+    let (_, _, bottom_rows) = draw(&mut anim, &mut pg);
+    let disappeared: Vec<_> = top_rows.iter().filter(|hit| !bottom_rows.contains(hit)).collect();
+    assert!(disappeared.iter().any(|hit| matches!(hit, Hit::App(_))));
+    assert!(disappeared.iter().any(|hit| matches!(hit, Hit::Part(_))));
+    for hit in disappeared {
+        assert!(anim.get::<f32>(hit_id(hit).with("selection")).is_none(), "{hit:?}");
+        let tick = match hit {
+            Hit::App(id) => Hit::AppTick(id.clone()),
+            Hit::Part(id) => Hit::PartTick(id.clone()),
+            _ => unreachable!(),
+        };
+        assert!(anim.get::<(f32, f32)>(hit_id(&tick).with("tick stroke")).is_none(), "{tick:?}");
+    }
+}
+
+#[test]
 fn the_scroll_offsets_are_brought_back_when_the_window_grows() {
     let mut pg = page();
     for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {

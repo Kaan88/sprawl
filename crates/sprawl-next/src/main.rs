@@ -6094,6 +6094,8 @@ impl App for Next {
         let active = cx.focused();
         let style = self.page.theme_style();
         let _theme = style.scope();
+        let draw_style = self.settings_open.as_deref().map_or(style, settings_page::SettingsPage::theme_style);
+        draw_style.apply_motion_policy(&mut self.theme_anim);
         self.theme_anim.begin_frame(cx.now());
         let pal = self.page.pal;
         let material = mdshared_ui::theme::Palette { pane: pal.page, bar: pal.page, ..pal };
@@ -6103,11 +6105,6 @@ impl App for Next {
         } else {
             mdshared_ui::anim::Policy::System
         });
-        if cx.frosted() {
-            let window = Rect::new(0.0, 0.0, w, h);
-            p.fill(window, self.page.pal.page);
-            cx.frost(p, window);
-        }
         self.activity_poll(cx.now());
         self.watch_sync();
         let l = self.page.lay(w, h);
@@ -6118,7 +6115,8 @@ impl App for Next {
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
-            settings_host::paint(&self.page, sp, p, &view, Some(&mut self.theme_anim));
+            settings_host::paint_with_background(&self.page, sp, p, &view, Some(&mut self.theme_anim),
+                |p| frost_ground(cx, p, &view, pal.page));
             let ime = sp.ime_rect();
             let modal = {
                 let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
@@ -6191,12 +6189,7 @@ impl App for Next {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
         }
-        // the pill's spinner turns while it is shown, and a job not yet old enough to be listed
-        // wakes the window when it is
-        let pill = self.page.activity.pill;
-        if self.page.activity.shown() && pill.w > 0.0 {
-            cx.animating(pill);
-        }
+        // A job not yet old enough to be listed wakes the window when it is.
         if let Some(due) = self.page.activity.next_due() {
             cx.timer_at("activity", due);
         }
@@ -6227,6 +6220,15 @@ impl App for Next {
         if !drives_asked && self.drives_asked && self.setup_on_first_frame() {
             cx.request_redraw_all();
         }
+    }
+}
+
+/// Paint the backdrop after the active page has captured its outgoing pixels.
+fn frost_ground(cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, ground: mdshared_ui::gfx::Rgb) {
+    if cx.frosted() {
+        let window = Rect::new(0.0, 0.0, view.w, view.h);
+        p.fill(window, ground);
+        cx.frost(p, window);
     }
 }
 

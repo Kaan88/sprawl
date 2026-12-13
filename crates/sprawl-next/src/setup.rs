@@ -60,14 +60,14 @@ impl Buttons {
             let width = button::width(p, label, kind);
             x -= width;
             let rect = Rect::new(x, at.y, width, at.h);
-            button::draw(p, &page.pal, rect, label, kind, button::Look {
+            button::draw_named(p, &page.pal, rect, label, kind, button::Look {
                 disabled: !enabled,
                 hovered: self.hover == Some(action),
                 pressed: self.hover == Some(action) && self.armed.held() == Some(&action),
                 focused: self.focus == Some(action),
                 high_contrast: page.high_contrast,
                 ..button::Look::default()
-            });
+            }, crate::theme_style::hit_id(&action));
             if enabled {
                 self.hits.push((rect, action));
             }
@@ -264,6 +264,7 @@ impl Wizard {
         let h = (window.h - 48.0).min(610.0);
         let card = Rect::new(window.cx() - w / 2.0, window.cy() - h / 2.0, w, h);
         p.fill_a_over_chrome(window, rgb(if page.dark { 0x000000 } else { 0x18263C }), 0.48);
+        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Setup wizard"));
         p.shadow(card, 10.0, page.dark);
         p.theme_frame(card, 10.0, page.pal.popup, page.pal.line);
         let inner = card.inset(20.0);
@@ -288,6 +289,7 @@ impl Wizard {
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
         self.rows.draw_animated(p, &page.pal, body, view.caret_on && self.buttons.focus.is_none(), mdshared_ui::anim::Id::new("Setup form"));
+        entrance.finish(p);
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -313,6 +315,7 @@ impl Offer {
         let height = if self.note.is_some() { 178.0 } else { 128.0 };
         let card = Rect::new(view.w - 393.0, view.h - height - 43.0, 372.0, height);
         self.card = card;
+        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Setup offer"));
         p.shadow(card, 8.0, page.dark);
         p.theme_frame(card, 8.0, page.pal.popup, page.pal.line);
         let inner = card.inset(14.0);
@@ -325,6 +328,7 @@ impl Offer {
             labels.insert(0, (Action::Dismiss, "Continue without saving"));
         }
         self.buttons.paint(p, page, footer, &labels, self.saving.is_none());
+        entrance.finish(p);
     }
 
     pub(crate) fn cancel_press(&mut self) {

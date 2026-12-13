@@ -55,6 +55,7 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         let note = d.card_note();
         let r = card_rect(p, window.w, window.h, note);
         ui.card = r;
+        let entrance = crate::theme_style::PanelEntrance::begin(p, r.inset(-28.0), mdshared_ui::anim::Id::new("Overwrite progress"));
         p.shadow(r, 8.0, pal.dark);
         p.theme_frame(r, 8.0, pal.popup, ink.alert);
         let x = r.x + 14.0;
@@ -74,6 +75,7 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         button::draw(p, pal, ui.stop, "Stop", Kind::Secondary, button::Look { hovered: ui.hover, pressed: ui.hover && ui.armed, high_contrast, ..button::Look::default() });
         y += 30.0 + 8.0;
         p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner, note, pal.muted, Wrap::Words);
+        entrance.finish(p);
     }
     let Some(m) = d.modals.front_mut() else { return };
     let (title, text, yes, danger) = match m {
@@ -112,6 +114,9 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
     let visible = height.min(BODY_MAX).min((window.h - 2.0 * SHEET_MARGIN - chrome).max(BODY_LINE));
     let card = Rect::new(window.cx() - width / 2.0, window.cy() - (visible + chrome) / 2.0, width, visible + chrome);
     p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
+    let id = mdshared_ui::anim::Id::new("Delete sheet");
+    if ui.opened.is_none() { crate::theme_style::Style::current().entrance(id, false); }
+    let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
     p.shadow(card, 10.0, pal.dark);
     let edge = if high_contrast { pal.line } else if danger { ink.fail } else { ink.link };
     p.theme_frame(card, 10.0, pal.popup, edge);
@@ -161,6 +166,7 @@ fn sheet(p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast:
         }
     }
     ui.card = card;
+    entrance.finish(p);
 }
 
 /// The sheet's scroll bar, for its pointer: the bars and a viewport over the body as drawn.

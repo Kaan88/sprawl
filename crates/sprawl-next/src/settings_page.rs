@@ -28,7 +28,7 @@ use std::collections::HashMap;
 
 use crate::theme_style::button::{self, Kind};
 use crate::theme_style::field::{self, FramedField};
-use mdshared_ui::gfx::{mix, Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use std::time::Instant;
 
@@ -768,12 +768,18 @@ impl SettingsPage {
     /// Draws the page in `area` (the window under its title row).
     #[cfg(test)]
     pub fn draw(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
-        self.draw_animated(p, area, caret_on, None);
+        self.draw_animated(p, area, caret_on, None, |_| {});
     }
 
-    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>) {
+    pub(crate) fn theme_style(&self) -> crate::theme_style::Style {
+        crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced())
+    }
+
+    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>,
+        background: impl FnOnce(&mut Painter),
+    ) {
         let (pal, ink) = self.colors();
-        let theme = crate::theme_style::Style::from_picks(self.draft.picks(), self.high_contrast, mdshared_ui::platform::motion_reduced());
+        let theme = self.theme_style();
         let _theme = theme.scope();
         let _motion = crate::theme_style::motion_scope(anim);
         let (rail, head, body, foot, main) = Self::lay(area);
@@ -814,7 +820,7 @@ impl SettingsPage {
         }
 
         // the main side: the header, the groups, the bar
-        self.navigation.begin(p, body, (sec, self.one_group()), mdshared_ui::anim::Edge::Bottom, theme);
+        self.navigation.paint_background(p, body, (sec, self.one_group()), mdshared_ui::anim::Edge::Bottom, theme, background);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
         self.draw_head(p, &pal, &ink, head);
         match self.shown {
@@ -859,6 +865,8 @@ impl SettingsPage {
         let text_h = p.paragraph_height(Face::Ui, 13.0, inner, &a.offer.question);
         let ch = DIALOG_PAD + title_h + 14.0 + text_h + DIALOG_PAD + DIALOG_FOOTER;
         let card = Rect::new((area.x + (area.w - cw) / 2.0).round(), (area.y + (area.h - ch) / 2.0).max(area.y).round(), cw.round(), ch.round());
+        let id = mdshared_ui::anim::Id::new(("Put back question", a.gen));
+        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), id);
         let footer = draw_dialog_card(p, pal, card);
         let x = card.x + DIALOG_PAD;
         let mut y = card.y + DIALOG_PAD;
@@ -871,12 +879,13 @@ impl SettingsPage {
         let yes = Rect::new(no.x - 8.0 - yes_w, by, yes_w, 32.0);
         for (r, label, kind, hit, focused) in [(yes, reg_backups::PUT_BACK, Kind::Primary, Hit::AskYes, a.on_yes), (no, "No", Kind::Secondary, Hit::AskNo, !a.on_yes)] {
             let look = button::Look { hovered: self.hover == Some(hit), pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), focused, high_contrast: self.high_contrast, ..button::Look::default() };
-            button::draw(p, pal, r, label, kind, look);
+            button::draw_named(p, pal, r, label, kind, look, crate::theme_style::hit_id(&hit));
         }
         self.geo.ask_gen = Some(a.gen);
         self.geo.ask_card = card;
         self.geo.ask_yes = yes;
         self.geo.ask_no = no;
+        entrance.finish(p);
     }
 
     /// Where the input method's window goes now.
@@ -966,7 +975,7 @@ impl SettingsPage {
     #[allow(clippy::too_many_arguments)]
     fn draw_button(&self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, kind: Kind, hit: Hit, disabled: bool) {
         let look = button::Look { hovered: self.hover == Some(hit), pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), disabled, high_contrast: self.high_contrast, ..button::Look::default() };
-        button::draw(p, pal, r, label, kind, look);
+        button::draw_named(p, pal, r, label, kind, look, crate::theme_style::hit_id(&hit));
     }
 
     fn draw_foot(&mut self, p: &mut Painter, pal: &Palette, foot: Rect, main: Rect) {
@@ -1045,28 +1054,27 @@ impl SettingsPage {
         for (i, sec) in Sec::ALL.iter().enumerate() {
             let row = Rect::new(rail.x + 14.0 - 4.0, y, w + 8.0, row_h);
             let open = i == self.sec;
-            let hovered = self.hover == Some(Hit::Section(i));
             let alone = self.one_group();
-            if open && alone.is_none() {
-                p.rbox(row, 6.0, ink.row);
-                p.rbox(Rect::new(row.x, row.y + 8.0, 3.0, row.h - 16.0), 1.5, pal.accent);
-            } else if hovered {
-                p.rbox(row, 6.0, pal.hover);
+            let id = mdshared_ui::anim::Id::new(("Settings section", i));
+            let shown = self.rail_face(p, pal, row, Hit::Section(i), id, open, ink.row);
+            let mark = crate::theme_style::Style::current().amount(id.with("marker"), open && alone.is_none());
+            if mark > 0.0 {
+                p.rbox_a(Rect::new(shown.x, shown.y + 8.0, 3.0, shown.h - 16.0), 1.5, pal.accent, mark);
             }
             let (code, stock) = icon_of(*sec);
-            let ic = Rect::new(row.x + 10.0, row.y, 16.0, row.h);
+            let ic = Rect::new(shown.x + 10.0, shown.y, 16.0, shown.h);
             if self.icon_face {
                 p.system_icon(code, 16.0, ic, pal.text);
             } else {
                 p.icon(stock, 16.0, ic.cx(), ic.cy(), pal.text);
             }
             let face = if open && alone.is_some() { Face::Semibold } else { Face::Ui };
-            p.theme_text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
+            p.theme_text(face, 13.5, ic.right() + 11.0, shown.cy(), sec.title(), pal.text, shown.w - 60.0);
             // the chevron promises sub-entries: only where opening the section would list some
             let listed = if *sec == Sec::Theme { settings_theme::GROUP_NAMES.len() } else { settings_data::groups(*sec).len() };
             if !open && alone.is_some() && listed > 1 {
                 self.geo.chevrons += 1;
-                p.icon(glyph::RIGHT, 10.0, row.right() - 14.0, row.cy(), pal.faint);
+                p.icon(glyph::RIGHT, 10.0, shown.right() - 14.0, shown.cy(), pal.faint);
             }
             self.geo.rail.push((row, Hit::Section(i)));
             y = row.bottom() + gap;
@@ -1074,12 +1082,9 @@ impl SettingsPage {
                 for (g, name) in groups.iter().enumerate() {
                     let sub = Rect::new(row.x, y, row.w, sub_h);
                     let on = alone == Some(g);
-                    if on {
-                        p.rbox(sub, 6.0, pal.hover);
-                    } else if self.hover == Some(Hit::Sub(g)) {
-                        p.rbox(sub, 6.0, mix(pal.page, pal.hover, 0.6));
-                    }
-                    p.theme_text(Face::Ui, 12.5, sub.x + 37.0, sub.cy(), name, if on { ink.text0 } else { pal.muted }, sub.w - 44.0);
+                    let id = mdshared_ui::anim::Id::new(("Settings group", i, g));
+                    let shown = self.rail_face(p, pal, sub, Hit::Sub(g), id, on, pal.hover);
+                    p.theme_text(Face::Ui, 12.5, shown.x + 37.0, shown.cy(), name, if on { ink.text0 } else { pal.muted }, shown.w - 44.0);
                     self.geo.rail.push((sub, Hit::Sub(g)));
                     y = sub.bottom() + gap;
                 }
@@ -1100,6 +1105,21 @@ impl SettingsPage {
         p.theme_text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { ink.accent_text }, link.w);
     }
 
+    fn rail_face(&self, p: &mut Painter, pal: &Palette, row: Rect, hit: Hit, id: mdshared_ui::anim::Id, selected: bool, fill: Rgb) -> Rect {
+        let style = crate::theme_style::Style::current();
+        let selected = style.amount(id.with("selected"), selected);
+        let hovered = self.hover == Some(hit);
+        let pressed = self.armed.shows_pressed(&hit, self.hover.as_ref());
+        let radius = style.control_radius(6.0);
+        if self.high_contrast {
+            if selected > 0.0 || hovered { p.rbox(row, radius, if pressed { pal.press } else if hovered { pal.hover } else { fill }); }
+            return row;
+        }
+        let pose = style.pose(id, hovered, pressed, false).unwrap_or_default();
+        if selected > 0.0 { p.rbox_a(pose.rect(row), radius, fill, selected); }
+        mdshared_ui::controls::surface::Surface { radius, ..Default::default() }.draw(p, pal, row, pose)
+    }
+
     /// The names the rail lists under the open section.
     fn group_names(&mut self) -> Vec<String> {
         self.ensure(self.sec, None);
@@ -1114,6 +1134,9 @@ impl SettingsPage {
         if self.focus != Focus::Find {
             return;
         }
+        use crate::theme_style::{self, Style};
+        use mdshared_ui::anim::Id;
+        let id = Id::new("Find settings results");
         let find = self.geo.find;
         if self.hits.is_empty() {
             // something typed that names nothing says so, as the WinUI front end's list does
@@ -1123,25 +1146,32 @@ impl SettingsPage {
             let said = "No setting matches.";
             let w = (p.theme_measure(Face::Ui, 13.0, said) + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
             let card = Rect::new(find.x, find.bottom() + 4.0, w, 38.0);
-            p.shadow_with(card, 8.0, pal.dark, 0.35);
-            p.theme_frame(card, 8.0, pal.popup, pal.popup_line);
-            p.theme_text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
+            theme_style::panel(p, card.inset(-28.0), id, |p| {
+                theme_style::card(p, pal, card, 8.0, pal.popup, pal.popup_line);
+                p.theme_text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
+            });
             self.geo.no_match = true;
             return;
         }
         let longest = self.hits.iter().map(|h| p.theme_measure(Face::Ui, 13.0, &h.3)).fold(0.0, f32::max);
         let w = (longest + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
         let card = Rect::new(find.x, find.bottom() + 4.0, w, 8.0 + 30.0 * self.hits.len() as f32);
-        p.shadow_with(card, 8.0, pal.dark, 0.35);
-        p.theme_frame(card, 8.0, pal.popup, pal.popup_line);
-        for (i, hit) in self.hits.iter().enumerate() {
-            let row = Rect::new(card.x + 4.0, card.y + 4.0 + 30.0 * i as f32, card.w - 8.0, 30.0);
-            if i == self.pick || self.hover == Some(Hit::Result(i)) {
-                p.rbox(row, 5.0, if i == self.pick { pal.on } else { pal.hover });
+        theme_style::panel(p, card.inset(-28.0), id, |p| {
+            theme_style::card(p, pal, card, 8.0, pal.popup, pal.popup_line);
+            let style = Style::current();
+            for (i, hit) in self.hits.iter().enumerate() {
+                let row = Rect::new(card.x + 4.0, card.y + 4.0 + 30.0 * i as f32, card.w - 8.0, 30.0);
+                let target = Hit::Result(i);
+                let selected = i == self.pick;
+                style.table_row(p, pal, row, id.with((hit.0, hit.1, hit.2)), mdshared_ui::table::RowState {
+                    selected, hovered: self.hover == Some(target), pressed: self.armed.shows_pressed(&target, self.hover.as_ref()),
+                    high_contrast: self.high_contrast,
+                });
+                let text = if self.high_contrast && selected { pal.on_accent } else { ink.text0 };
+                p.theme_text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, text, row.w - 20.0);
+                self.geo.results.push(row);
             }
-            p.theme_text(Face::Ui, 13.0, row.x + 10.0, row.cy(), &hit.3, ink.text0, row.w - 20.0);
-            self.geo.results.push(row);
-        }
+        });
     }
 
     // ---- the forms an event goes to --------------------------------------------------------

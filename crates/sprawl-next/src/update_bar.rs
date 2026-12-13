@@ -221,6 +221,7 @@ impl UpdateBar {
         let height = fixed + visible;
         let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
         self.rect = card;
+        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Update offer"));
         p.shadow(card, 8.0, pal.dark);
         p.theme_frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });
         let x = card.x + PAD_X;
@@ -248,13 +249,14 @@ impl UpdateBar {
             let r = Rect::new(bx, y, w, BUTTON_H);
             self.buttons[b as usize] = r;
             let hovered = self.hover == Some(b);
-            button::draw(p, pal, r, label, kind, button::Look {
+            button::draw_named(p, pal, r, label, kind, button::Look {
                 hovered,
                 pressed: hovered && self.armed.held() == Some(&b),
                 high_contrast,
                 ..button::Look::default()
-            });
+            }, crate::theme_style::hit_id(&b));
             bx += w + 8.0;
         }
+        entrance.finish(p);
     }
 }

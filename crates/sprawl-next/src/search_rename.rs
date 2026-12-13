@@ -537,7 +537,7 @@ impl Next {
 }
 
 use mdshared_ui::{
-    controls::{button, field::{self, FramedField}},
+    controls::field::{self, FramedField},
     gfx::{rgb, Face, Painter, Rect, Wrap},
     host::{Button, Cx, Event},
     keys::KeyName,
@@ -547,6 +547,7 @@ use mdshared_ui::{
 };
 
 use crate::Msg;
+use crate::theme_style::button;
 
 pub(super) const FIELD_TIMER: &str = "search-rename-field";
 
@@ -672,6 +673,7 @@ impl Dialog {
         let height = fixed + path_h;
         let card = Rect::new(window.cx() - width / 2.0, window.cy() - height / 2.0, width, height);
         p.fill_a_over_chrome(window, if pal.dark { rgb(0x000000) } else { rgb(0x18263C) }, 0.48);
+        let entrance = crate::theme_style::PanelEntrance::begin(p, card.inset(-28.0), mdshared_ui::anim::Id::new("Rename dialog"));
         p.shadow(card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, if hc { pal.line } else { pal.accent });
         let x = card.x + 22.0;
@@ -704,13 +706,14 @@ impl Dialog {
             (Control::Rename, self.rename, "Rename", button::Kind::Primary),
             (Control::Cancel, self.cancel, "Cancel", button::Kind::Secondary),
         ] {
-            button::draw(p, pal, rect, label, kind, button::Look {
+            button::draw_named(p, pal, rect, label, kind, button::Look {
                 hovered: self.hover == Some(control),
                 pressed: self.hover == Some(control) && self.armed.is(&control),
                 focused: view.active && self.focus == control,
                 high_contrast: hc, ..button::Look::default()
-            });
+            }, mdshared_ui::anim::Id::new(("Rename dialog button", control as u8)));
         }
+        entrance.finish(p);
         crate::theme_style::field_menus(p, pal, &mut self.input, window, mdshared_ui::anim::Id::new("Rename edit menu"));
     }
 

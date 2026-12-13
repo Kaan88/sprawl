@@ -12,7 +12,6 @@ use std::time::Instant;
 
 use mdshared_ui::flyout::{Flyout, Outcome, Side};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
-use mdshared_ui::slider::draw_spinner_at;
 use mdshared_ui::submenu::RootAlign;
 use mdshared_ui::theme::Palette;
 use sprawl_shell::jobs::{jobs, summary, Job, Running, Tracker};
@@ -136,7 +135,7 @@ impl Activity {
     /// Draws the pill in `r` (the lit chip's wash, a spinner, the first job, how many more) and
     /// remembers where it is. `hovered` and `pressed` are the pointer's.
     #[allow(clippy::too_many_arguments)] // drawing call: a place, a look and the pointer
-    pub fn paint_pill(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, high_contrast: bool, r: Rect, hovered: bool, pressed: bool, now: Instant) {
+    pub fn paint_pill(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, high_contrast: bool, r: Rect, hovered: bool, pressed: bool) {
         let (line, more) = summary(self.tracker.listed());
         if line.is_empty() {
             self.pill = Rect::default();
@@ -147,9 +146,7 @@ impl Activity {
         let fill = if pressed { mix(fill, pal.text, 0.12) } else if hovered || self.open { mix(fill, pal.text, 0.06) } else { fill };
         p.frame(r, 6.0, fill, edge);
         let cy = r.cy();
-        let ms = now.saturating_duration_since(clock_zero()).as_millis();
-        let phase = ((ms % 1000) as f32 / 1000.0, (ms % 1600) as f32 / 1600.0);
-        draw_spinner_at(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, Some(phase));
+        crate::theme_style::busy_spinner(p, pal, r.x + ROW_PAD + 7.0, cy, 6.5, mdshared_ui::anim::Id::new("Activity spinner"));
         let mut right = r.right() - ROW_PAD;
         if !more.is_empty() {
             right -= p.theme_text_right(Face::Semibold, 12.0, right, cy, &more, pal.text) + 8.0;
@@ -267,12 +264,6 @@ impl Activity {
 /// A row's tab, as 1.0.16 writes it: the name and an arrow.
 pub fn tab_text(j: &Job) -> String {
     format!("{}  \u{203a}", tab_name(j.tab))
-}
-
-/// A fixed moment the spinner's turns are counted from.
-fn clock_zero() -> Instant {
-    static ZERO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *ZERO.get_or_init(Instant::now)
 }
 
 #[cfg(test)]

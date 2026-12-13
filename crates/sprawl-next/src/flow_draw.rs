@@ -141,7 +141,7 @@ pub fn run_bar<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut K
     x = steps(k, x, cy, 2, names);
     k.vline(x + 4.0, bar.y + 14.0, bar.h - 28.0);
     x += 20.0;
-    k.ring(x + 7.5, cy);
+    k.ring(x + 7.5, cy, mdshared_ui::anim::Id::new("Cleanup run spinner"));
     x += 15.0 + 12.0;
     // Stop at the right, where Review was
     let mut right = bar.right() - 16.0;
@@ -219,12 +219,12 @@ fn clock(t: std::time::SystemTime) -> String {
     s.rsplit(' ').next().unwrap_or(&s).to_string()
 }
 
-fn item_row<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title: &str, mark: Mark, state: &str) -> f32 {
+fn item_row<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title: &str, mark: Mark, state: &str, i: usize) -> f32 {
     let t = k.t;
     let cy = y + 19.0;
     match mark {
         Mark::Waiting => {}
-        Mark::Running => k.ring(x + 7.5, cy),
+        Mark::Running => k.ring(x + 7.5, cy, mdshared_ui::anim::Id::new(("Cleanup run item", i))),
         Mark::Good => k.p.icon(glyph::CHECK, 14.0, x + 7.5, cy, t.good),
         Mark::Warn => k.p.icon(glyph::WARN, 14.0, x + 7.5, cy, t.warn),
     }
@@ -267,8 +267,12 @@ pub fn run_pane<H: Clone + PartialEq + std::fmt::Debug>(k: &mut Kit<H>, area: Re
     let when = started.map_or(String::new(), |s| format!(" \u{b7} started {}", clock(s)));
     k.p.theme_text(Face::Ui, 12.5, x, y + 8.0, &format!("{} {}{when}", n, if n == 1 { "item" } else { "items" }), t.t3, w);
     y += 26.0;
-    for l in &run.items {
-        y = item_row(k, x, y, w, &l.title, l.mark, &l.state);
+    for (i, l) in run.items.iter().enumerate() {
+        if y + 38.0 > area.y && y < area.bottom() {
+            y = item_row(k, x, y, w, &l.title, l.mark, &l.state, i);
+        } else {
+            y += 38.0;
+        }
     }
     y += 12.0;
     y += k.para(Face::Ui, 12.0, x, y, w, "Stop ends it after the item it is on. What is already removed stays removed.", t.t3);
@@ -562,6 +566,8 @@ pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit
     let pal = k.pal;
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
     let card = sheet_card(area);
+    let id = mdshared_ui::anim::Id::new(("Cleanup review", std::any::type_name::<H>()));
+    let entrance = crate::theme_style::PanelEntrance::begin(k.p, card.inset(-28.0), id);
     k.p.shadow_with(card, 10.0, pal.dark, 0.35);
     k.p.theme_frame(card, 10.0, if pal.dark { mix(pal.pane, mdshared_ui::gfx::rgb(0xFFFFFF), 0.04) } else { pal.pane }, t.edge);
     // a press anywhere on the page is the sheet's; nothing reaches the page under it
@@ -673,6 +679,7 @@ pub fn sheet<H: Clone + PartialEq + std::fmt::Debug + From<FlowHit>>(k: &mut Kit
         k.p.theme_text(Face::Ui, 12.0, right - 4.0 - pw, fy, promise, t.t3, pw + 1.0);
     }
     k.p.restore(old);
+    entrance.finish(k.p);
     // what this sheet shows of each database edit is what a yes runs, now that it is drawn:
     // shown with rows, those rows are its ceiling; shown as held back, it stays (WinUI notes
     // them as its confirmation is built and publishes them once it is on screen)

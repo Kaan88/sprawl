@@ -231,9 +231,8 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) 
         };
         k.p.theme_text(Face::Ui, 15.0, x, cy, msg, t.t2, at - x - 12.0);
         if pg.analysing() {
-            let phase = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1600) as f32 / 1600.0;
             let pal = k.pal;
-            mdshared_ui::slider::draw_progress_indeterminate_at(k.p, &pal, Rect::new(x, r.y + 48.0, right - x, 6.0), Some(phase));
+            crate::theme_style::busy_bar(k.p, &pal, Rect::new(x, r.y + 48.0, right - x, 6.0), mdshared_ui::anim::Id::new("Advisor analysis"));
         }
         return;
     }
@@ -800,7 +799,7 @@ fn side_head(pg: &AdvisorPage, k: &mut K, side: Rect, live: bool) {
     let old = k.p.clip(side);
     let head_cy = side.y + HEAD_H / 2.0;
     let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
-    let sw = segments::bar_width_with(k.p, &segs);
+    let sw = segments::underline_width(k.p, &segs);
     let sr = Rect::new(side.x + 12.0, head_cy - segments::SEGMENT_H / 2.0, sw, segments::SEGMENT_H);
     let tab_of = |hit: &Option<Hit>| match hit {
         Some(Hit::PaneDetails) => Some(0),
