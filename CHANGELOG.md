@@ -3,6 +3,41 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## 2.1.0 — 2026-12-13
+
+Everything 2.0 left out comes back: the AI, MCP, alerts, the setup wizard, all 21 Theme options, Overwrite and delete, Wipe free space, and Search's Rename and Delete everywhere.
+
+The one exception is adding program folders in Settings > Scanning. The folders already listed are kept, and you can remove them.
+
+### Back from 1.0
+
+- The AI: pick and test a provider in Settings, Ask the AI in Advisor and Cleaners, Find more with AI, and approve or dismiss the rules and cleaners it proposes. Your API keys from 1.0.16 are kept. Work offline stops every AI request, including command-line runs already under way.
+- MCP for Claude Code and Codex: `sprawl --mcp`, and the live link to a running Sprawl. An elevated Sprawl answers an unelevated client from the scan on screen, unless you allow it to read the disk with administrator rights in Settings > Scanning.
+- Low-space and folder-growth alerts, with the scheduled check from 1.0.16. Clicking an alert opens the drive or folder it is about.
+- The setup wizard, for new installs and from the Options menu.
+- All 21 Theme options, including corners, chips, tabs, controls, tick boxes, press feedback, motion and finish. They're off until you choose them, so Sprawl looks as it did in 2.0.
+- Overwrite and delete, from Tree View, File View and the map, with 1.0.16's warning. Each item is checked again right before it is overwritten.
+- Wipe free space, from the File menu, with Stop. At the next start, Sprawl cleans up after a wipe that didn't finish and says what it left.
+- In Search: Rename (F2), and Delete of results from other drives and saved scans.
+- Search's column switches in Settings > Search.
+- Handing an application to an uninstaller: Installed apps (with the name copied), Steam's uninstall screen, or the uninstaller you choose in Settings.
+- Community cleaner downloads, which honour Work offline.
+- In Advisor: Scan again, and Find more's saved results for up to 30 days.
+- In Cleaners: showing a part's biggest files lights them up on the map.
+
+### Safer
+
+- Delete and clean-up check that the drive is still the one that was scanned. A USB stick swapped for another one on the same letter is refused.
+- Shrinking a WSL or Docker disk checks that the disk image is still the one you confirmed, at confirmation and again before it starts.
+- A refused Search Delete always says why. Before, after one delete on another drive, Delete there could do nothing and say nothing.
+
+### Fixed
+
+- FAT32 drives, such as USB sticks, scanned as empty with one unreadable item. 1.0.16 had this bug too.
+- Sprawl didn't start on a Windows without the Visual C++ runtime. It now carries the runtime itself.
+- Browse... for the uninstaller in Settings opened nothing. A file dialog that can't open now says so.
+- Starting a scan no longer waits on slow drives before showing progress.
+
 ## 2.0.0 — 2026-12-11
 
 Sprawl 2.0 is a new window on the same scanning and cleaning engine, with a redesigned Search, Tree View, File View, map, Advisor, Cleaners and Settings, and it no longer needs the Windows App Runtime.
