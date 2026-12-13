@@ -25,7 +25,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -85,10 +85,12 @@ struct Check {
 
 /// From a Delete's worker.
 enum RunMsg {
-    Progress(u64),
     Done(md::Finished, Vec<find::Gone>),
     Overwritten(ow::Finished),
 }
+
+pub(crate) const PROGRESS_TIMER: &str = "delete-progress";
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 struct WakeOnExit(Arc<dyn Fn() + Send + Sync>);
 
@@ -101,6 +103,9 @@ impl Drop for WakeOnExit {
 /// A Delete running on its own thread.
 pub struct Run {
     rx: mpsc::Receiver<RunMsg>,
+    /// The worker always publishes its latest total. The window samples this on its timer.
+    progress: Arc<AtomicU64>,
+    next_progress: Instant,
     pub stop: Arc<AtomicBool>,
     pub verb: DeleteVerb,
     pub count: usize,
@@ -111,6 +116,13 @@ pub struct Run {
     pub(crate) other: Option<search_delete::Freshness>,
     /// The approved branches, kept in case an overwrite's worker stops without a report.
     overwrite: Vec<ow::Work>,
+}
+
+impl Run {
+    fn sample_progress(&mut self) -> Option<u64> {
+        let bytes = self.progress.load(Ordering::Relaxed);
+        (std::mem::replace(&mut self.done, bytes) != bytes).then_some(bytes)
+    }
 }
 
 /// A button of a drawn sheet.
@@ -317,7 +329,7 @@ impl Deleting {
     #[cfg(test)]
     pub fn pretend_running(&mut self) {
         let (_, rx) = mpsc::channel();
-        self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0, other: None, overwrite: Vec::new() });
+        self.run = Some(Run { rx, progress: Arc::new(AtomicU64::new(0)), next_progress: Instant::now() + PROGRESS_EVERY, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0, other: None, overwrite: Vec::new() });
     }
 
     /// A check runs before a question.
@@ -459,23 +471,21 @@ impl Deleting {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (flag, fx, io, wake) = (stop.clone(), self.fx.clone(), self.overwrite_io.clone(), self.wake.clone());
+        let progress = Arc::new(AtomicU64::new(0));
+        let (flag, bytes, fx, io, wake) = (stop.clone(), progress.clone(), self.fx.clone(), self.overwrite_io.clone(), self.wake.clone());
         let queued = work.clone();
         let started = std::thread::Builder::new().spawn(move || {
             let _wake_on_exit = WakeOnExit(wake.clone());
             // The channel must disconnect before the wake on either return or unwind.
             let tx = tx;
-            let finished = ow::run(queued, spare, skipped, &flag, fx.as_ref(), io.as_ref(), &mut |n| {
-                let _ = tx.send(RunMsg::Progress(n));
-                wake();
-            });
+            let finished = ow::run(queued, spare, skipped, &flag, fx.as_ref(), io.as_ref(), &mut |n| bytes.store(n, Ordering::Relaxed));
             let _ = tx.send(RunMsg::Overwritten(finished));
         });
         if let Err(e) = started {
             self.notice(ow::REFUSED, &format!("Sprawl couldn't start the overwrite ({e})."));
             return;
         }
-        self.run = Some(Run { rx, stop, verb: DeleteVerb::Overwrite, count: work.len(), total, done: 0, scan_id: ask.scan, other: None, overwrite: work });
+        self.run = Some(Run { rx, progress, next_progress: Instant::now() + PROGRESS_EVERY, stop, verb: DeleteVerb::Overwrite, count: work.len(), total, done: 0, scan_id: ask.scan, other: None, overwrite: work });
         self.foot = Some("Overwriting and deleting...".into());
     }
 
@@ -740,26 +750,38 @@ impl Deleting {
         let skipped_at_confirmation = self.fx.exclusions();
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (flag, fx, wake) = (stop.clone(), self.fx.clone(), self.wake.clone());
+        let progress = Arc::new(AtomicU64::new(0));
+        let (flag, bytes, fx, wake) = (stop.clone(), progress.clone(), self.fx.clone(), self.wake.clone());
         let checks = self.search_checks.clone();
         std::thread::spawn(move || {
-            let progress = tx.clone();
-            let wake_progress = wake.clone();
+            let _wake_on_exit = WakeOnExit(wake.clone());
+            let tx = tx;
             let work = search_delete::Work { effects: fx.as_ref(), kept: confirmed, skipped: skipped_at_confirmation, stop: &flag, wake: wake.clone(), checks };
-            let (f, gone) = run(work, &mut |n| {
-                let _ = progress.send(RunMsg::Progress(n));
-                wake_progress();
-            });
+            let (f, gone) = run(work, &mut |n| bytes.store(n, Ordering::Relaxed));
             let _ = tx.send(RunMsg::Done(f, gone));
-            wake();
         });
         let verb = if permanent { DeleteVerb::Forever } else { DeleteVerb::Recycle };
-        self.run = Some(Run { rx, stop, verb, count, total, done: 0, scan_id: scene.scan_id, other, overwrite: Vec::new() });
+        self.run = Some(Run { rx, progress, next_progress: Instant::now() + PROGRESS_EVERY, stop, verb, count, total, done: 0, scan_id: scene.scan_id, other, overwrite: Vec::new() });
         self.foot = Some(md::foot_start(permanent).into());
     }
 
+    pub(crate) fn progress_due(&self) -> Option<Instant> {
+        self.run.as_ref().map(|run| run.next_progress)
+    }
+
+    /// Refresh the card and footer even when the worker has moved on to a long item.
+    pub(crate) fn poll_progress(&mut self, now: Instant) -> bool {
+        let Some(run) = self.run.as_mut().filter(|run| now >= run.next_progress) else { return false };
+        run.next_progress = now + PROGRESS_EVERY;
+        let Some(bytes) = run.sample_progress() else { return false };
+        if !run.stop.load(Ordering::Relaxed) {
+            self.foot = Some(md::foot_progress(run.verb, &(self.size)(bytes)));
+        }
+        true
+    }
+
     /// On the window's wakes: a check's answer (asked about once it is here) and a Delete's
-    /// progress and end (1.0.16's `delete_check_poll` and `delete_poll`).
+    /// end (1.0.16's `delete_check_poll` and `delete_poll`). The timer samples progress.
     pub fn poll(&mut self, scene: &Scene) -> Polled {
         if self.wipe.is_some() {
             return self.poll_wipe();
@@ -792,27 +814,15 @@ impl Deleting {
             }
         }
         let Some(run) = &mut self.run else { return out };
-        let mut done = None;
-        let mut overwritten = None;
-        let gone = loop {
-            match run.rx.try_recv() {
-                Ok(RunMsg::Progress(n)) => {
-                    run.done = n;
-                    self.foot = Some(md::foot_progress(run.verb, &(self.size)(n)));
-                    out.redraw = true;
-                }
-                Ok(RunMsg::Done(f, gone)) => {
-                    done = Some((f, gone));
-                    break false;
-                }
-                Ok(RunMsg::Overwritten(f)) => {
-                    overwritten = Some(f);
-                    break false;
-                }
-                Err(mpsc::TryRecvError::Empty) => break false,
-                Err(mpsc::TryRecvError::Disconnected) => break true,
-            }
+        let (done, overwritten, gone) = match run.rx.try_recv() {
+            Ok(RunMsg::Done(f, gone)) => (Some((f, gone)), None, false),
+            Ok(RunMsg::Overwritten(f)) => (None, Some(f), false),
+            Err(mpsc::TryRecvError::Empty) => return out,
+            Err(mpsc::TryRecvError::Disconnected) => (None, None, true),
         };
+        // Receive the terminal message before sampling, so the worker's final total is
+        // visible. Take it before handling completion, which retires the card and its timer.
+        run.sample_progress();
         if let Some((f, gone)) = done {
             let run = self.run.take().unwrap();
             out.redraw = true;
@@ -985,7 +995,8 @@ impl Deleting {
             "running" => {
                 let (_tx, rx) = mpsc::channel();
                 let total: u64 = nodes.iter().map(|&n| t.nodes[n].size).sum::<u64>().max(1);
-                self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done: total * 2 / 5, scan_id: scene.scan_id, other: None, overwrite: Vec::new() });
+                let done = total * 2 / 5;
+                self.run = Some(Run { rx, progress: Arc::new(AtomicU64::new(done)), next_progress: Instant::now() + PROGRESS_EVERY, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done, scan_id: scene.scan_id, other: None, overwrite: Vec::new() });
             }
             "refused" => self.notice("Not deleted", &format!("{}\n\nis protected (it matches ?:\\Windows). Deleting it could break Windows, an app or your profile.", r"C:\Windows\System32")),
             "left" => {

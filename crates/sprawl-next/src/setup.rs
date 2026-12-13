@@ -309,9 +309,19 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
-    pub(crate) fn paint(&mut self, p: &mut Painter, page: &Page, view: &View) {
+    fn card_rect(&self, w: f32, h: f32) -> Rect {
         let height = if self.note.is_some() { 178.0 } else { 128.0 };
-        let card = Rect::new(view.w - 393.0, view.h - height - 43.0, 372.0, height);
+        Rect::new(w - 393.0, h - height - 43.0, 372.0, height)
+    }
+
+    pub(crate) fn paint_bounds(&self, w: f32, h: f32) -> Rect {
+        let r = self.card_rect(w, h);
+        // The toolkit popup shadow extends 14 px, shifted 3 px down.
+        Rect::new(r.x - 14.0, r.y - 11.0, r.w + 28.0, r.h + 28.0)
+    }
+
+    pub(crate) fn paint(&mut self, p: &mut Painter, page: &Page, view: &View) {
+        let card = self.card_rect(view.w, view.h);
         self.card = card;
         p.shadow(card, 8.0, page.dark);
         p.theme_frame(card, 8.0, page.pal.popup, page.pal.line);

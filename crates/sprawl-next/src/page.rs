@@ -1718,6 +1718,11 @@ impl Page {
         }
     }
 
+    pub(crate) fn activity_pill_rect(&self, l: &Lay) -> Option<Rect> {
+        let tabs_right = self.tab_rects.iter().map(|r| r.right()).fold(l.tabs.x, f32::max);
+        crate::activity::Activity::pill_rect(l.filter, tabs_right)
+    }
+
     /// Draws the whole window. Everything is painted every time; the painter's clip cuts it to
     /// the frame's damage. With an animator the tab row's line slides to a newly picked tab;
     /// without one (a picture) it is drawn at rest. The map's 3D frame is the last one read back
@@ -1810,8 +1815,7 @@ impl Page {
             }
         };
         // the activity pill between the tabs and the filter box, when something runs
-        let tabs_right = self.tab_rects.iter().map(|r| r.right()).fold(l.tabs.x, f32::max);
-        match crate::activity::Activity::pill_rect(l.filter, tabs_right) {
+        match self.activity_pill_rect(&l) {
             Some(r) => {
                 let (hovered, pressed) = (self.hover == Some(Hover::Activity), self.armed.shows_pressed(&Hover::Activity, self.hover.as_ref()));
                 self.activity.paint_pill(p, &pal, &ink, self.high_contrast, r, hovered, pressed, Instant::now());
@@ -1832,7 +1836,7 @@ impl Page {
         let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
         let welcome = self.welcome_shown();
         if welcome || !own_cards {
-            p.shadow_with(l.pane, style.card_radius(8.0), pal.dark, 0.35);
+            crate::theme_style::pane_shadow(p, l.pane, window, pal.dark);
             crate::theme_style::card(p, &pal, l.pane, 8.0, ink.card, pal.line);
         }
         if welcome {

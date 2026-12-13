@@ -40,7 +40,7 @@
 //! Dropped (user, 2026-12-10): 1.0.16's "Save as a script instead...". An exported script can't
 //! be made as safe as Sprawl's own clean-up, so the port has no control or link for it.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -357,7 +357,7 @@ pub struct Cached {
 }
 
 /// What a draw reads of the report that also depends on the ticks and the measured sizes: each
-/// group's tick and total, the summary's totals, and what "Tick the safe ones" ticks. Worked
+/// group's tick and total, the summary and selection totals, and what "Tick the safe ones" ticks. Worked
 /// out again only when one of those changed (`key`), never on every draw.
 #[derive(Default)]
 struct Memo {
@@ -368,6 +368,7 @@ struct Memo {
     full_bytes: std::collections::HashMap<Group, u64>,
     totals: Totals,
     safe: (HashSet<String>, u64),
+    picked: OnceCell<(usize, u64, bool, u64)>,
     /// How many times it was worked out (the tests count them).
     #[cfg_attr(not(test), allow(dead_code))]
     made: u64,
@@ -450,6 +451,8 @@ pub struct AdvisorPage {
     pub blocked: Option<&'static str>,
     /// What the report costs to work out, worked out when it was installed.
     pub cached: Cached,
+    /// The selection is stable while a pass draws the page.
+    draw_memo_key: Option<(u64, u64)>,
     /// The review sheet's generation the press held began on (Run acts only on a press that
     /// began on the sheet as drawn).
     press_sheet: Option<u64>,
@@ -619,6 +622,7 @@ impl AdvisorPage {
             visible: false,
             blocked: None,
             cached: Cached::default(),
+            draw_memo_key: None,
             press_sheet: None,
             closing_wait: sprawl_advisor::clean::wait_for_publish,
             poll_run: poll_run_now,
@@ -1358,7 +1362,7 @@ impl AdvisorPage {
     /// What a draw reads of the report besides its rows, worked out again only when the ticks or
     /// the measured sizes changed since ([`Memo`]).
     fn memo(&self) -> std::cell::Ref<'_, Memo> {
-        let key = self.memo_key();
+        let key = self.draw_memo_key.unwrap_or_else(|| self.memo_key());
         if self.cached.memo.borrow().key != Some(key) {
             let made = self.cached.memo.borrow().made + 1;
             let mut m = Memo { key: Some(key), made, ..Memo::default() };
@@ -1375,6 +1379,39 @@ impl AdvisorPage {
             *self.cached.memo.borrow_mut() = m;
         }
         self.cached.memo.borrow()
+    }
+
+    pub(crate) fn begin_draw_figures(&mut self) {
+        self.draw_memo_key = Some(self.memo_key());
+    }
+
+    pub(crate) fn end_draw_figures(&mut self) {
+        self.draw_memo_key = None;
+    }
+
+    /// Count the selected findings with the same coverage and sizes used by the review.
+    /// Scrolling changes neither, so keep the figures in the existing display memo.
+    pub(crate) fn picked_totals(&self) -> (usize, u64, bool, u64) {
+        let Some(active) = self.active() else { return (0, 0, false, 0) };
+        let cl = self.cl.borrow();
+        let cleanup = &cl.cleanup;
+        let bin_on = cl.recycle_on;
+        if cleanup.ticked().is_empty() {
+            return (0, 0, false, 0);
+        }
+        *self.memo().picked.get_or_init(|| {
+            let picked = clean_flow::ticked(cleanup, &active);
+            let (mut bytes, mut up_to, mut gone) = (0, false, 0);
+            for (_, finding) in &picked {
+                let (size, estimate) = cleanup.review_size(finding, bin_on);
+                bytes += size;
+                up_to |= estimate;
+                if !sprawl_shell::cleanup_logic::goes_to_bin(finding, bin_on) {
+                    gone += size;
+                }
+            }
+            (picked.len(), bytes, up_to, gone)
+        })
     }
 
     /// The ticks and the measured sizes, each as one number (the same sets give the same).
@@ -2335,18 +2372,20 @@ impl AdvisorPage {
             Event::Wheel { dy, .. } => {
                 let (x, y) = self.pointer;
                 let step = -dy;
-                if self.geo.side.contains(x, y) {
-                    let most = (self.geo.side_content - self.geo.side.h).max(0.0);
-                    self.side_scroll = (self.side_scroll + step).clamp(0.0, most);
+                let (offset, content, view) = if self.geo.side.contains(x, y) {
+                    (&mut self.side_scroll, self.geo.side_content, self.geo.side)
                 } else if self.geo.rail.contains(x, y) {
-                    let most = (self.geo.rail_content - self.geo.rail.h).max(0.0);
-                    self.rail_scroll = (self.rail_scroll + step).clamp(0.0, most);
+                    (&mut self.rail_scroll, self.geo.rail_content, self.geo.rail)
                 } else {
-                    let most = (self.geo.list_content - self.geo.list.h).max(0.0);
-                    self.list_scroll = (self.list_scroll + step).clamp(0.0, most);
+                    (&mut self.list_scroll, self.geo.list_content, self.geo.list)
+                };
+                let next = (*offset + step).clamp(0.0, (content - view.h).max(0.0));
+                let changed = next != *offset;
+                if changed {
+                    *offset = next;
+                    self.touch();
                 }
-                self.touch();
-                (true, None, true)
+                (changed, None, true)
             }
             Event::Key(k) if self.goal_focused => {
                 if k.name == Some(KeyName::Enter) {
@@ -2974,12 +3013,25 @@ impl Body for AdvisorPage {
             cx.request_redraw_all();
             return Took::Used;
         }
+        let (side, rail, list) = (self.side_scroll, self.rail_scroll, self.list_scroll);
         let (changed, cursor, took) = self.handle(event);
         if let Some(c) = cursor {
             cx.set_cursor(c);
         }
         if changed {
-            cx.request_redraw_all();
+            if matches!(event, Event::Wheel { .. } | Event::PointerMove { .. }) && !self.sheet_open() && !self.menu_open() {
+                if side != self.side_scroll {
+                    cx.request_redraw(self.geo.side);
+                } else if rail != self.rail_scroll {
+                    cx.request_redraw(self.geo.rail);
+                } else if list != self.list_scroll {
+                    cx.request_redraw(self.geo.list);
+                } else {
+                    cx.request_redraw_all();
+                }
+            } else {
+                cx.request_redraw_all();
+            }
         }
         self.handed_on(took)
     }

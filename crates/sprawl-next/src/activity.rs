@@ -203,6 +203,11 @@ impl Activity {
         self.card.map(|c| c.rect())
     }
 
+    /// The list's painted rectangle, including the toolkit popup shadow (14 px, 3 px down).
+    pub fn list_damage(&self) -> Option<Rect> {
+        self.bounds().map(|r| Rect::new(r.x - 14.0, r.y - 11.0, r.w + 28.0, r.h + 28.0))
+    }
+
     /// The row under `(x, y)` in the list as last drawn.
     pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         self.rows.iter().position(|r| r.contains(x, y))

@@ -1771,6 +1771,8 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     drawn(&mut pg, 900.0, 760.0, true);
     let made = pg.memo_made();
     assert!(made >= 1);
+    assert_eq!(pg.picked_totals().0, 0);
+    assert!(pg.cached.memo.borrow().picked.get().is_none(), "an empty selection did not walk the findings");
     for _ in 0..3 {
         drawn(&mut pg, 900.0, 760.0, true);
     }
@@ -1780,6 +1782,8 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     drawn(&mut pg, 900.0, 760.0, true);
     drawn(&mut pg, 900.0, 760.0, true);
     assert_eq!(pg.memo_made(), made + 1);
+    let picked = pg.picked_totals();
+    assert_eq!((picked.0, picked.1), (1, pg.row_size(0).0));
     let safe = pg.sections().iter().find(|s| s.group == Group::Safe).unwrap();
     assert_eq!(pg.group_state(safe), Some(TickState::Mixed));
     // the members a group's tick carries are the report's, not made again for each draw
@@ -1788,6 +1792,7 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     pg.cl.borrow_mut().cleanup.clear_counts();
     drawn(&mut pg, 900.0, 760.0, true);
     assert_eq!(pg.memo_made(), made + 2);
+    assert_eq!(pg.picked_totals(), picked);
     // only the rows in view are drawn, and only they are looked at
     crate::advisor_draw::ROWS_DRAWN.with(|n| n.set(0));
     crate::advisor_draw::ROWS_SEEN.with(|n| n.set(0));

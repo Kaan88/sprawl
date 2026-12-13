@@ -48,6 +48,22 @@ const MOST_PATHS: usize = 100_000;
 
 /// What the workers say when a scan is ready: the window's message (set once by the window).
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static WAKE_PENDING: WakePending = WakePending(AtomicBool::new(false));
+
+struct WakePending(AtomicBool);
+
+impl WakePending {
+    fn request(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    fn begin_poll(&self) {
+        // Workers publish before request(). Their swaps pass that publication to this
+        // acquiring swap, including when they saw a pending wake. A worker ordered after the
+        // clear can queue another wake. The clearing RMW also orders the polls that follow it.
+        self.0.swap(false, Ordering::SeqCst);
+    }
+}
 
 /// Gives the workers a way to wake the window when a scan they made is ready.
 pub fn wake_with(f: impl Fn() + Send + Sync + 'static) {
@@ -56,8 +72,15 @@ pub fn wake_with(f: impl Fn() + Send + Sync + 'static) {
 
 pub(crate) fn wake() {
     if let Some(f) = WAKE.get() {
-        f();
+        if WAKE_PENDING.request() {
+            f();
+        }
     }
+}
+
+/// Clear before taking any results, so a worker publishing during the poll can wake us again.
+pub(crate) fn begin_wake() {
+    WAKE_PENDING.begin_poll();
 }
 
 type Arrivals = Arc<Mutex<Vec<(Arc<Tree>, Arc<Scan>)>>>;
@@ -1144,6 +1167,27 @@ mod tests {
     use crate::look;
     use crate::page::View;
 
+    #[test]
+    fn a_cleanup_guard_dropped_during_poll_is_seen_or_wakes_the_window_again() {
+        for _ in 0..64 {
+            let pending = WakePending(AtomicBool::new(false));
+            let pin = Arc::new(());
+            let guard = Arc::downgrade(&pin);
+            let start = std::sync::Barrier::new(2);
+            assert!(pending.request());
+            std::thread::scope(|scope| {
+                let finish = scope.spawn(|| {
+                    start.wait();
+                    drop(pin);
+                    pending.request()
+                });
+                start.wait();
+                pending.begin_poll();
+                let saw_cleanup = guard.strong_count() == 0;
+                assert!(finish.join().unwrap() || saw_cleanup);
+            });
+        }
+    }
     const PANE: Rect = Rect { x: 20.0, y: 100.0, w: 1200.0, h: 500.0 };
 
     /// 1 docs/ (2 a.txt, 3 sub/ (4 big.bin)), 5 media/ (6 v.mp4, 7 w.mp4), 8 c.txt.

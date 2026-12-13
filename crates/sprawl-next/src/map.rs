@@ -526,11 +526,11 @@ impl MapView {
         }
         // a scan reading: the live picture of its top-level entries
         match (job, &mut self.live) {
-            (Some(job), Some(live)) => {
+            (Some(job), Some(live)) if self.last_live.elapsed() > Duration::from_millis(120) => {
                 let now = Live::of(&job.progress);
-                if !now.top.is_empty() && self.last_live.elapsed().as_millis() > 120 {
+                self.last_live = Instant::now();
+                if !now.top.is_empty() {
                     live.update(&now.top);
-                    self.last_live = Instant::now();
                     self.dirty = true;
                 }
             }
@@ -540,7 +540,7 @@ impl MapView {
                 self.hist_close();
                 self.dirty = true;
             }
-            (None, _) => {}
+            _ => {}
         }
         self.tree_changed(tree, job.is_some());
         if job.is_none() && self.live.is_some() {

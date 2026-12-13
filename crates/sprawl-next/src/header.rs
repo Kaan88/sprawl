@@ -23,7 +23,7 @@ use crate::theme_style::button::{self, Kind};
 use mdshared_ui::dropdown::{self, Dropdown};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
-use mdshared_ui::slider::{draw_progress_indeterminate, draw_progress_indeterminate_at, draw_progress_with, ProgressLook};
+use mdshared_ui::slider::{draw_progress_indeterminate_at, draw_progress_with, ProgressLook, PROGRESS_RUN};
 use mdshared_ui::theme::Palette;
 use sprawl_core::{Progress, ScanMethod, Tree, MULTIPLE, ROOT};
 use sprawl_shell::commands_logic::{drive_label, method_label};
@@ -345,11 +345,13 @@ impl Header {
         p.theme_note(pal, line.x, line.cy(), &self.status_line(look.now), pal.muted, line.w);
         let bar = Rect::new(content.x, line.bottom() + 7.0, content.w, 3.0);
         let thin = bar_look(3.0, 3.0, pal, look.high_contrast);
-        if scanning {
-            match anim {
-                Some(anim) => draw_progress_indeterminate(p, pal, anim, "scan", bar),
-                None => draw_progress_indeterminate_at(p, pal, bar, Some(0.4)),
-            }
+        if let Some(job) = &self.job {
+            let phase = match anim {
+                Some(anim) if anim.animates() => Some(look.now.saturating_duration_since(job.started).as_secs_f32() / PROGRESS_RUN.as_secs_f32()),
+                Some(_) => None,
+                None => Some(0.4),
+            };
+            draw_progress_indeterminate_at(p, pal, bar, phase);
         } else {
             draw_progress_with(p, pal, bar, if self.ended { 1.0 } else { 0.0 }, thin);
         }
