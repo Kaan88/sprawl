@@ -2226,6 +2226,45 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_a_proposal_review_paints_it_on_the_first_frame() {
+        use mdshared_ui::anim::{Clock, ManualClock};
+        use crate::tabs::Body;
+
+        struct ReviewPage;
+        impl Body for ReviewPage {
+            fn shows_ai_proposals(&self) -> bool { true }
+            fn paint(&mut self, p: &mut Painter, pane: Rect, _: &Frame) {
+                p.fill(pane, [0xD0, 0x40, 0x20]);
+            }
+        }
+
+        let mut pg = page();
+        let mut looks = pg.looks.clone();
+        assert!(looks.set("motion", "lively"));
+        pg.set_looks(looks);
+        let mut anim = Animator::new();
+        pg.theme_style().apply_motion_policy(&mut anim);
+        let clock = ManualClock::new();
+        let view = View { w: 900.0, h: 600.0, active: true, maximized: false, caret_on: false, bar_active: false };
+        let mut bmp = mdshared_text::Bitmap::new(view.w as u32, view.h as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (ms, tab) in [(0, TREE_TAB), (1, ADVISOR_TAB), (2, CLEANERS_TAB)] {
+            pg.tab = tab;
+            if tab != TREE_TAB { pg.slots[tab] = crate::tabs::Slot::Built(Box::new(ReviewPage)); }
+            clock.set(std::time::Duration::from_millis(ms));
+            anim.begin_frame(clock.now());
+            pg.paint_base(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &view, Some(&mut anim));
+            anim.end_frame();
+            if tab != TREE_TAB {
+                let pane = pg.lay(view.w, view.h).pane;
+                // Sample near the top, where an incoming slide would leave the page ground.
+                let at = (pane.y.ceil() as usize + 2) * bmp.width as usize + pane.cx() as usize;
+                assert_eq!(&bmp.pixels[at * 4..at * 4 + 3], &[0x20, 0x40, 0xD0]);
+            }
+        }
+    }
+
+    #[test]
     fn search_strip_animates_same_label_buttons_independently() {
         use mdshared_ui::anim::{Clock, ManualClock, Policy};
         let mut page = page();
