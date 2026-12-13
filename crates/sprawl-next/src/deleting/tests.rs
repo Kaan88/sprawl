@@ -728,6 +728,8 @@ fn overwrite_stop_and_close_wait_for_the_current_file_and_report_all_damage() {
         click_yes(&mut d, &scene);
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(d.card_words().unwrap().0, "Overwriting and deleting 2 items...");
+        // An update is waiting to be sampled while the worker is held in the current file.
+        d.run.as_ref().unwrap().progress.store(10, Ordering::Relaxed);
         if close {
             assert!(d.hold_close(&mut |title, words, button| {
                 assert_eq!((title, button), ("Close Sprawl?", "Stop and close"));
@@ -740,6 +742,13 @@ fn overwrite_stop_and_close_wait_for_the_current_file_and_report_all_damage() {
             d.stop();
         }
         assert!(d.card_words().unwrap().0.contains("Stopping"));
+        let footer = d.foot.take(); // the window has already taken the stopping message
+        if close {
+            assert_eq!(footer.as_deref(), Some("Stopping the Delete, then closing..."));
+        }
+        assert!(d.poll_progress(d.progress_due().unwrap()));
+        assert_eq!(d.run.as_ref().unwrap().done, 10);
+        assert!(d.foot.is_none(), "a late progress tick leaves the window's footer alone");
         assert!(!d.poll(&scene).close);
         resume.send(()).unwrap();
         let end = settle(&mut d, &scene);

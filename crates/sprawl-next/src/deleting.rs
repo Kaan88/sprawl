@@ -774,7 +774,9 @@ impl Deleting {
         let Some(run) = self.run.as_mut().filter(|run| now >= run.next_progress) else { return false };
         run.next_progress = now + PROGRESS_EVERY;
         let Some(bytes) = run.sample_progress() else { return false };
-        self.foot = Some(md::foot_progress(run.verb, &(self.size)(bytes)));
+        if !run.stop.load(Ordering::Relaxed) {
+            self.foot = Some(md::foot_progress(run.verb, &(self.size)(bytes)));
+        }
         true
     }
 
