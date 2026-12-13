@@ -591,7 +591,6 @@ struct Next {
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     theme_anim: mdshared_ui::anim::Animator,
     theme_redraw: theme_style::MotionRedraw,
-    navigation_releases: theme_style::NavigationReleases,
     last_tab: LastTab,
     pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     pending_map_reveal: Option<(Instant, rowmenu::MapTile)>,
@@ -1358,7 +1357,6 @@ impl Next {
             profile: !time && seconds.is_none(),
             theme_anim: mdshared_ui::anim::Animator::new(),
             theme_redraw: theme_style::MotionRedraw::default(),
-            navigation_releases: theme_style::NavigationReleases::default(),
             last_tab: LastTab::default(),
             pending_tree_reveal: None,
             pending_map_reveal: None,
@@ -5476,8 +5474,7 @@ impl Next {
     }
 
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        let drawn_input = self.theme_redraw.input(event.clone());
-        if self.navigation_releases.filter(&event) { return; }
+        let event = self.theme_redraw.input(event);
         let _theme = self.page.theme_style().scope();
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
@@ -5510,33 +5507,9 @@ impl Next {
         }
         // The file-operation sheet stays in front of Settings and help, and the wipe's Stop
         // remains available while using them.
-        if (self.settings_open.is_none() || self.page.deleting.wipe.is_some() || self.page.deleting.modal()) && self.delete_event(cx, &drawn_input) {
+        if (self.settings_open.is_none() || self.page.deleting.wipe.is_some() || self.page.deleting.modal()) && self.delete_event(cx, &event) {
             return;
         }
-        use theme_style::NavigationInput;
-        let navigation = if let Some(sp) = &mut self.settings_open {
-            sp.navigation_input(cx, &event, Rect::new(0.0, chrome::TITLE_H, w, h - chrome::TITLE_H), self.pointer)
-        } else {
-            self.page.navigation_input(&event, l.pane, self.pointer)
-        };
-        let event = match navigation {
-            NavigationInput::Pass => drawn_input,
-            NavigationInput::Ignore => return,
-            NavigationInput::ClearHover => {
-                if self.settings_open.is_none() { self.set_hover(cx, None); }
-                Event::PointerLeave
-            }
-            NavigationInput::Reveal { area, swallow } => {
-                self.theme_redraw.mark_issued(area);
-                cx.request_redraw(area);
-                if let Some(button) = swallow {
-                    self.navigation_releases.swallow(button);
-                    cx.forget_click();
-                    return;
-                }
-                drawn_input
-            }
-        };
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
             return;
@@ -6257,8 +6230,8 @@ impl App for Next {
         if let Some(sp) = self.settings_open.as_mut() {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
-            settings_host::paint_with_background(&self.page, sp, p, &view, Some(&mut self.theme_anim),
-                |p| frost_ground(cx, p, &view, pal.page));
+            frost_ground(cx, p, &view, pal.page);
+            settings_host::paint(&self.page, sp, p, &view, Some(&mut self.theme_anim));
             let ime = sp.ime_rect();
             let modal = {
                 let _motion = theme_style::motion_scope(Some(&mut self.theme_anim));
@@ -6381,7 +6354,7 @@ impl App for Next {
     }
 }
 
-/// Paint the backdrop after the active page has captured its outgoing pixels.
+/// Paint the frosted backdrop before the page and its content fade.
 fn frost_ground(cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, ground: mdshared_ui::gfx::Rgb) {
     if cx.frosted() {
         let window = Rect::new(0.0, 0.0, view.w, view.h);
@@ -13139,6 +13112,43 @@ mod tests {
         fn viewport_changed(&mut self) { tabs::Body::viewport_changed(&mut *self.0.borrow_mut()); }
         fn show_said(&mut self, said: Option<&str>) { tabs::Body::show_said(&mut *self.0.borrow_mut(), said); }
         fn show_refusal(&mut self, reason: &str) { tabs::Body::show_refusal(&mut *self.0.borrow_mut(), reason); }
+    }
+
+    #[test]
+    fn cleaners_checkbox_works_on_the_first_frame_after_a_tab_switch() {
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+
+        let run = |motion| {
+            let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+            let mut n = next();
+            let mut looks = n.page.looks.clone();
+            assert!(looks.set("motion", motion));
+            n.page.set_looks(looks);
+            n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+            let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            n.page.theme_style().apply_motion_policy(&mut anim);
+            for (ms, tab) in [(0, page::TREE_TAB), (1, page::CLEANERS_TAB)] {
+                clock.set(Duration::from_millis(ms));
+                n.show_tab_at(clock.now(), tab);
+                anim.begin_frame(clock.now());
+                n.page.paint_base(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, Some(&mut anim));
+                anim.end_frame();
+            }
+            let mut pg = pg.borrow_mut();
+            let (tick, _) = pg.geo.hits.iter().find(|(_, hit)| matches!(hit, cleaners_page::Hit::AppTick(key) if key == "app.chrome"))
+                .expect("the first frame lays out the Chrome checkbox");
+            let tick = *tick;
+            let (x, y) = (tick.cx(), tick.cy());
+            assert!(pg.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 }).2);
+            assert!(pg.handle(&Event::Release { x, y, button: Button::Left }).2);
+            let ticked = pg.ticked_keys();
+            assert!(!ticked.is_empty(), "the click selects Chrome's findings");
+            (tick, ticked)
+        };
+        assert_eq!(run("lively"), run("none"));
     }
 
     #[test]

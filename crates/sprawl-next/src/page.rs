@@ -1763,12 +1763,6 @@ impl Page {
         mdshared_ui::live_picture::LivePicture::new(mdshared_ui::live_picture::Format::Premultiplied).draw(p, frame, slot);
     }
 
-    /// Everything under the map's 3D frame: the window up to the pane's body, the map's bar and
-    /// the map's line and ground.
-    pub fn paint_base(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
-        self.paint_base_with_background(p, v, anim, |_| {});
-    }
-
     fn navigation_style(&self, mut style: theme_style::Style) -> theme_style::Style {
         // Confirmations and Stop use the final layout on the first frame.
         if self.slots.get(self.tab).is_some_and(|slot| slot.sheet_open() || slot.file_op_running() || slot.shows_ai_proposals()) {
@@ -1777,14 +1771,9 @@ impl Page {
         style
     }
 
-    pub(crate) fn navigation_input(&mut self, event: &mdshared_ui::host::Event, pane: Rect, pointer: (f32, f32)) -> theme_style::NavigationInput {
-        let style = self.navigation_style(self.theme_style());
-        self.navigation.input(event, pane, pointer, self.tab, style)
-    }
-
-    pub fn paint_base_with_background(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>,
-        background: impl FnOnce(&mut Painter),
-    ) {
+    /// Everything under the map's 3D frame: the window up to the pane's body, the map's bar and
+    /// the map's line and ground.
+    pub fn paint_base(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let style = self.theme_style();
         let _theme = style.scope();
         let _motion = theme_style::motion_scope(anim);
@@ -1793,7 +1782,6 @@ impl Page {
         self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
         let navigation_style = self.navigation_style(style);
-        self.navigation.paint_background(p, l.pane, self.tab, navigation_style, background);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         if p.frost_key().is_none() { p.fill(window, pal.page); }
 
@@ -1861,7 +1849,7 @@ impl Page {
             crate::theme_style::pane_shadow(p, l.pane, window, pal.dark);
             crate::theme_style::card(p, &pal, l.pane, 8.0, ink.card, pal.line);
         }
-        let navigation = self.navigation.begin_content(p, l.pane);
+        let fade = self.navigation.begin_content(p, l.pane, self.tab, navigation_style);
         if welcome {
             let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
             self.welcome.paint(p, l.pane, &pal, &ink, self.hover, pressed);
@@ -1882,7 +1870,7 @@ impl Page {
                 slot.paint(p, l.pane, &f);
             }
         }
-        self.navigation.finish_content(p, navigation);
+        if let Some(fade) = fade { fade.finish(p); }
 
         // the map's bar and the map's line and ground
         let skin = crate::map_draw::Skin { pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face };

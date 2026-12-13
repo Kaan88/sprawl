@@ -177,7 +177,8 @@ impl Next {
     /// slot over the map's ground, or the read-back picture), then everything over it.
     pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
         let ground = self.page.pal.page;
-        self.page.paint_base_with_background(p, view, Some(&mut self.theme_anim), |p| crate::frost_ground(cx, p, view, ground));
+        crate::frost_ground(cx, p, view, ground);
+        self.page.paint_base(p, view, Some(&mut self.theme_anim));
         // A Cleaners report can be replaced while its pane paints and close its file list.
         let current = self.page.map_slot(view);
         let map = if map.map(|(slot, _)| slot) == current {

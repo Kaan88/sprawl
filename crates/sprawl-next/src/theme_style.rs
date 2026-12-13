@@ -156,7 +156,6 @@ thread_local! {
 #[derive(Default)]
 struct MotionFrame {
     bounds: Vec<(Id, Rect)>,
-    retry: Vec<Rect>,
     faces: Vec<HitFace>,
     layers: Vec<(Rect, usize)>,
 }
@@ -220,7 +219,6 @@ impl MotionRedraw {
         }
         // A control can settle while an unrelated region is being painted.
         self.retry.retain(|&r| !crate::holds(damage, r));
-        self.retry.extend(frame.retry);
         self.retry.extend(previous.into_iter().filter_map(|(_, r, _)| (!crate::holds(damage, r)).then_some(r)));
         self.issued = self.issued.drain(..).flat_map(|r| outside(crate::within(r, window), damage)).collect();
 
@@ -248,7 +246,7 @@ impl MotionRedraw {
         })
     }
 
-    pub fn mark_issued(&mut self, area: Rect) {
+    fn mark_issued(&mut self, area: Rect) {
         if !self.issued.contains(&area) {
             self.issued.push(area);
         }
@@ -328,10 +326,6 @@ pub(crate) fn motion_area(r: Rect, id: impl mdshared_ui::anim::AsId) -> MotionAr
     MotionArea(previous)
 }
 
-fn motion_retry(r: Rect) {
-    MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame { frame.retry.push(r); });
-}
-
 pub(crate) fn button_face(p: &mut Painter, id: Id, rest: Rect, shown: Rect) {
     if p.origin() != (0, 0) { return; }
     MOTION_FRAME.with_borrow_mut(|frame| if let Some(frame) = frame {
@@ -387,164 +381,44 @@ pub(crate) fn with_anim<R>(draw: impl FnOnce(Option<&mut Animator>) -> R) -> R {
 pub(crate) struct Navigation<K> {
     id: &'static str,
     shown: Option<K>,
-    old: Option<Snapshot>,
-    partial: Option<Snapshot>,
-    settling: bool,
-    motion: Motion,
-    distance: f32,
 }
 
-pub(crate) enum NavigationFrame {
-    Plain,
-    Partial(Snapshot),
-    Outgoing { background: Snapshot, fade: f32, clip: (i32, i32, i32, i32) },
-    Incoming { background: Snapshot, opacity: f32, clip: (i32, i32, i32, i32), origin: (i32, i32) },
+pub(crate) struct PageFade {
+    background: Snapshot,
+    opacity: f32,
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum NavigationInput {
-    Pass,
-    Ignore,
-    ClearHover,
-    Reveal { area: Rect, swallow: Option<Button> },
-}
-
-/// A page or overlay can change again before the button that revealed it comes up.
-#[derive(Default)]
-pub(crate) struct NavigationReleases(Vec<Button>);
-
-impl NavigationReleases {
-    pub fn swallow(&mut self, button: Button) {
-        if !self.0.contains(&button) { self.0.push(button); }
-    }
-
-    pub fn filter(&mut self, event: &Event) -> bool {
-        match *event {
-            // A button can still come up after a focus loss. A new press of that button
-            // starts a new sequence even if the old release never arrived.
-            Event::Release { button, .. } | Event::Press { button, .. } => {
-                let Some(index) = self.0.iter().position(|&held| held == button) else { return false };
-                self.0.swap_remove(index);
-                matches!(event, Event::Release { .. })
-            }
-            _ => false,
-        }
+impl PageFade {
+    pub fn finish(self, p: &mut Painter) {
+        p.fade(&self.background, self.opacity);
     }
 }
 
 impl<K: Copy + Eq> Navigation<K> {
     pub fn new(id: &'static str) -> Self {
-        Self { id, shown: None, old: None, partial: None, settling: false, motion: Motion::SNAP, distance: 0.0 }
+        Self { id, shown: None }
     }
 
-    pub fn awaiting_page(&self, destination: K) -> bool {
-        self.shown.is_some_and(|old| old != destination)
-    }
-
-    pub fn input(&mut self, event: &Event, area: Rect, pointer: (f32, f32), destination: K, style: Style) -> NavigationInput {
-        use NavigationInput::*;
-        if area.w <= 0.0 || area.h <= 0.0 || style.motion == MotionStyle::None || style.high_contrast
-            || !(self.settling || self.old.is_some() || self.awaiting_page(destination))
-        {
-            return Pass;
-        }
-        let swallow = match *event {
-            Event::Press { x, y, button, .. } if area.contains(x, y) => Some(button),
-            Event::Key(_) | Event::MenuKey { .. } | Event::Text(_) | Event::Preedit(_) => None,
-            Event::PointerMove { x, y } if area.contains(x, y) => return ClearHover,
-            Event::Release { x, y, .. } if area.contains(x, y) => return Ignore,
-            Event::Wheel { .. } if area.contains(pointer.0, pointer.1) => return Ignore,
-            _ => return Pass,
-        };
-        self.old = None;
-        self.settling = true;
-        Reveal { area, swallow }
-    }
-
-    /// Capture the outgoing pixels before clearing or painting the new background.
-    pub fn paint_background(&mut self, p: &mut Painter, r: Rect, shown: K, style: Style,
-        background: impl FnOnce(&mut Painter),
-    ) {
-        let _area = motion_area(r, self.id);
+    /// Start with the new page readable and at its final layout. Only the freshly painted
+    /// background is captured, so the same fade works over an opaque or frosted ground.
+    pub fn begin_content(&mut self, p: &Painter, area: Rect, shown: K, style: Style) -> Option<PageFade> {
         let changed = self.shown.replace(shown).is_some_and(|old| old != shown);
-        self.partial = None;
-        with_anim(|anim| {
-            let Some(anim) = anim else { self.old = None; self.settling = false; return };
-            if r.w <= 0.0 || r.h <= 0.0 || style.motion == MotionStyle::None || style.high_contrast || !anim.animates() {
-                self.old = None;
-                self.settling = false;
+        let _area = motion_area(area, self.id);
+        let opacity = with_anim(|anim| {
+            let anim = anim?;
+            let duration = match style.motion {
+                MotionStyle::None => Duration::ZERO,
+                MotionStyle::Subtle => Duration::from_millis(120),
+                MotionStyle::Lively => Duration::from_millis(220),
+            };
+            if duration.is_zero() || style.high_contrast || !anim.animates() || area.w <= 0.0 || area.h <= 0.0 {
                 anim.forget(self.id);
-                return;
+                return None;
             }
-            let rect = p.dev_rect(r);
-            if self.settling {
-                anim.forget(self.id);
-            } else if changed {
-                let (x0, y0, x1, y1) = rect;
-                self.old = Some(Snapshot::take(p.bmp, x0, y0, x1, y1));
-                self.motion = Motion::tween(style.duration(), Easing::Linear);
-                self.distance = if style.motion == MotionStyle::Lively { 16.0 } else { 5.0 };
-                anim.set(self.id, 0.0);
-            }
-            if self.old.as_ref().is_some_and(|old| !old.fits(p.bmp) || old.rect() != rect) {
-                self.old = None;
-                anim.forget(self.id);
-            }
-            if self.settling || self.old.is_some() {
-                let clip = p.clip(r);
-                let covered = p.clip(r);
-                p.restore(clip);
-                if covered != rect {
-                    // Keep an intervening partial repaint from mixing the two pages.
-                    self.partial = Some(p.snapshot(r));
-                    anim.keep(self.id);
-                    motion_retry(r);
-                } else {
-                    self.settling = false;
-                }
-            }
-        });
-        background(p);
-    }
-
-    pub fn begin_content(&mut self, p: &mut Painter, r: Rect) -> NavigationFrame {
-        if let Some(previous) = self.partial.take() {
-            return NavigationFrame::Partial(previous);
-        }
-        if self.old.is_none() { return NavigationFrame::Plain; }
-        let _area = motion_area(r, self.id);
-        let t = with_anim(|anim| anim.map_or(1.0, |anim| anim.value(self.id, 1.0_f32, self.motion)));
-        if t >= 1.0 {
-            self.old = None;
-            return NavigationFrame::Plain;
-        }
-        let clip = p.clip(r);
-        let background = p.snapshot(r);
-        const OUT: f32 = 1.0 / 3.0;
-        if t < OUT {
-            NavigationFrame::Outgoing { background, fade: Easing::OutCubic.at(t / OUT), clip }
-        } else {
-            let opacity = Easing::OutCubic.at((t - OUT) / (1.0 - OUT));
-            let origin = p.offset(0.0, self.distance * (1.0 - opacity));
-            NavigationFrame::Incoming { background, opacity, clip, origin }
-        }
-    }
-
-    pub fn finish_content(&self, p: &mut Painter, frame: NavigationFrame) {
-        match frame {
-            NavigationFrame::Plain => {}
-            NavigationFrame::Partial(previous) => previous.restore(p.bmp),
-            NavigationFrame::Outgoing { background, fade, clip } => {
-                background.restore(p.bmp);
-                if let Some(old) = &self.old { p.fade(old, fade); }
-                p.restore(clip);
-            }
-            NavigationFrame::Incoming { background, opacity, clip, origin } => {
-                p.restore_offset(origin);
-                p.fade(&background, opacity);
-                p.restore(clip);
-            }
-        }
+            if changed { anim.set(self.id, 0.64_f32); }
+            Some(anim.value(self.id, 1.0_f32, Motion::tween(duration, Easing::OutCubic)))
+        })?;
+        (opacity < 1.0).then(|| PageFade { background: p.snapshot(area), opacity })
     }
 }
 
@@ -746,14 +620,6 @@ impl Style {
     }
 
     pub(crate) fn moves(self) -> bool { self.motion != MotionStyle::None }
-
-    fn duration(self) -> Duration {
-        match self.motion {
-            MotionStyle::None => Duration::ZERO,
-            MotionStyle::Subtle => Duration::from_millis(160),
-            MotionStyle::Lively => Duration::from_millis(340),
-        }
-    }
 
     pub(crate) fn fade(self) -> Motion {
         if self.high_contrast { Motion::SNAP } else { self.motion.fade() }
@@ -1518,87 +1384,6 @@ pub(crate) mod tests {
         assert_eq!(hover(&mut input, 70.0), Event::PointerMove { x: 70.0, y: 40.0 });
     }
 
-    #[test]
-    fn navigation_ignores_hover_and_wheel_and_a_click_reveals_without_acting() {
-        let light = style("lively", "liftsink", "flat", false);
-        let area = Rect::new(20.0, 20.0, 100.0, 80.0);
-        let point = (30.0, 40.0);
-        let mut nav = Navigation::new("pointer navigation");
-        nav.shown = Some(0);
-        let hover = Event::PointerMove { x: point.0, y: point.1 };
-        let wheel = Event::Wheel { dx: 0.0, dy: -120.0, precise: false };
-        let press = Event::Press { x: point.0, y: point.1, button: Button::Left, clicks: 1 };
-        let release = Event::Release { x: 0.0, y: 0.0, button: Button::Left };
-        assert_eq!(nav.input(&hover, area, point, 1, light), NavigationInput::ClearHover);
-        assert_eq!(nav.input(&wheel, area, point, 1, light), NavigationInput::Ignore);
-        assert_eq!(nav.input(&wheel, area, (0.0, 0.0), 1, light), NavigationInput::Pass);
-        assert_eq!(nav.input(&press, area, point, 1, light), NavigationInput::Reveal { area, swallow: Some(Button::Left) });
-        let mut releases = NavigationReleases::default();
-        releases.swallow(Button::Left);
-        assert!(!releases.filter(&Event::Release { x: point.0, y: point.1, button: Button::Right }));
-        assert!(!releases.filter(&Event::PressLost { button: Button::Left }));
-        assert!(releases.filter(&release), "the matching release is consumed even outside the page");
-        assert!(!releases.filter(&release));
-        releases.swallow(Button::Left);
-        assert!(!releases.filter(&press));
-        assert!(!releases.filter(&release), "a new press owns its own release");
-        assert!(nav.settling);
-    }
-
-    #[test]
-    fn navigation_key_keeps_its_payload_and_the_next_frame_shows_the_page_at_rest() {
-        use mdshared_ui::host::KeyPress;
-        use mdshared_ui::keys::KeyName;
-        let lively = style("lively", "liftsink", "flat", false);
-        let none = style("none", "liftsink", "flat", false);
-        let area = Rect::new(0.0, 0.0, 100.0, 80.0);
-        let pointer = (40.0, 40.0);
-        let key = Event::Key(KeyPress { name: Some(KeyName::Char('a')), mods: Default::default(), text: Some("a".into()), repeat: false });
-        let mut nav = Navigation::new("key navigation");
-        let mut bmp = Bitmap::new(100, 80);
-        let mut gfx = Gfx::new();
-        let mut anim = Animator::new();
-        anim.set_policy(Policy::Always);
-        let clock = ManualClock::new();
-        let mut draw = |nav: &mut Navigation<usize>, page, ms| {
-            clock.set(Duration::from_millis(ms));
-            anim.begin_frame(clock.now());
-            let frame = {
-                let _scope = motion_scope(Some(&mut anim));
-                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-                nav.paint_background(&mut p, area, page, lively, |p| p.fill(area, LIGHT.page));
-                let frame = nav.begin_content(&mut p, area);
-                let stage = match frame {
-                    NavigationFrame::Plain => "rest",
-                    NavigationFrame::Outgoing { .. } => "outgoing",
-                    _ => "other",
-                };
-                nav.finish_content(&mut p, frame);
-                stage
-            };
-            anim.end_frame();
-            frame
-        };
-        assert_eq!(draw(&mut nav, 0, 0), "rest");
-        assert_eq!(nav.input(&key, area, pointer, 1, none), NavigationInput::Pass);
-        assert_eq!(draw(&mut nav, 1, 1), "outgoing");
-        let hover = Event::PointerMove { x: pointer.0, y: pointer.1 };
-        assert_eq!(nav.input(&hover, area, pointer, 1, lively), NavigationInput::ClearHover);
-        let deliver = match nav.input(&key, area, pointer, 1, lively) {
-            NavigationInput::Reveal { area: reveal, swallow: None } if reveal == area => &key,
-            decision => panic!("key must be delivered after revealing the page: {decision:?}"),
-        };
-        assert!(matches!(deliver, Event::Key(k) if k.text.as_deref() == Some("a")));
-        assert_eq!(draw(&mut nav, 1, 2), "rest");
-        assert_eq!(nav.input(&key, area, pointer, 1, lively), NavigationInput::Pass);
-        assert_eq!(nav.input(&hover, area, pointer, 1, lively), NavigationInput::Pass);
-        assert_eq!(draw(&mut nav, 2, 3), "outgoing");
-        let click = Event::Press { x: pointer.0, y: pointer.1, button: Button::Left, clicks: 1 };
-        assert_eq!(nav.input(&click, area, pointer, 2, lively), NavigationInput::Reveal { area, swallow: Some(Button::Left) });
-        assert_eq!(draw(&mut nav, 2, 4), "rest");
-        assert_eq!(nav.input(&click, area, pointer, 2, lively), NavigationInput::Pass);
-    }
-
     /// A fresh animator on each paint makes this check sensitive to entrance travel and opacity.
     pub(crate) fn assert_instant_card<G: std::fmt::Debug + PartialEq>(
         name: &str, (w, h): (u32, u32), mut draw: impl FnMut(&mut Painter, Rect) -> G,
@@ -1635,7 +1420,6 @@ pub(crate) mod tests {
             ("none", false, 0), ("subtle", false, 160), ("lively", false, 340), ("lively", true, 0),
         ] {
             let style = style(choice, "liftsink", "flat", reduced);
-            assert_eq!(style.duration(), Duration::from_millis(duration));
             let clock = ManualClock::new();
             let mut anim = Animator::new();
             anim.set_policy(Policy::Always);
@@ -1707,7 +1491,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn acrylic_switch_keeps_the_outgoing_frame_before_the_background_clear() {
+    fn acrylic_page_fade_starts_with_only_the_new_page_at_rest() {
         use mdshared_ui::frost::{Key, mark};
         let clock = ManualClock::new();
         let mut anim = Animator::new();
@@ -1720,42 +1504,82 @@ pub(crate) mod tests {
         let ground = rgb(0xF0F0F0);
         let window = Rect::new(0.0, 0.0, 320.0, 128.0);
         let area = window.inset(12.0);
-        let mut draw = |at, changed| {
+        let mut draw = |at, changed, animate| {
             clock.set(Duration::from_millis(at));
             anim.begin_frame(clock.now());
             {
                 let _motion = motion_scope(Some(&mut anim));
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                 p.set_frost_key(Some(Key::new(ground, 64)));
-                nav.paint_background(&mut p, area, changed, style, |p| {
-                    p.fill(window, ground);
-                    let rect = p.dev_rect(window);
-                    mark(p.bmp, rect);
-                });
-                let frame = nav.begin_content(&mut p, area);
-                let (label, ink) = if changed { ("New page", rgb(0x0844FF)) } else { ("Outgoing page", rgb(0xFF1218)) };
-                p.text(Face::Semibold, 18.0, 36.0, 56.0, label, ink, 250.0);
-                nav.finish_content(&mut p, frame);
+                p.fill(window, ground);
+                let rect = p.dev_rect(window);
+                mark(p.bmp, rect);
+                let fade = if animate { nav.begin_content(&p, area, changed, style) } else { None };
+                let reference = (!animate).then(|| p.snapshot(area));
+                let (x, label, ink) = if changed {
+                    (143.0, "New page", rgb(0x0844FF))
+                } else {
+                    (36.0, "Previous page", rgb(0xFF1218))
+                };
+                p.text(Face::Semibold, 18.0, x, 56.0, label, ink, 155.0);
+                if let Some(fade) = fade { fade.finish(&mut p); }
+                if let Some(reference) = reference { p.fade(&reference, 0.64); }
             }
-            let _ = anim.end_frame();
-            bmp.clone()
+            (bmp.clone(), anim.end_frame())
         };
-        let before = draw(0, false);
-        let first = draw(1, true);
-        let middle = draw(24, true);
-        let incoming = draw(109, true);
-        let settled = draw(161, true);
-        assert_eq!(first.pixels, before.pixels);
-        assert!(middle.pixels != before.pixels && middle.pixels != settled.pixels);
+        let (before, idle) = draw(0, false, true);
+        assert!(idle.is_none());
+        let (first, running) = draw(1, true, true);
+        assert!(running.is_some());
+        let (middle, running) = draw(41, true, true);
+        assert!(running.is_some());
+        let (settled, idle) = draw(121, true, true);
+        assert!(idle.is_none());
+        let (reference, _) = draw(122, true, false);
+        // The expected frame is only the new text at its final coordinates, over fresh Acrylic.
+        assert_eq!(first.pixels, reference.pixels);
+        assert!(middle.pixels != first.pixels && middle.pixels != settled.pixels);
         save_frame("acrylic-before", &before);
-        // Allow for color fringes from subpixel text rasterization.
-        let has_red = |bmp: &Bitmap| bmp.pixels.chunks_exact(4).any(|px| i16::from(px[2]) - i16::from(px[0]) > 24);
-        let has_blue = |bmp: &Bitmap| bmp.pixels.chunks_exact(4).any(|px| i16::from(px[0]) - i16::from(px[2]) > 24);
-        save_frame("acrylic-outgoing-23ms", &middle);
-        save_frame("acrylic-incoming-108ms", &incoming);
+        save_frame("acrylic-new-first", &first);
+        save_frame("acrylic-new-40ms", &middle);
         save_frame("acrylic-settled", &settled);
-        assert!(has_red(&middle) && !has_blue(&middle), "outgoing color: red {}, blue {}", has_red(&middle), has_blue(&middle));
-        assert!(has_blue(&incoming) && !has_red(&incoming), "incoming color: red {}, blue {}", has_red(&incoming), has_blue(&incoming));
+    }
+
+    #[test]
+    fn page_fade_duration_follows_the_motion_setting() {
+        for (choice, reduced, duration) in [
+            ("subtle", false, 120), ("lively", false, 220), ("none", false, 0), ("lively", true, 0),
+        ] {
+            let style = style(choice, "liftsink", "flat", reduced);
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            style.apply_motion_policy(&mut anim);
+            anim.set_max_step(Duration::from_secs(1));
+            let mut nav = Navigation::new("page fade durations");
+            let mut bmp = Bitmap::new(40, 40);
+            let mut gfx = Gfx::new();
+            let area = Rect::new(0.0, 0.0, 40.0, 40.0);
+            let mut draw = |ms, changed| {
+                clock.set(Duration::from_millis(ms));
+                anim.begin_frame(clock.now());
+                let opacity = {
+                    let _motion = motion_scope(Some(&mut anim));
+                    let p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    nav.begin_content(&p, area, changed, style).map_or(1.0, |fade| fade.opacity)
+                };
+                (opacity, anim.end_frame())
+            };
+            assert_eq!(draw(0, false), (1.0, None));
+            let (first, deadline) = draw(1, true);
+            if duration == 0 {
+                assert_eq!((first, deadline), (1.0, None));
+            } else {
+                assert!((0.6..1.0).contains(&first) && deadline.is_some());
+                let (mid, _) = draw(1 + duration / 2, true);
+                assert!(mid > first && mid < 1.0);
+                assert_eq!(draw(1 + duration, true), (1.0, None));
+            }
+        }
     }
 
     #[test]
@@ -1850,7 +1674,7 @@ pub(crate) mod tests {
                 let _motion = motion_scope(Some(&mut anim));
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                 let style = Style::current();
-                nav.paint_background(&mut p, page, changed, style, |p| p.fill(window, pal.page));
+                p.fill(window, pal.page);
                 style.draw_tabs(&mut p, &pal, Rect::new(24.0, 18.0, 355.0, 42.0),
                     &[Segment::new("Tree View"), Segment::new("Search")],
                     UnderlineState { selected: Some(usize::from(changed)), ..Default::default() }, id.with("tabs"));
@@ -1866,9 +1690,9 @@ pub(crate) mod tests {
                     if changed { TickState::Checked } else { TickState::Unchecked }, check::Tick::new(changed), ChoiceLook::default(), id.with("tick"));
                 p.text(Face::Ui, 13.0, 62.0, row.cy(), "Downloads", pal.text, row.w);
                 card(&mut p, &pal, page, 8.0, pal.field, pal.line);
-                let navigation = nav.begin_content(&mut p, page);
+                let fade = nav.begin_content(&p, page, changed, style);
                 p.text(Face::Semibold, 21.0, 42.0, 214.0, if changed { "Search results" } else { "Tree View" }, pal.text, 300.0);
-                nav.finish_content(&mut p, navigation);
+                if let Some(fade) = fade { fade.finish(&mut p); }
                 if changed {
                     menu.hover = highlight;
                     super::menu(&mut p, &pal, &mut menu, window, id.with("menu"));
@@ -1879,9 +1703,9 @@ pub(crate) mod tests {
         };
         let (before, idle) = draw(0, false, None);
         assert!(idle.is_none());
-        assert!(draw(1, true, None).1.is_some());
+        let (first, running) = draw(1, true, None);
+        assert!(running.is_some());
         let (mid, running) = draw(81, true, None);
-        let (incoming, _) = draw(181, true, None);
         let (after, idle) = draw(341, true, None);
         assert!(running.is_some() && idle.is_none());
         let pixels_in = |bmp: &Bitmap, (x, y, w, h): (usize, usize, usize, usize)| {
@@ -1898,10 +1722,9 @@ pub(crate) mod tests {
             let sampled = pixels_in(&mid, rect);
             assert!(sampled != pixels_in(&before, rect) && sampled != pixels_in(&after, rect), "{widget}");
         }
-        for (name, bmp) in [("controls-before", &before), ("controls-80ms", &mid), ("controls-settled", &after)] {
+        for (name, bmp) in [("controls-before", &before), ("controls-page-first", &first), ("controls-80ms", &mid), ("controls-settled", &after)] {
             save_frame(name, bmp);
         }
-        save_frame("controls-page-incoming-180ms", &incoming);
         assert!(draw(350, true, Some(1)).1.is_some());
         let (hover_mid, _) = draw(430, true, Some(1));
         let (hover_end, idle) = draw(690, true, Some(1));

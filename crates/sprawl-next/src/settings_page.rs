@@ -28,7 +28,6 @@ use std::collections::HashMap;
 
 use crate::theme_style::button::{self, Kind};
 use crate::theme_style::field::{self, FramedField};
-use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use std::time::Instant;
@@ -769,7 +768,7 @@ impl SettingsPage {
     /// Draws the page in `area` (the window under its title row).
     #[cfg(test)]
     pub fn draw(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
-        self.draw_animated(p, area, caret_on, None, |_| {});
+        self.draw_animated(p, area, caret_on, None);
     }
 
     pub(crate) fn theme_style(&self) -> crate::theme_style::Style {
@@ -824,38 +823,7 @@ impl SettingsPage {
         crate::within(Rect::new(head.x, head.y, head.w, body.bottom() - head.y), area)
     }
 
-    pub(crate) fn navigation_input<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event, area: Rect,
-        pointer: (f32, f32),
-    ) -> crate::theme_style::NavigationInput {
-        use crate::theme_style::NavigationInput;
-        let (_, head, body, _, _) = Self::lay(area);
-        let theme = self.navigation_style(self.theme_style());
-        let group = match self.shown {
-            Shown::One(g) => Some(self.built[self.sec].as_ref().map_or(g, |b| self.group.min(b.headings.len().saturating_sub(1)))),
-            _ => self.one_group(),
-        };
-        let destination = (self.sec, group);
-        let awaiting = self.navigation.awaiting_page(destination);
-        let input = self.navigation.input(event, Self::navigation_rect(area, head, body), pointer, destination, theme);
-        if input == NavigationInput::ClearHover {
-            self.pointer = pointer;
-        }
-        if awaiting && matches!(input, NavigationInput::Reveal { swallow: None, .. }) {
-            // A key can arrive before the first frame, before the new form has been built.
-            let scale = cx.scale();
-            if let Some(gfx) = cx.gfx() {
-                let _theme = theme.scope();
-                let pal = self.palette();
-                let mut scratch = Bitmap::new(1, 1);
-                self.layout_content(&mut Painter::new(&mut scratch, gfx, scale), &pal, body);
-            }
-        }
-        input
-    }
-
-    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>,
-        background: impl FnOnce(&mut Painter),
-    ) {
+    pub(crate) fn draw_animated(&mut self, p: &mut Painter, area: Rect, caret_on: bool, anim: Option<&mut mdshared_ui::anim::Animator>) {
         let (pal, ink) = self.colors();
         let theme = self.theme_style();
         let _theme = theme.scope();
@@ -869,9 +837,9 @@ impl SettingsPage {
         let section = Self::navigation_rect(area, head, body);
         self.each_shown(|b| b.prepare_dropdown(p));
         let navigation_theme = self.navigation_style(theme);
-        self.navigation.paint_background(p, section, (sec, self.one_group()), navigation_theme, background);
         if p.frost_key().is_none() { p.fill(area, pal.page); }
-        let navigation = self.navigation.begin_content(p, section);
+        let shown = (sec, self.one_group());
+        let fade = self.navigation.begin_content(p, section, shown, navigation_theme);
         self.draw_head(p, &pal, &ink, head);
         match self.shown {
             Shown::All => self.built[sec].as_mut().expect("built").draw_animated(p, &pal, body, caret_on, mdshared_ui::anim::Id::new(("Settings", sec))),
@@ -888,7 +856,7 @@ impl SettingsPage {
                 }
             }
         }
-        self.navigation.finish_content(p, navigation);
+        if let Some(fade) = fade { fade.finish(p); }
         self.draw_foot(p, &pal, foot, main);
         // the rail over its own ground, after the groups: its popups hang over them
         if p.frost_key().is_none() { p.fill(rail, pal.page); }
@@ -2478,7 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_heading_fades_with_its_section() {
+    fn settings_heading_shows_the_new_section_on_its_first_frame() {
         use mdshared_ui::anim::{Animator, Clock, ManualClock};
         use std::time::Duration;
 
@@ -2497,25 +2465,82 @@ mod tests {
             clock.set(Duration::from_millis(ms));
             anim.begin_frame(clock.now());
             let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
-            r.page.draw_animated(&mut p, area, false, Some(&mut anim), |_| {});
-            let heading = p.snapshot(head);
+            r.page.draw_animated(&mut p, area, false, Some(&mut anim));
             anim.end_frame();
             if let Some(dir) = std::env::var_os("SPRAWL_THEME_FRAME_DIR") {
                 bmp.write_png(&std::path::PathBuf::from(dir).join(name)).unwrap();
             }
-            heading
+            bmp.clone()
         };
         r.page.open(crate::settings_host::section_index(Sec::Theme));
         let theme = draw(&mut r, 0, "settings-theme-before.png");
         r.page.open(crate::settings_host::section_index(Sec::Scanning));
         let first = draw(&mut r, 1, "settings-scanning-first.png");
-        let outgoing = draw(&mut r, 45, "settings-theme-outgoing-44ms.png");
-        let incoming = draw(&mut r, 170, "settings-scanning-incoming-169ms.png");
-        let scanning = draw(&mut r, 341, "settings-scanning-settled.png");
-        assert_eq!(first, theme);
-        assert_ne!(scanning, theme);
-        assert!(outgoing != theme && outgoing != scanning);
-        assert!(incoming != theme && incoming != scanning && incoming != outgoing);
+        let middle = draw(&mut r, 61, "settings-scanning-60ms.png");
+        let scanning = draw(&mut r, 221, "settings-scanning-settled.png");
+        let [red, green, blue] = r.page.palette().page;
+        let ground = [blue, green, red];
+        let mut changed = 0;
+        for y in head.y as usize..head.bottom() as usize {
+            for x in head.x as usize..head.right() as usize {
+                let at = (y * first.width as usize + x) * 4;
+                for (channel, bg) in ground.into_iter().enumerate() {
+                    let i = at + channel;
+                    let target = f32::from(scanning.pixels[i]);
+                    let expected = f32::from(bg) + (target - f32::from(bg)) * 0.64;
+                    assert!((f32::from(first.pixels[i]) - expected).abs() <= 2.0, "heading pixel {x},{y}");
+                    changed += usize::from(first.pixels[i] != theme.pixels[i]);
+                }
+            }
+        }
+        assert!(changed > 0);
+        assert!(middle.pixels != first.pixels && middle.pixels != scanning.pixels);
+    }
+
+    #[test]
+    fn settings_remove_accepts_click_and_enter_on_the_first_frame_of_a_switch() {
+        use crate::tabs::KeepEdit;
+        use mdshared_ui::anim::{Animator, Clock, ManualClock};
+        use std::time::Duration;
+
+        let run = |motion, keyboard| {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            assert!(r.page.draft.pick_look("motion", motion));
+            let clock = ManualClock::new();
+            let mut anim = Animator::new();
+            r.page.theme_style().apply_motion_policy(&mut anim);
+            let mut bmp = mdshared_text::Bitmap::new(1360, 860);
+            let area = r.area();
+            let path = "D:\\Photos";
+            for (ms, sec) in [(0, Sec::Cleaning), (1, Sec::Scanning), (2, Sec::Cleaning)] {
+                r.page.open(crate::settings_host::section_index(sec));
+                clock.set(Duration::from_millis(ms));
+                anim.begin_frame(clock.now());
+                let mut p = Painter::new(&mut bmp, &mut r.gfx, 1.0);
+                r.page.draw_animated(&mut p, area, false, Some(&mut anim));
+                anim.end_frame();
+                if ms == 0 && keyboard {
+                    let focused = r.page.find_shown(|b| {
+                        let id = b.slots.iter().position(|s| *s == Slot::KeepItem(path.into()))? as u32 + 1;
+                        b.form.focus_row(id);
+                        Some(())
+                    });
+                    assert!(focused.is_some());
+                }
+            }
+            let at = keep_remove_button(&mut r.page, path).expect("Remove is on the first frame");
+            let outcome = if keyboard {
+                r.page.key_press(&mdshared_ui::host::KeyPress { name: Some(KeyName::Enter),
+                    mods: Mods::default(), text: None, repeat: false })
+            } else {
+                press_at(&mut r, at, 1)
+            };
+            assert_eq!(outcome, Outcome::Keep(KeepEdit::Remove(path.into())));
+            at
+        };
+        for keyboard in [false, true] {
+            assert_eq!(run(1, keyboard), run(2, keyboard), "Lively and None use the same hit rectangle");
+        }
     }
 
     /// History on disk's row as the form has it: the button's words (empty while a worker runs:
