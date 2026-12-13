@@ -17,3 +17,5 @@ serde_json = "1"
 # this tool writes (src/accept_tests.rs)
 sprawl-shell = { path = "../sprawl-shell" }
 sprawl-core = { path = "../sprawl-core" }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full"] }

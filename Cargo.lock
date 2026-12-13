@@ -2762,10 +2762,12 @@ version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
+ "proc-macro2",
  "serde_json",
  "sprawl-core",
  "sprawl-install",
  "sprawl-shell",
+ "syn 2.0.119",
 ]
 
 [[package]]
