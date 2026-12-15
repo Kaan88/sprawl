@@ -23,15 +23,7 @@ env:
 
 jobs:
   windows:
-    runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
-          github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
-          ((github.ref_type == 'branch' &&
-             (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
-            (github.event_name == 'pull_request' &&
-             github.event.pull_request.head.repo.full_name == github.repository &&
-             github.event.pull_request.user.login == 'Kaan88')) &&
-          fromJSON('["self-hosted","kweb-vm","windows"]') || 'windows-latest' }}
+    runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
