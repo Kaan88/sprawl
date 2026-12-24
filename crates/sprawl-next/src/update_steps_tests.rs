@@ -134,6 +134,9 @@ fn says(n: &Next) -> String {
 
 #[test]
 fn both_asset_download_workers_recheck_saved_work_offline_at_each_request() {
+    if !not_elevated() {
+        return;
+    }
     for setup in [false, true] {
         let (dir, _cleanup) = copy_in_temp("offline-asset-redirect");
         let path = dir.join("Sprawl/settings.ini");
