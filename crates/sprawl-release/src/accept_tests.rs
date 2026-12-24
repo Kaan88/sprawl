@@ -34,7 +34,7 @@ use sprawl_install::{setup_name, FileEntry, Manifest, FILES, MANIFEST, REPO, SIG
 use sprawl_shell::update_apply;
 use sprawl_shell::update_logic::{offer, Avail};
 
-use super::{check, clear, entry, hex, notes_for_file, one_line, publish_checks, put_in_place, release_assets, release_check, release_create_args, remove_stage, staging, write_manifest, COMMIT, HUB_SILENT, HUB_TXT, NOTES_FILE, UNINSTALL_KEY};
+use super::{check, clear, entry, hex, notes_for_file, publish_checks, put_in_place, release_assets, release_create_args, remove_stage, staging, write_manifest, COMMIT, NOTES_FILE};
 
 /// The release version: the workspace's, which `build` reads from Cargo.toml.
 const V: &str = env!("CARGO_PKG_VERSION");
@@ -76,25 +76,12 @@ fn coverage_lost(what: &str) {
     eprintln!("\n*** COVERAGE SKIPPED (this process is elevated): {what}. Run it unelevated to check it. ***\n");
 }
 
-/// The CHANGELOG section of a release made in a test, and what `build` makes of it: notes.md
-/// and Hub's one line.
+/// The CHANGELOG section of a release made in a test, and the notes.md `build`
+/// makes of it.
 const SECTION: &str = "- notes";
 
-fn made() -> (String, String) {
-    (notes_for_file(SECTION), one_line(SECTION))
-}
-
-/// hub.txt as tools/write-hub-txt.ps1 writes it for this release (`hub_txt_is_written_by_the_real_script`
-/// checks the script's own output against the same rules).
-fn hub_text(v: &str, setup: &FileEntry, line: &str) -> String {
-    let p = "windows-x86_64";
-    format!(
-        "hub: 1\napp: sprawl\nversion: {v}\ndate: 2026-12-11\nnotes: {line}\nnotes.file: {NOTES_FILE}\n{p}.kind: setup\n{p}.exe: {}\n{p}.uninstall: {UNINSTALL_KEY}\n{p}.setup: {n}\n{p}.setup.url: https://github.com/{REPO}/releases/download/v{v}/{n}\n{p}.setup.sha256: {}\n{p}.setup.size: {}\n{p}.setup.silent: {HUB_SILENT}\n{p}.setup.scope: machine\n",
-        check::PROGRAM,
-        setup.sha256,
-        setup.size,
-        n = setup.name
-    )
+fn made() -> String {
+    notes_for_file(SECTION)
 }
 
 /// A release folder as `build` makes it, through its own `entry` and `write_manifest`, with
@@ -112,9 +99,7 @@ fn release_folder_with(dir: &Path, program: &[u8], dll: &[u8]) -> PathBuf {
     let setup = out.join(setup_name(V));
     std::fs::write(&setup, content(&setup_name(V))).unwrap();
     write_manifest(&out, V, files, &setup, &test_key(), &test_keys()).unwrap();
-    let (notes, line) = made();
-    std::fs::write(out.join(NOTES_FILE), notes).unwrap();
-    std::fs::write(out.join(HUB_TXT), hub_text(V, &entry(&setup_name(V), &content(&setup_name(V))), &line)).unwrap();
+    std::fs::write(out.join(NOTES_FILE), made()).unwrap();
     out
 }
 
@@ -388,31 +373,11 @@ fn publish_checks_the_files_it_uploads_again() {
     assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "a Setup changed since the build");
     std::fs::write(out.join(setup_name(V)), content(&setup_name(V))).unwrap();
     assert!(publish_checks(&out, V, &test_keys(), &made()).is_ok());
-    // a hub.txt from another build, or that doesn't match this one, and notes that aren't
-    // CHANGELOG.md's section as build makes it
-    let good = std::fs::read_to_string(out.join(HUB_TXT)).unwrap();
-    let setup = entry(&setup_name(V), &content(&setup_name(V)));
-    for (what, hub) in [
-        ("an older release's", hub_text("1.0.16", &FileEntry { name: setup_name("1.0.16"), ..setup.clone() }, &made().1)),
-        ("another Setup's hash", good.replace(&setup.sha256, &"0".repeat(64))),
-        ("an uppercase hash", good.replace(&setup.sha256, &setup.sha256.to_ascii_uppercase())),
-        ("another size", good.replace(&format!("size: {}", setup.size), &format!("size: {}", setup.size + 1))),
-        ("a per-user scope", good.replace("scope: machine", "scope: user")),
-        ("other silent arguments", good.replace(HUB_SILENT, "/SILENT")),
-        ("another notes line", good.replace("notes: notes", "notes: old notes")),
-        ("an extra file", format!("{good}windows-x86_64.file: sprawl.exe\n")),
-        ("no date", good.lines().filter(|l| !l.starts_with("date:")).map(|l| format!("{l}\n")).collect()),
-    ] {
-        std::fs::write(out.join(HUB_TXT), &hub).unwrap();
-        assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "hub.txt with {what} taken");
-    }
-    std::fs::write(out.join(HUB_TXT), &good).unwrap();
-    assert!(publish_checks(&out, V, &test_keys(), &made()).is_ok());
+    // notes that aren't CHANGELOG.md's section as build makes it
     std::fs::write(out.join(NOTES_FILE), "- other notes").unwrap();
     assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains(NOTES_FILE), "notes.md not this build's");
-    std::fs::write(out.join(NOTES_FILE), made().0).unwrap();
-    std::fs::remove_file(out.join(HUB_TXT)).unwrap();
-    assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "hub.txt gone");
+    std::fs::remove_file(out.join(NOTES_FILE)).unwrap();
+    assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "notes.md gone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -500,8 +465,8 @@ fn the_built_release_is_taken_by_1_0_16s_updater() {
     // the notes as build makes them from this tree's CHANGELOG.md
     let log = std::fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
     let section = super::section(&log, V);
-    let notes = (notes_for_file(&section), one_line(&section));
-    let m = check::verify_release(&out, V, &sprawl_install::PUBLIC_KEYS, &release_assets(&out, V), &release_check(&notes)).unwrap();
+    let notes = notes_for_file(&section);
+    let m = check::verify_release(&out, V, &sprawl_install::PUBLIC_KEYS, &release_assets(&out, V), &notes).unwrap();
     check::check_bootstrap(&std::fs::read(out.join(check::BOOTSTRAP)).unwrap()).unwrap();
     check::check_program(&std::fs::read(out.join(check::PROGRAM)).unwrap(), V).unwrap();
     assert!(out.join(COMMIT).is_file());

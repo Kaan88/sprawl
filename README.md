@@ -179,7 +179,7 @@ docs/               plans, audits, the uninstaller hand-off, screenshots
 1. Once per machine: `tools\setup.ps1` (the bootstrap DLL every release ships comes from
    `sdk\`), Inno Setup 6, and the signing key (below).
 2. Raise `version` in `Cargo.toml` (`[workspace.package]`) and add a `## <version> — <date>`
-   section to `CHANGELOG.md`; its first line is the one-line note Hub shows. Commit and push:
+   section to `CHANGELOG.md`. Commit and push:
    `build` and `publish` both want a clean tree.
 3. Build the release tool on its own and run its tests, then let it build, check the result,
    and publish, from a shell without administrator rights:
@@ -198,19 +198,15 @@ taken from `sdk\` (run `tools\setup.ps1` first) and checked to be the file 1.0.1
 updater's swap and recovery copy expect it beside `sprawl.exe`, though 2.0 doesn't load it. Last,
 `build` checks the release folder by the rules of 1.0.16's updater, which users of 1.0.16 run to
 get 2.0: the signed list, `sprawl.exe` by that exact name, lowercase SHA-256 hashes, the Setup
-entry, the size limits; and that notes.md and hub.txt are this release's. `publish` checks all of
+entry, the size limits; and that notes.md is this release's. `publish` checks all of
 it again, then creates the release with `--latest`, not as a draft or a prerelease: the latest
 release is the only one 1.0.16 looks at.
 
 `build` first runs `crates/sprawl-core/tests/speed_guard.rs`: Sprawl's folder inventory against a
 plain listing of deep disposable folders. A slowdown like 1.0's (27x there) stops the release.
 
-`build` also writes `hub.txt` beside the rest (through `tools/write-hub-txt.ps1`, a copy of the
-one in the Hub launcher's repository), and `publish` uploads it: it is how Hub finds, checks and
-updates Sprawl. It lists Setup only, run silently for all users, and names `notes.md` (the full
-CHANGELOG section of the version, at most 64 KiB) as its `notes.file`: Hub's release-notes page
-fetches it. `notes.md` is a release asset too, and the text of the GitHub release. The script runs
-in Windows PowerShell 5.1 or PowerShell 7, whichever is there.
+`build` also writes `notes.md`, the full CHANGELOG section of the version (at most 64 KiB):
+`publish` makes it the text of the GitHub release.
 
 The signing key is `%USERPROFILE%\.sprawl-release\signing.key`, made once with
 `sprawl-release keygen`. It never goes in the repository. Its public half is `PUBLIC_KEY` in

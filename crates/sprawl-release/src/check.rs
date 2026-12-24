@@ -255,25 +255,12 @@ pub fn accepted(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf]) -> R
     Ok(m)
 }
 
-/// What the release's text files must say, besides what 1.0.16 checks: notes.md as `build`
-/// makes it from CHANGELOG.md's section, and what the release tool hands the hub.txt script.
-pub struct Expected<'a> {
-    /// notes.md, exactly (`notes_for_file` of the section).
-    pub notes_md: &'a str,
-    /// Hub's one line (`one_line` of the section), before the script's clean-up.
-    pub hub_line: &'a str,
-    pub notes_file: &'a str,
-    pub hub_silent: &'a str,
-    pub hub_txt: &'a str,
-    pub exe: &'a str,
-    pub uninstall: &'a str,
-}
-
-/// Everything about the release in `out` that `publish` uploads (`assets`) and 1.0.16, Setup and
-/// Hub rely on, checked on the files themselves: [`accepted`], every asset there, each of
-/// `FILES` the port's program at `v` or the DLL 1.0.16 shipped, notes.md as `build` makes it,
-/// and hub.txt ([`check_hub`]). `build` runs it last and `publish` again just before the upload.
-pub fn verify_release(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf], expected: &Expected<'_>) -> Result<Manifest, String> {
+/// Everything about the release in `out` that `publish` uploads (`assets`) and 1.0.16 and Setup
+/// rely on, checked on the files themselves: [`accepted`], every asset there, each of `FILES`
+/// the port's program at `v` or the DLL 1.0.16 shipped, and notes.md exactly `notes`, as `build`
+/// makes it from CHANGELOG.md's section. `build` runs it last and `publish` again just before
+/// the upload.
+pub fn verify_release(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf], notes: &str) -> Result<Manifest, String> {
     if let Some(missing) = assets.iter().find(|p| !p.is_file()) {
         return Err(format!("{} is not there", missing.display()));
     }
@@ -282,87 +269,11 @@ pub fn verify_release(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf]
         let bytes = std::fs::read(out.join(name)).map_err(|e| format!("{name}: {e}"))?;
         check_file(name, &bytes, v)?;
     }
-    let notes = std::fs::read(out.join(expected.notes_file)).map_err(|e| format!("{}: {e}", expected.notes_file))?;
-    if notes != expected.notes_md.as_bytes() {
-        return Err(format!("{} is not CHANGELOG.md's section for {v} as this build makes it", expected.notes_file));
+    let written = std::fs::read(out.join(crate::NOTES_FILE)).map_err(|e| format!("{}: {e}", crate::NOTES_FILE))?;
+    if written != notes.as_bytes() {
+        return Err(format!("{} is not CHANGELOG.md's section for {v} as this build makes it", crate::NOTES_FILE));
     }
-    let setup = m.setup.clone().ok_or("no Setup entry")?;
-    let hub = std::fs::read_to_string(out.join(expected.hub_txt)).map_err(|e| format!("{}: {e}", expected.hub_txt))?;
-    check_hub(&hub, v, &setup, expected).map_err(|e| format!("{}: {e}", expected.hub_txt))?;
     Ok(m)
-}
-
-/// The notes line as tools/write-hub-txt.ps1 writes it: runs of control characters become one
-/// space, then the ends are trimmed.
-fn hub_notes(line: &str) -> String {
-    let mut out = String::new();
-    let mut in_run = false;
-    for c in line.chars() {
-        if c.is_control() {
-            if !in_run {
-                out.push(' ');
-            }
-            in_run = true;
-        } else {
-            out.push(c);
-            in_run = false;
-        }
-    }
-    out.trim().to_string()
-}
-
-/// hub.txt, read line by line (`key: value`, tools/write-hub-txt.ps1), against release `v` and its
-/// Setup's entry `setup` (its name, lowercase SHA-256 and size, as the script computes them from
-/// the same file): every key the script writes for this release, with these values, and no
-/// other key. `date` may be any day.
-pub fn check_hub(text: &str, v: &str, setup: &sprawl_install::FileEntry, e: &Expected<'_>) -> Result<(), String> {
-    const P: &str = "windows-x86_64";
-    let url = format!("https://github.com/{}/releases/download/v{v}/{}", sprawl_install::REPO, setup.name);
-    let want: Vec<(String, String)> = [
-        ("hub".to_string(), "1".to_string()),
-        ("app".into(), "sprawl".into()),
-        ("version".into(), v.to_string()),
-        ("notes".into(), hub_notes(e.hub_line)),
-        ("notes.file".into(), e.notes_file.to_string()),
-        (format!("{P}.kind"), "setup".into()),
-        (format!("{P}.exe"), e.exe.to_string()),
-        (format!("{P}.uninstall"), e.uninstall.to_string()),
-        (format!("{P}.setup"), setup.name.clone()),
-        (format!("{P}.setup.url"), url),
-        (format!("{P}.setup.sha256"), setup.sha256.clone()),
-        (format!("{P}.setup.size"), setup.size.to_string()),
-        (format!("{P}.setup.silent"), e.hub_silent.to_string()),
-        (format!("{P}.setup.scope"), "machine".into()),
-    ]
-    .into_iter()
-    .collect();
-    let mut seen: Vec<String> = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let (k, val) = line.split_once(": ").ok_or(format!("a line that isn't `key: value`: {line:?}"))?;
-        if seen.iter().any(|s| s == k) {
-            return Err(format!("{k} is there twice"));
-        }
-        seen.push(k.to_string());
-        if k == "date" {
-            let d = val.as_bytes();
-            if !(d.len() == 10 && d[4] == b'-' && d[7] == b'-' && val.chars().filter(|c| c.is_ascii_digit()).count() == 8) {
-                return Err(format!("date {val:?} is not YYYY-MM-DD"));
-            }
-            continue;
-        }
-        match want.iter().find(|(wk, _)| wk == k) {
-            Some((_, wv)) if wv == val => {}
-            Some((_, wv)) => return Err(format!("{k} says {val:?}, not {wv:?}")),
-            None => return Err(format!("{k} is not something this release has")),
-        }
-    }
-    if let Some((k, _)) = want.iter().find(|(k, _)| !seen.contains(k)) {
-        return Err(format!("{k} is missing"));
-    }
-    if !seen.iter().any(|k| k == "date") {
-        return Err("date is missing".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

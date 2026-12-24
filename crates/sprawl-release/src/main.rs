@@ -121,58 +121,7 @@ fn try_run(cmd: &mut Command) -> Result<(), String> {
     if ok { Ok(()) } else { Err(format!("failed: {what}")) }
 }
 
-/// The one line of the notes Hub shows beside the version: the first line of the CHANGELOG
-/// section that has text in it, without a list marker, a heading or emphasis marks. At most 300
-/// characters and 400 bytes (Hub's parser counts bytes), cut at a word with "..." when longer.
-fn one_line(notes: &str) -> String {
-    const FALLBACK: &str = "A new version of Sprawl.";
-    let clean = |l: &str| l.trim_start_matches(['-', '*', '+']).trim().replace(['*', '`'], "").trim().to_string();
-    let line = notes.lines().map(str::trim).filter(|l| !l.starts_with('#')).map(clean).find(|l| l.chars().any(char::is_alphanumeric)).unwrap_or_else(|| FALLBACK.to_string());
-    if line.chars().count() <= 300 && line.len() <= 400 {
-        return line;
-    }
-    // room for the three dots
-    let mut cut = String::new();
-    for c in line.chars() {
-        if cut.chars().count() >= 297 || cut.len() + c.len_utf8() > 397 {
-            break;
-        }
-        cut.push(c);
-    }
-    if let Some(i) = cut.rfind(' ').filter(|&i| i > cut.len() / 2) {
-        cut.truncate(i);
-    }
-    format!("{}...", cut.trim_end())
-}
-
-/// The files list `tools/write-hub-txt.ps1` is given (`-FilesJson`): Sprawl is a setup only, run
-/// silently for all users, because Hub is not elevated and cannot write to Program Files. A JSON
-/// file, so no quoting crosses a command line.
-fn hub_files_json(setup: &Path) -> String {
-    let name = setup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    serde_json::json!([{ "Name": name, "Path": setup.display().to_string(), "Role": "setup", "Silent": HUB_SILENT, "Scope": "machine" }]).to_string()
-}
-
-/// The silent arguments Hub runs Setup with; no restart of Sprawl (Hub starts nothing itself).
-const HUB_SILENT: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
-
-/// The PowerShell programs `tools/write-hub-txt.ps1` runs in: Windows PowerShell 5.1 (which every
-/// Windows has) first, PowerShell 7 if that is all there is. The script works in both.
-const POWERSHELLS: [&str; 2] = ["powershell", "pwsh"];
-
-/// Whether `shell` can be started.
-fn have_shell(shell: &str) -> bool {
-    Command::new(shell).args(["-NoProfile", "-Command", "exit 0"]).status().is_ok_and(|s| s.success())
-}
-
-/// The first of `POWERSHELLS` that starts. `build` asks first, so a missing one is found before
-/// the slow work and not after it.
-fn find_shell() -> Option<&'static str> {
-    POWERSHELLS.into_iter().find(|s| have_shell(s))
-}
-
-/// The most of the release notes sent as `notes.md` (Hub reads at most 64 KiB of the file
-/// `notes.file` names, and shows what it can read).
+/// The most of the release notes put in `notes.md`, the text of the GitHub release.
 const NOTES_MAX: usize = 64 * 1024;
 
 /// The notes as they go in `notes.md`: the CHANGELOG section as it is, or cut at a line end under
@@ -192,36 +141,13 @@ fn notes_for_file(notes: &str) -> String {
     format!("{}{MORE}", head.trim_end())
 }
 
-/// Writes `hub.txt` into `out`, through the PowerShell script every app of the family shares
-/// (run by `shell`, one of `POWERSHELLS`). `notes_file` is the name of the full notes among the
-/// release's files (`notes.file` in hub.txt). The script refuses anything Hub's parser would
-/// refuse, so a bad release stops here. `Err` names what failed; the list file is removed either
-/// way. `-ExecutionPolicy Bypass` is for this one process: a machine policy of AllSigned would
-/// otherwise refuse the unsigned copy of the script.
-fn write_hub_txt(shell: &str, script: &Path, out: &Path, v: &str, notes: &str, notes_file: &str, setup: &Path) -> Result<(), String> {
-    let list = out.join("hub-files.json");
-    std::fs::write(&list, hub_files_json(setup)).map_err(|e| format!("hub.txt: {e}"))?;
-    let mut cmd = Command::new(shell);
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script);
-    cmd.args(["-App", "sprawl", "-Repo", "sprawl", "-Version", v, "-Notes", notes, "-NotesFile", notes_file, "-Kind", "setup", "-Exe", check::PROGRAM, "-Uninstall", UNINSTALL_KEY, "-FilesJson"]);
-    cmd.arg(&list).arg("-Out").arg(out.join(HUB_TXT));
-    let ok = cmd.status().is_ok_and(|s| s.success());
-    // the list was only an input
-    let _ = std::fs::remove_file(&list);
-    if ok { Ok(()) } else { Err(format!("hub.txt could not be written by tools/write-hub-txt.ps1 (its message is above; run by `{shell}`)")) }
-}
-
-/// The file Hub reads from the release.
-const HUB_TXT: &str = "hub.txt";
-
-/// The full release notes, a release asset Hub's release-notes page fetches (named in hub.txt as
-/// `notes.file`, so a plain name: letters, digits and `. _ -`). It is also the GitHub release text.
+/// The full release notes: the text of the GitHub release (`gh release create --notes-file`).
 const NOTES_FILE: &str = "notes.md";
 
 /// The files `publish` uploads, from the release folder `out`.
 fn release_assets(out: &Path, v: &str) -> Vec<PathBuf> {
     let mut assets: Vec<PathBuf> = FILES.iter().map(|n| out.join(n)).collect();
-    assets.extend([out.join(format!("Sprawl-Setup-{v}.exe")), out.join(MANIFEST), out.join(SIGNATURE), out.join(HUB_TXT), out.join(NOTES_FILE)]);
+    assets.extend([out.join(format!("Sprawl-Setup-{v}.exe")), out.join(MANIFEST), out.join(SIGNATURE)]);
     assets
 }
 
@@ -355,11 +281,9 @@ fn remove_stage(stage: &Path) -> Option<String> {
     }
 }
 
-/// The notes.md `build` makes for version `v` from CHANGELOG.md's section, and the one line Hub
-/// shows from it.
-fn release_notes(v: &str) -> (String, String) {
-    let section = notes(v);
-    (notes_for_file(&section), one_line(&section))
+/// The notes.md `build` makes for version `v` from CHANGELOG.md's section.
+fn release_notes(v: &str) -> String {
+    notes_for_file(&notes(v))
 }
 
 /// What `gh release create` is run with: the tag on the commit that was built, the notes, the
@@ -374,29 +298,17 @@ fn release_create_args(tag: &str, built: &str, v: &str, notes: &Path, assets: &[
 
 /// What `publish` uploads from `out`, once [`check::verify_release`] has checked those very
 /// files again: a folder changed or damaged since `build` is refused.
-fn publish_checks(out: &Path, v: &str, keys: &[[u8; 32]], notes: &(String, String)) -> Result<Vec<PathBuf>, String> {
+fn publish_checks(out: &Path, v: &str, keys: &[[u8; 32]], notes: &str) -> Result<Vec<PathBuf>, String> {
     if !out.join(SIGNATURE).exists() {
         return Err(format!("{} is not built; run `build` first", out.display()));
-    }
-    if !out.join(HUB_TXT).exists() {
-        return Err(format!("{} has no {HUB_TXT} (built before Hub support); run `build` again", out.display()));
     }
     if !out.join(NOTES_FILE).exists() {
         return Err(format!("{} has no {NOTES_FILE}; run `build` again", out.display()));
     }
     let assets = release_assets(out, v);
-    check::verify_release(out, v, keys, &assets, &release_check(notes)).map_err(|e| format!("{} can't be published: {e}; run `build` again", out.display()))?;
+    check::verify_release(out, v, keys, &assets, notes).map_err(|e| format!("{} can't be published: {e}; run `build` again", out.display()))?;
     Ok(assets)
 }
-
-/// What `check::verify_release` compares notes.md and hub.txt with: the notes (notes.md, Hub's
-/// one line) and what this tool hands the hub.txt script.
-fn release_check(notes: &(String, String)) -> check::Expected<'_> {
-    check::Expected { notes_md: &notes.0, hub_line: &notes.1, notes_file: NOTES_FILE, hub_silent: HUB_SILENT, hub_txt: HUB_TXT, exe: check::PROGRAM, uninstall: UNINSTALL_KEY }
-}
-
-/// The Apps entry Setup makes (`AppId=Sprawl`), which Hub uninstalls by.
-const UNINSTALL_KEY: &str = "Sprawl_is1";
 
 /// The manifest's entry for a file of `bytes`: its size and lowercase SHA-256.
 fn entry(name: &str, bytes: &[u8]) -> FileEntry {
@@ -427,7 +339,6 @@ fn build() {
     let out = dist(&v);
     clear(&out).unwrap_or_else(|e| fail(e));
     let notes = notes(&v);
-    let shell = find_shell().unwrap_or_else(|| fail("PowerShell (`powershell` or `pwsh`) is not available: it writes hub.txt (tools/write-hub-txt.ps1)"));
     // the release is tied to one commit: it is recorded here and checked again at publish
     require_clean_tree("building");
     let commit = head_commit();
@@ -496,13 +407,11 @@ fn build() {
         bail(&stage, format!("Inno Setup didn't make {}", setup.display()));
     }
     write_manifest(&stage, &v, files, &setup, &key, &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| bail(&stage, e));
-    // hub.txt: what the Hub launcher reads to find this release (tools/write-hub-txt.ps1)
-    // the full notes go first: hub.txt names them, and they are uploaded with it
-    std::fs::write(stage.join(NOTES_FILE), notes_for_file(&notes)).unwrap_or_else(|e| bail(&stage, e));
-    write_hub_txt(shell, &Path::new("tools").join("write-hub-txt.ps1"), &stage, &v, &one_line(&notes), NOTES_FILE, &setup).unwrap_or_else(|e| bail(&stage, e));
+    // the text of the GitHub release
+    let made = notes_for_file(&notes);
+    std::fs::write(stage.join(NOTES_FILE), &made).unwrap_or_else(|e| bail(&stage, e));
     // last: the whole folder, as 1.0.16's updater will take it from the release, and every file
-    let made = (notes_for_file(&notes), one_line(&notes));
-    check::verify_release(&stage, &v, &sprawl_install::PUBLIC_KEYS, &release_assets(&stage, &v), &release_check(&made)).unwrap_or_else(|e| bail(&stage, format!("this release can't go out: {e}")));
+    check::verify_release(&stage, &v, &sprawl_install::PUBLIC_KEYS, &release_assets(&stage, &v), &made).unwrap_or_else(|e| bail(&stage, format!("this release can't go out: {e}")));
     std::fs::write(stage.join(COMMIT), &commit).unwrap_or_else(|e| bail(&stage, e));
     put_in_place(&stage, &out).unwrap_or_else(|e| bail(&stage, e));
     // a copy next to the builds, for trying it out
@@ -581,98 +490,16 @@ mod tests {
     }
 
     #[test]
-    fn this_version_has_its_changelog_section_and_a_one_line_summary() {
+    fn this_version_has_its_changelog_section() {
         let v = env!("CARGO_PKG_VERSION");
         let log = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("CHANGELOG.md")).unwrap();
         let notes = section(&log, v);
         assert!(!notes.is_empty(), "CHANGELOG.md has no `## {v}` section");
         assert!(!notes.contains("\n## "), "the section stops at the next version");
-        // Hub's line: the section's first line, whole (not cut), and a sentence
-        let line = one_line(&notes);
-        assert_eq!(line, notes.lines().next().unwrap().trim());
-        assert!(line.ends_with('.') && !line.ends_with("..."), "{line}");
         assert!(notes_for_file(&notes) == notes, "the notes fit notes.md whole");
         // the heading's own forms
         assert_eq!(section("## [1.2.3] — 2026-01-01\n\n- a\n## 1.2.2\n- b", "1.2.3"), "- a");
         assert_eq!(section("## Unreleased\n- a\n", "1.2.3"), "");
-    }
-
-    #[test]
-    fn hub_notes_are_the_first_text_line_of_the_section() {
-        assert_eq!(one_line("- Faster **scans** of `D:`.\n- Other."), "Faster scans of D:.");
-        assert_eq!(one_line("### Fixed\n\n* The map opens.\n"), "The map opens.");
-        assert_eq!(one_line("  \n\n"), "A new version of Sprawl.");
-        // lines with no text in them are skipped
-        assert_eq!(one_line("---\n```\n**\n- Real."), "Real.");
-        assert_eq!(one_line("---\n"), "A new version of Sprawl.");
-        // long: cut at a word, with dots, inside the limits
-        let long = one_line(&"word ".repeat(100));
-        assert!(long.ends_with("word..."), "{long}");
-        assert!(long.chars().count() <= 300);
-        let wide = one_line(&"\u{1D538}".repeat(300));
-        assert!(wide.len() <= 400 && wide.ends_with("..."), "{}", wide.len());
-    }
-
-    #[test]
-    fn hub_txt_is_written_by_the_real_script() {
-        // the runner (and a PowerShell-launched build) hands this process a PSModulePath that
-        // belongs to another PowerShell, and then Windows PowerShell 5.1 can't find its own
-        // modules (Get-FileHash). Left without the variable, each PowerShell falls back to its
-        // own module folders; what was here is put back when the test ends.
-        struct ModulePath(Option<String>);
-        impl Drop for ModulePath {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("PSModulePath", v),
-                    None => std::env::remove_var("PSModulePath"),
-                }
-            }
-        }
-        let module_path = ModulePath(std::env::var("PSModulePath").ok());
-        std::env::remove_var("PSModulePath");
-        let shells: Vec<&str> = POWERSHELLS.into_iter().filter(|s| have_shell(s)).collect();
-        if shells.is_empty() {
-            eprintln!("no PowerShell found; skipped");
-            return;
-        }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        let script = root.join("tools").join("write-hub-txt.ps1");
-        // every PowerShell there is: the list has one file, which Windows PowerShell 5.1 read as
-        // nothing before the script was fixed
-        for shell in shells {
-            let mut dir = std::env::temp_dir().join(format!("sprawl-hub-test-{}-{shell}", std::process::id()));
-            let _cleanup = crate::TestCleanup::isolate(&mut dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let setup = dir.join("Sprawl-Setup-9.9.9.exe");
-            std::fs::write(&setup, vec![7u8; 5000]).unwrap();
-            write_hub_txt(shell, &script, &dir, "9.9.9", "A note.", NOTES_FILE, &setup).unwrap();
-            let txt = std::fs::read_to_string(dir.join(HUB_TXT)).unwrap();
-            assert!(!dir.join("hub-files.json").exists());
-            for want in ["sprawl", "9.9.9", "setup", "sprawl.exe", "Sprawl_is1", "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", "machine", "A note.", "notes.file: notes.md\n"] {
-                assert!(txt.contains(want), "{shell}: {want} missing from:\n{txt}");
-            }
-            // what the script wrote is what verify_release's hub.txt check wants
-            let bytes = std::fs::read(&setup).unwrap();
-            let setup_entry = entry(&sprawl_install::setup_name("9.9.9"), &bytes);
-            let notes = (String::new(), "A note.".to_string());
-            assert_eq!(check::check_hub(&txt, "9.9.9", &setup_entry, &release_check(&notes)), Ok(()), "{shell}:\n{txt}");
-            // a notes file name Hub would refuse stops the release, and the list file is still removed
-            assert!(write_hub_txt(shell, &script, &dir, "9.9.9", "x", "my notes.md", &setup).is_err());
-            assert!(!dir.join("hub-files.json").exists());
-            // a wrong script: the error comes back and the list file is still removed
-            assert!(write_hub_txt(shell, &dir.join("missing.ps1"), &dir, "9.9.9", "x", NOTES_FILE, &setup).is_err());
-            assert!(!dir.join("hub-files.json").exists());
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    #[test]
-    fn the_notes_file_is_a_plain_name_and_a_release_asset() {
-        // the script's own rule for notes.file
-        assert!(NOTES_FILE.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !NOTES_FILE.starts_with('.'));
-        let assets = release_assets(Path::new("dist/v1.0.8"), "1.0.8");
-        assert!(assets.contains(&Path::new("dist/v1.0.8").join(NOTES_FILE)));
-        assert!(assets.contains(&Path::new("dist/v1.0.8").join(HUB_TXT)));
     }
 
     #[test]
@@ -693,18 +520,5 @@ mod tests {
         // no line breaks to cut at: still under the limit, on a character boundary
         let one = "\u{1D538}".repeat(NOTES_MAX);
         assert!(notes_for_file(&one).len() <= NOTES_MAX);
-    }
-
-    #[test]
-    fn hub_gets_the_setup_run_silently_for_all_users() {
-        let v: serde_json::Value = serde_json::from_str(&hub_files_json(Path::new("dist/v1.0.6/Sprawl-Setup-1.0.6.exe"))).unwrap();
-        let f = &v[0];
-        assert_eq!(v.as_array().unwrap().len(), 1);
-        assert_eq!(f["Name"], "Sprawl-Setup-1.0.6.exe");
-        assert_eq!(f["Role"], "setup");
-        assert_eq!(f["Scope"], "machine");
-        assert_eq!(f["Silent"], "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
-        // Setup's own [Run] starts Sprawl only when not silent, so the silent run starts nothing
-        assert!(!f["Silent"].as_str().unwrap().contains("RESTARTSPRAWL"));
     }
 }
